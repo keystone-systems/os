@@ -214,18 +214,18 @@
         "walker": "walker"
       },
       "locked": {
-        "lastModified": 1789231524,
-        "narHash": "sha256-GenWWbylofGyDKuX/MBz5zkl8JWWzbrAPPife90B9iw=",
-        "owner": "keystone-systems",
-        "repo": "desktop",
-        "rev": "5a274ab05594ab24b4c81e30724bf0487570af33",
-        "type": "github"
+        "lastModified": 1790381814,
+        "narHash": "sha256-zARtWcuZZZJGDrP2/180ufFhn0womYIk5TYm/Ddizo4=",
+        "ref": "main",
+        "rev": "50f0a8947a9e34c24986c509bc8e80561624e201",
+        "revCount": 80,
+        "type": "git",
+        "url": "https://git.ncrmro.com/ks.systems/desktop.git"
       },
       "original": {
-        "owner": "keystone-systems",
-        "ref": "v0.13.0-rc.1",
-        "repo": "desktop",
-        "type": "github"
+        "ref": "main",
+        "type": "git",
+        "url": "https://git.ncrmro.com/ks.systems/desktop.git"
       }
     },
     "disko": {

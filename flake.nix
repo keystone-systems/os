@@ -24,7 +24,7 @@
     # dotfile templates). The desktop flake is the single owner of the
     # compositor source and package — deliberately no Hyprland input here.
     desktop = {
-      url = "github:keystone-systems/desktop/v0.13.0-rc.1";
+      url = "git+https://git.ncrmro.com/ks.systems/desktop.git?ref=main";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.terminal.follows = "terminal";
     };

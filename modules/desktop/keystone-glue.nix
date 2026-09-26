@@ -7,6 +7,9 @@
   lib,
   ...
 }:
+let
+  powerDebugEnabled = config.keystone.os.power.debug.enable;
+in
 {
   config = lib.mkIf config.keystone.desktop.enable {
     keystone.desktop.user = lib.mkDefault config.keystone.os.adminUsername;
@@ -31,6 +34,7 @@
           # keystone-owned option values the standalone desktop flake may not
           # declare/set:
           keystone.terminal.enable = lib.mkDefault true; # desktop implies terminal
+          keystone.desktop.powerDebug.enable = lib.mkDefault powerDebugEnabled;
           keystone.desktop.photos.enable = lib.mkDefault config.keystone.experimental;
           keystone.desktop.agents.enable = lib.mkDefault config.keystone.experimental;
           # Setting this to null would gate off every Walker menu, including
