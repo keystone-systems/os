@@ -938,8 +938,12 @@ in
       };
     };
 
-    # Locale defaults
-    time.timeZone = lib.mkDefault "UTC";
+    # Laptops follow the local timezone as their location changes. A host with
+    # an explicit timezone must disable this service before setting one.
+    services.automatic-timezoned.enable = mkDefault (cfg.hostKind == "laptop");
+
+    # Leave laptop timezones to automatic-timezoned (or a consumer override).
+    time.timeZone = mkIf (cfg.hostKind != "laptop") (mkDefault "UTC");
     i18n.defaultLocale = lib.mkDefault "en_US.UTF-8";
 
     environment.systemPackages = [

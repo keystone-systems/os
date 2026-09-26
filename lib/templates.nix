@@ -45,7 +45,9 @@ let
     lib.recursiveUpdate {
       networking.hostName = hostname;
       system.stateVersion = stateVersion;
-      time.timeZone = timeZone;
+      # Laptops follow their location unless the consumer disables the service.
+      # Keep timeZone as the fixed fallback for that opt-out.
+      time.timeZone = if hostKind == "laptop" then lib.mkDefault timeZone else timeZone;
       boot.loader.systemd-boot.enable = lib.mkDefault true;
 
       # Apply keystone overlay so pkgs.keystone.* packages are available
