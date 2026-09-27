@@ -142,8 +142,24 @@ let
       kernelPackages = result.config.boot.kernelPackages;
       zfsPackage = result.config.boot.zfs.package;
       zfsModule = kernelPackages.${zfsPackage.kernelModuleAttribute};
+      patched =
+        (result.extendModules {
+          modules = [
+            {
+              boot.kernelPatches = [
+                {
+                  name = "zfs-final-kernel-regression";
+                  patch = null;
+                  structuredExtraConfig.DEBUG_INFO_BTF = lib.mkForce lib.kernel.no;
+                }
+              ];
+            }
+          ];
+        }).config.boot.kernelPackages;
       valid =
-        kernelPackages.kernel.version == "7.2.8"
+        patched.kernel.drvPath != kernelPackages.kernel.drvPath
+        && patched.zfs_2_4.kernel.drvPath == patched.kernel.drvPath
+        && kernelPackages.kernel.version == "7.2.8"
         && zfsPackage.version == "2.4.4"
         && !(zfsModule.meta.broken or false);
     in
