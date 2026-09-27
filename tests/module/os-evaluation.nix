@@ -143,13 +143,13 @@ let
       zfsPackage = result.config.boot.zfs.package;
       zfsModule = kernelPackages.${zfsPackage.kernelModuleAttribute};
       valid =
-        lib.versions.majorMinor kernelPackages.kernel.version == "7.1"
-        && lib.versions.majorMinor zfsPackage.version == "2.4"
+        kernelPackages.kernel.version == "7.2.8"
+        && zfsPackage.version == "2.4.4"
         && !(zfsModule.meta.broken or false);
     in
-    pkgs.runCommand "linux-7-1-zfs-kernel-policy" { } ''
+    pkgs.runCommand "linux-7-2-zfs-kernel-policy" { } ''
       ${lib.optionalString (!valid) ''
-        echo 'FAIL: expected Linux 7.1 with a buildable OpenZFS 2.4 module' >&2
+        echo 'FAIL: expected Linux 7.2.8 with a buildable OpenZFS 2.4.4 module' >&2
         echo 'kernel=${kernelPackages.kernel.version}' >&2
         echo 'zfs=${zfsPackage.version}' >&2
         echo 'module=${zfsModule.name}' >&2
@@ -1303,7 +1303,7 @@ pkgs.runCommand "test-os-evaluation"
     echo "  - full-zfs: Full ZFS with all options"
     echo "  - lvm-simple: LVM-backed ext4 setup"
     echo "  - lvm-hibernate: LVM-backed ext4 with hibernation enabled"
-    echo "  - kernel-policy: Linux 7.1 with a buildable OpenZFS 2.4 module"
+    echo "  - kernel-policy: Linux 7.2.8 with a buildable OpenZFS 2.4.4 module"
     echo "  - nix-channel-policy: Legacy Nix channels and their search path are disabled"
     echo "  - passphrase-recovery: Recovery boot omits FIDO2 and TPM unlock options"
     echo "  - zfs-arc-policy: native OpenZFS default with an explicit override"
