@@ -26,9 +26,9 @@ in
 {
   zfs = mkZfs { configFile = "user"; };
   kernelPackages = (pkgs.linuxPackagesFor kernel).extend (
-    _final: _previous: {
+    final: _previous: {
       zfs_2_4 = mkZfs {
-        inherit kernel;
+        kernel = final.kernel;
         configFile = "kernel";
       };
     }
