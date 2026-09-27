@@ -21,7 +21,7 @@ let
               type = "zfs";
               zfs.pools.ocean = {
                 role = "fleet-data";
-                importService = "import-ocean.service";
+                importService = "keystone-device-backup-import-ocean.service";
               };
               deviceBackups.macbook = {
                 pool = "ocean";
@@ -48,6 +48,36 @@ let
       ];
     };
   configured = eval { };
+  customImport = eval {
+    keystone.os.storage.zfs.pools.ocean.importService = lib.mkForce "custom-import.service";
+  };
+  importUnit = "keystone-device-backup-import-ocean.service";
+  importer = configured.config.systemd.services.keystone-device-backup-import-ocean;
+  importScript = pkgs.writeText "device-backup-pool-import.sh" importer.script;
+  services = configured.config.systemd.services;
+  chain = [
+    "local-fs.target"
+    importUnit
+    "keystone-zfs-fleet-datasets.service"
+    "keystone-device-backup-mounts.service"
+    "samba-smbd.service"
+    "samba.target"
+    "multi-user.target"
+  ];
+  after =
+    unit:
+    if lib.hasSuffix ".service" unit then
+      services.${lib.removeSuffix ".service" unit}.after
+    else if unit == "samba.target" then
+      [ "samba-smbd.service" ]
+    else if unit == "multi-user.target" then
+      [
+        "samba.target"
+        "keystone-zfs-fleet-datasets.service"
+      ]
+    else
+      [ ];
+  bootOrder = lib.toposort (a: b: lib.elem a (after b)) chain;
   invalid = eval {
     keystone.os.storage.deviceBackups.macbook.pool = lib.mkForce "missing";
   };
@@ -62,6 +92,48 @@ let
   mountGuard = configured.config.systemd.services.keystone-device-backup-mounts;
 in
 pkgs.runCommand "device-backups-evaluation" { } ''
+  ${lib.optionalString (!(bootOrder ? result)) ''
+    echo "device backup startup contains an ordering cycle" >&2
+    exit 1
+  ''}
+  ${lib.optionalString
+    (
+      !lib.elem importUnit services.keystone-zfs-fleet-datasets.requires
+      || !lib.elem importUnit services.keystone-zfs-fleet-datasets.after
+      || importer.wantedBy != [ ]
+      || importer.serviceConfig.TimeoutStartSec != "2min"
+      || !lib.elem "custom-import.service" customImport.config.systemd.services.keystone-zfs-fleet-datasets.requires
+    )
+    ''
+      echo "bounded on-demand pool import or custom importer compatibility is broken" >&2
+      exit 1
+    ''
+  }
+
+  # Exercise the generated import script without touching a real ZFS pool.
+  zpool() {
+    case "$1" in
+      list) test "$pool_present" = yes ;;
+      import)
+        printf '%s\n' "$*" >> "$TMPDIR/import-calls"
+        test "$pool_import_succeeds" = yes
+        ;;
+      *) return 99 ;;
+    esac
+  }
+  export -f zpool
+  export pool_present=yes pool_import_succeeds=no
+  ${pkgs.bash}/bin/bash -e ${importScript}
+  test ! -e "$TMPDIR/import-calls"
+  export pool_present=no pool_import_succeeds=yes
+  ${pkgs.bash}/bin/bash -e ${importScript}
+  grep -Fx 'import -d /dev/disk/by-id ocean' "$TMPDIR/import-calls"
+  export pool_import_succeeds=no
+  if ${pkgs.bash}/bin/bash -e ${importScript}; then
+    echo "failed pool import incorrectly reported success" >&2
+    exit 1
+  fi
+
   mac_acl="$(${pkgs.samba}/bin/testparm --suppress-prompt ${sambaConfig} mac 100.64.0.40 2>&1 || true)"
   ${pkgs.gnugrep}/bin/grep -Fq "Allow connection from mac (100.64.0.40) to timemachine-macbook" <<<"$mac_acl"
   ${pkgs.gnugrep}/bin/grep -Fq "Deny connection from mac (100.64.0.40) to timemachine-phone" <<<"$mac_acl"

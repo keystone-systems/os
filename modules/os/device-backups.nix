@@ -25,6 +25,7 @@ let
   cfg = config.keystone.os.storage;
   backups = cfg.deviceBackups;
   backupList = attrValues backups;
+  backupPools = unique (map (backup: backup.pool) backupList);
   allowedNetworks = unique (concatMap (backup: backup.allowedNetworks) backupList);
   users = unique (map (backup: backup.auth.user) backupList);
   userServices = map (user: "keystone-samba-user-${user}.service") users;
@@ -65,7 +66,12 @@ in
           options = {
             pool = mkOption {
               type = types.str;
-              description = "Declared fleet-data pool that stores this device backup.";
+              description = ''
+                Declared fleet-data pool that stores this device backup.
+                Set its importService to keystone-device-backup-import-<pool>.service
+                to use this module's bounded, on-demand pool import. Custom
+                import services remain supported.
+              '';
             };
             kind = mkOption {
               type = types.enum [
@@ -228,6 +234,29 @@ in
         ) (attrNames backups);
       };
     }
+    // lib.listToAttrs (
+      map (pool: {
+        name = "keystone-device-backup-import-${pool}";
+        value = {
+          description = "Import ZFS pool ${pool} for device backups";
+          # Pulled in by the dataset reconciler's Requires, never ordered
+          # after multi-user.target: Samba itself must start before that target.
+          after = [ "local-fs.target" ];
+          before = [ "keystone-zfs-fleet-datasets.service" ];
+          path = [ config.boot.zfs.package ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            TimeoutStartSec = "2min";
+          };
+          script = ''
+            if ! zpool list -H -o name ${lib.escapeShellArg pool} >/dev/null 2>&1; then
+              zpool import -d /dev/disk/by-id ${lib.escapeShellArg pool}
+            fi
+          '';
+        };
+      }) backupPools
+    )
     // lib.listToAttrs (
       map (
         user:
