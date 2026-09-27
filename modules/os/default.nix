@@ -31,21 +31,7 @@ let
   cfg = config.keystone.os;
   suspendThenHibernateActive = cfg.power.suspendThenHibernate.enable && cfg.hostKind == "laptop";
 
-  # Linux 7.1 is newer than OpenZFS 2.4's declared support ceiling. The
-  # libvirt digital twin validates this exact pair through a real ZFS-root
-  # reboot and scrub before it becomes the fleet default. Keep the override
-  # here so every Keystone host consumes one kernel package set and ZFS hosts
-  # receive the matching experimental module build.
-  linux71ZfsKernelPackages = pkgs.linuxPackages_7_1.extend (
-    _final: previous: {
-      zfs_2_4 = previous.zfs_2_4.overrideAttrs (old: {
-        configureFlags = old.configureFlags ++ [ "--enable-linux-experimental" ];
-        meta = old.meta // {
-          broken = false;
-        };
-      });
-    }
-  );
+  kernelZfs = import ../../lib/kernel-zfs.nix { inherit pkgs; };
 
   # Look up the current host in the registry to access per-host metadata (e.g. baremetal).
   currentHost = findFirst (h: h.hostname == config.networking.hostName) null (
@@ -297,12 +283,11 @@ in
 
     kernelPackages = mkOption {
       type = types.raw;
-      default = linux71ZfsKernelPackages;
-      defaultText = literalExpression "pkgs.linuxPackages_7_1 with OpenZFS experimental-kernel support";
+      default = kernelZfs.kernelPackages;
+      defaultText = literalExpression "Linux 7.2.8 with OpenZFS 2.4.4";
       description = ''
         Fleet-wide Linux kernel package set. Keystone defaults every host to
-        Linux 7.1 and builds OpenZFS 2.4 with its experimental-kernel support
-        enabled. Override this only when a host has a demonstrated hardware or
+        Linux 7.2.8 with the supported OpenZFS 2.4.4 module. Override this only when a host has a demonstrated hardware or
         kernel compatibility requirement.
       '';
     };
@@ -745,6 +730,14 @@ in
     keystone.security.privilegedApproval.enable = mkDefault true;
 
     boot.kernelPackages = mkDefault cfg.kernelPackages;
+    # Installer and hardware-specific kernel overrides retain their matching
+    # nixpkgs userspace. Never mix the fleet module with older ZFS tooling.
+    boot.zfs.package = mkDefault (
+      if config.boot.kernelPackages.zfs_2_4.version == kernelZfs.zfs.version then
+        kernelZfs.zfs
+      else
+        pkgs.zfs
+    );
 
     # Ask systemd-boot to select the highest-resolution firmware console mode
     # before handing the display to the kernel. Consumers can retain the
