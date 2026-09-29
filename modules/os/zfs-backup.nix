@@ -173,6 +173,9 @@ let
       {
         type = "tcp";
         listen = "${current.tailscaleIP}:${toString (streamPort entry stream)}";
+        # Bind the exact tailnet address before its interface is ready, without
+        # adding boot waits or restart loops.
+        listen_freebind = true;
         clients = {
           "${entry.targetHost.tailscaleIP}" = entry.targetHost.hostname;
         };

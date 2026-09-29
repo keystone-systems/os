@@ -193,6 +193,30 @@ pkgs.runCommand "zrepl-backup-evaluation"
     zrepl --config ${targetConfig} configcheck
     zrepl --config ${sourceCredstoreConfig} configcheck
     zrepl --config ${targetCredstoreConfig} configcheck
+    yq -e '
+      .jobs[]
+      | select(.name == "source-target-lake-rpool-data")
+      | (.serve.type == "tcp"
+        and .serve.listen == "100.64.0.10:29801"
+        and .serve.listen_freebind == true
+        and .serve.clients."100.64.0.11" == "target"
+        and (.serve.clients | length == 1))
+    ' ${sourceConfig} >/dev/null || {
+      echo "data source does not freebind its exact tailnet listener and client allowlist" >&2
+      exit 1
+    }
+    yq -e '
+      .jobs[]
+      | select(.name == "source-target-lake-rpool-credstore")
+      | (.serve.type == "tcp"
+        and .serve.listen == "100.64.0.10:29802"
+        and .serve.listen_freebind == true
+        and .serve.clients."100.64.0.11" == "target"
+        and (.serve.clients | length == 1))
+    ' ${sourceCredstoreConfig} >/dev/null || {
+      echo "credstore source does not freebind its exact tailnet listener and client allowlist" >&2
+      exit 1
+    }
     ${lib.optionalString (dataSource == null || dataSource.filesystems ? "rpool/crypt/cache") ''
       echo "data source did not preserve registry exclusions" >&2
       exit 1
@@ -247,11 +271,11 @@ pkgs.runCommand "zrepl-backup-evaluation"
     yq -e '
       .jobs[]
       | select(.name == "pull-source-rpool-credstore")
-      | .root_fs == "lake/replicas/source"
+      | (.root_fs == "lake/replicas/source"
         and .recv.placeholder.encryption == "off"
         and .recv.properties.override."org.openzfs.systemd:ignore" == "on"
         and (.recv.properties.override | has("mountpoint") | not)
-        and (.recv.properties.override | has("canmount") | not)
+        and (.recv.properties.override | has("canmount") | not))
     ' ${targetCredstoreConfig} >/dev/null || {
       echo "REQ-033.19 credstore receives do not use volume-safe properties and unencrypted placeholders" >&2
       exit 1

@@ -110,6 +110,11 @@ filesystems nonmounting with `mountpoint=none` and `canmount=off`. Pull jobs
 MUST set `org.openzfs.systemd:ignore=on`, which is valid for filesystems and
 volumes, on received datasets.
 
+**REQ-033.20** Remote TCP source jobs MUST listen on the exact configured
+tailnet address, preserve their client allowlist, and set
+`listen_freebind = true` so startup does not wait for or retry the tailnet
+interface.
+
 ## Verification
 
 Module evaluation tests MUST reject mixed streams, unknown
