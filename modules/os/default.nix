@@ -744,6 +744,13 @@ in
     # firmware-selected mode with an explicit `consoleMode = "keep"` override.
     boot.loader.systemd-boot.consoleMode = mkDefault "max";
 
+    # Recover unattended servers and workstations when PID 1 stops feeding an
+    # available watchdog. Keep native systemd options available for host policy.
+    systemd.settings.Manager.RuntimeWatchdogSec = mkIf (elem cfg.hostKind [
+      "server"
+      "workstation"
+    ]) (mkDefault "5min");
+
     systemd.sleep.settings.Sleep = mkIf suspendThenHibernateActive {
       HibernateDelaySec = cfg.power.suspendThenHibernate.hibernateDelay;
       HibernateOnACPower = false;
