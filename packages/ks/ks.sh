@@ -100,7 +100,7 @@ cmd_build() {
 }
 
 cmd_switch() {
-  local action=switch flake host
+  local action=switch flake host closure
   local -a HOSTS
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -117,8 +117,14 @@ cmd_switch() {
   flake=$(resolve_flake)
   for host in "${HOSTS[@]}"; do
     if [ "$host" = "$HOSTNAME" ]; then
-      note "nixos-rebuild $action on $host"
-      sudo nixos-rebuild "$action" --flake "${flake}#${host}"
+      note "building $host"
+      closure=$(nix build --no-link --print-out-paths "${flake}#nixosConfigurations.${host}.config.system.build.toplevel") || die "build failed for $host"
+      [ -x "$closure/sw/bin/ks-dotfiles-preflight" ] ||
+        die "built system has no dotfiles preflight: $closure"
+      sudo "$closure/sw/bin/ks-dotfiles-preflight" || die "dotfiles preflight failed; system not installed"
+      note "installing $action generation on $host"
+      sudo nixos-rebuild "$action" --no-reexec --store-path "$closure" || die "$action installation failed on $host"
+      note "$action installation completed on $host"
     else
       [ "$action" = switch ] ||
         die "ks-fleet deploy has no --boot mode; $host cannot take --boot."
@@ -187,6 +193,9 @@ cmd_activate() {
   esac
   [ -x "${resolved}/bin/switch-to-configuration" ] ||
     die "not a system closure: $resolved"
+  [ -x "$resolved/sw/bin/ks-dotfiles-preflight" ] ||
+    die "system has no dotfiles preflight: $resolved"
+  "$resolved/sw/bin/ks-dotfiles-preflight" || die "dotfiles preflight failed; system not installed"
   # Register the generation in the system profile before switching, so the
   # boot menu and `nix-env --list-generations` agree with what is running.
   nix-env --profile /nix/var/nix/profiles/system --set "$resolved"

@@ -12,7 +12,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     terminal = {
-      url = "github:keystone-systems/terminal/v0.13.0-rc.1";
+      url = "github:keystone-systems/terminal/52e88f381131d357c5c4c715ecdf81cee143b541";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     lanzaboote = {
@@ -360,6 +360,7 @@
           ksHardwareKeyRegister = import ./tests/module/ks-hardware-key-register.nix {
             pkgs = ksPkgs;
           };
+          ksDotfiles = import ./tests/module/ks-dotfiles.nix { pkgs = ksPkgs; };
           ksAgeIdentity = import ./tests/module/ks-age-identity.nix {
             pkgs = ksPkgs;
           };
@@ -547,6 +548,7 @@
           deepwork-removal = deepworkRemoval;
           ks-hardware-key-register = ksHardwareKeyRegister;
           ks-age-identity = ksAgeIdentity;
+          ks-dotfiles = ksDotfiles;
 
           # --- CI groups — parallel matrix jobs via nix-github-actions ---
 
@@ -576,6 +578,7 @@
             ln -s ${ks} "$out/ks"
             ln -s ${ksHardwareKeyRegister} "$out/ks-hardware-key-register"
             ln -s ${ksAgeIdentity} "$out/ks-age-identity"
+            ln -s ${ksDotfiles} "$out/ks-dotfiles"
             ln -s ${approveExecScript} "$out/approve-exec-script"
             ln -s ${polkitKeystoneApproveCache} "$out/polkit-keystone-approve-cache"
             ln -s ${polkitUpdateSessionInhibit} "$out/polkit-update-session-inhibit"

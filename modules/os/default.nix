@@ -243,6 +243,7 @@ in
     ./uhk.nix
     ./remote-unlock.nix
     ./users.nix
+    ./dotfiles-preflight.nix
     ./ssh.nix
     ./eternal-terminal.nix
     ./airplay.nix
