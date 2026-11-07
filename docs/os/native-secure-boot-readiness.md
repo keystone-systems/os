@@ -121,3 +121,35 @@ installation, reboot, persisted ownership, recovery and negative boot tests befo
 publishing or claiming release readiness. Physical firmware and Apple hardware
 acceptance remain distinct from VM evidence. No Ocean or Maia deployment is part
 of these checks.
+
+## November 7 acceptance evidence
+
+Independent review covered OS PR #104 at `4271173`; the final legacy-root
+revocation regression rejects an actual idle password-authenticated root
+transport with every fresh authentication method disabled. The default
+restricted owner connection and sshd PID survive bootstrap closure. The policy
+suite has 21 passing tests; firmware, predictor, signed-payload, observer-runtime
+and VM harness checks also pass.
+
+An isolated full native installation passed enforced signed boot, final-policy
+TPM unlock, unchanged SSH identity, persisted ownership, disconnected-client
+progress, administrative recovery, old-key rejection and a separate cold boot
+with real K3s active. Actual firmware rejected tampered signed entrypoints before
+kernel startup. A replacement TPM stopped at recovery; the original TPM was
+never cleared. The exported disk credential opened a checkpoint read-only and
+recovered the exact installed marker, owner state and credential ledger. Full
+original-state restoration returned unattended access.
+
+The final candidate ISO (`08ca4a3278ba55a675a93590896cf1d62accfe64c66abda97d89992f5b8486c1`)
+then passed on a separate secure Ocean behavioral twin: the same install/reboot
+flow, administrative recovery, exact scoped synthetic service actions, rejected
+undeclared action, durable-job reconnect, independent second test credential
+and both credentials after ordered TPM-before-QEMU cold start. The original
+blank VM and original twin remain preserved. The new fixture has synthetic K3s,
+not Ocean workloads or a real Kubernetes API.
+
+These use explicitly labeled software development credentials and the single
+validated OVMF profile. Physical Secure Enclave behavior and additional firmware
+profiles require separate acceptance. The candidate includes only explicitly
+supplied development operator public keys; private operator keys were not moved
+between machines. No public release or production deployment was performed.
