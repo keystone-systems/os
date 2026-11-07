@@ -240,6 +240,7 @@ in
     ./github-token-nix.nix
     ./hardware-key.nix
     ./privileged-approval.nix
+    ./remote-administration.nix
     ./uhk.nix
     ./remote-unlock.nix
     ./users.nix
@@ -467,6 +468,11 @@ in
 
     # TPM configuration
     tpm = {
+      experimentalVM = mkOption {
+        type = types.bool;
+        default = false;
+        description = "INSECURE experimental VM-only TPM convenience unlock without authenticated Secure Boot. Requires keystone.experimental; production enrollment tools still require Secure Boot.";
+      };
       enable = mkOption {
         type = types.bool;
         default = true;
@@ -860,8 +866,10 @@ in
         message = "Remote unlock requires authorizedKeys or at least one configured user with keys in keystone.keys";
       }
       {
-        assertion = cfg.tpm.enable -> cfg.secureBoot.enable;
-        message = "TPM enrollment requires Secure Boot to be enabled";
+        assertion =
+          cfg.tpm.enable
+          -> (cfg.secureBoot.enable || (cfg.tpm.experimentalVM && config.keystone.experimental));
+        message = "TPM enrollment requires Secure Boot, except explicitly insecure experimental VM convenience mode";
       }
       {
         assertion = all (pcr: pcr >= 0 && pcr <= 23) cfg.tpm.pcrs;

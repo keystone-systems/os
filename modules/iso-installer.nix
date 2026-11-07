@@ -25,6 +25,7 @@ let
   installerCfg = config.keystone.installer;
 in
 {
+  imports = [ ./installer-ssh.nix ];
   options.keystone.installer = {
     edition = lib.mkOption {
       type = lib.types.str;
@@ -44,17 +45,14 @@ in
       description = "SSH public keys for root access on the installer ISO";
     };
 
-    bootstrapPassword = lib.mkOption {
-      type = lib.types.str;
-      default = "changeme";
-      description = ''
-        Public temporary root password for the release-candidate installer.
-        Use the ISO only on a trusted local network.
-      '';
-    };
   };
 
   config = {
+    keystone.installer.bootstrapPassword = lib.mkDefault "changeme";
+    keystone.installer.remote = {
+      enable = lib.mkDefault true;
+      live = lib.mkDefault true;
+    };
     # The live installer builds the target system before first boot, so it needs
     # the shared Keystone cache itself; the normal keystone.os cache defaults are
     # not imported into this minimal ISO module stack.
@@ -84,8 +82,10 @@ in
     services.openssh = {
       enable = true;
       settings = {
-        PermitRootLogin = lib.mkForce "yes";
-        PasswordAuthentication = lib.mkForce true;
+        PermitRootLogin = lib.mkForce (
+          if config.keystone.installer.remote.rootBootstrap then "yes" else "prohibit-password"
+        );
+        PasswordAuthentication = lib.mkForce config.keystone.installer.remote.rootBootstrap;
         PubkeyAuthentication = true;
         KbdInteractiveAuthentication = false;
       };
@@ -97,15 +97,17 @@ in
     # Configure root user with SSH keys
     users.users.root = {
       initialHashedPassword = lib.mkForce null;
-      initialPassword = installerCfg.bootstrapPassword;
+      initialPassword =
+        if config.keystone.installer.remote.rootBootstrap then installerCfg.bootstrapPassword else null;
+      hashedPassword = lib.mkIf (!config.keystone.installer.remote.rootBootstrap) (lib.mkForce "!");
       openssh.authorizedKeys.keys = installerCfg.sshKeys;
     };
 
     services.getty.helpLine = ''
-      Keystone OS installer (INSECURE BOOTSTRAP)
-      SSH: root@\\4  password: ${installerCfg.bootstrapPassword}
+      Keystone OS unified SSH installer
+      Restricted setup SSH: ks-bootstrap@\\4  password: ${installerCfg.bootstrapPassword}
       If no address appears, log in and run: ip -br address
-      Use only on a trusted local network.
+      Use only on a trusted setup network. Enroll and verify an owner key to close password access.
     '';
 
     # Disable wpa_supplicant — NetworkManager handles wireless

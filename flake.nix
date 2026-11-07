@@ -86,6 +86,17 @@
     }:
     let
       releaseVersion = "v0.13.0-rc.2";
+      # Retain platform source roots, including the private desktop input, so
+      # installation needs no developer Git credentials. Public package inputs
+      # remain fetched normally through the locked flake and binary caches.
+      installerSources = nixpkgs.legacyPackages.x86_64-linux.writeText "keystone-installer-sources.json" (
+        builtins.toJSON [
+          self.outPath
+          nixpkgs.outPath
+          terminal.outPath
+          desktop.outPath
+        ]
+      );
 
       # Create inputs attrset for keystone modules (named keystoneInputs to avoid
       # shadowing when consumed by other flakes that pass their own `inputs`)
@@ -116,6 +127,7 @@
           # Apply keystone overlay so crane-built packages resolve inside the installer
           nixpkgs.overlays = [ self.overlays.default ];
           keystone.installer.version = releaseVersion;
+          keystone.installer.remote.sourceArchive = installerSources;
         }
       ];
 
@@ -149,6 +161,24 @@
 
       lib = templateLib // {
         inherit mkFleet;
+        mkInstalledSystem =
+          {
+            approved,
+            metadata,
+            hardware,
+          }:
+          nixpkgs.lib.nixosSystem {
+            system = "x86_64-linux";
+            modules = [
+              self.nixosModules.operating-system
+              self.nixosModules.sshInstaller
+              (import ./modules/installed-machine.nix { inherit approved metadata hardware; })
+              {
+                nixpkgs.overlays = [ self.overlays.default ];
+                keystone.installer.remote.sourceArchive = installerSources;
+              }
+            ];
+          };
 
         # Build an installer ISO with the given SSH keys baked in.
         # Consumer flakes call this instead of duplicating the module wiring.
@@ -297,9 +327,16 @@
 
         # ISO installer module
         isoInstaller = ./modules/iso-installer.nix;
+        sshInstaller = ./modules/installer-ssh.nix;
 
         # SSH public key registry — single source of truth for all keys
         keys = ./modules/keys.nix;
+        remoteAdministration = { ... }: {
+          imports = [
+            ./modules/os/privileged-approval.nix
+            ./modules/os/remote-administration.nix
+          ];
+        };
 
         # Hardware key module - FIDO2/YubiKey for GPG/SSH agent
         # Imports keys.nix since rootKeys references keystone.keys
@@ -534,6 +571,43 @@
           keystone-secrets-menu = keystoneSecretsMenu;
           keystone-fingerprint-menu = keystoneFingerprintMenu;
           keystone-update-approve-flow = keystoneUpdateApproveFlow;
+          installer-script =
+            pkgs.runCommand "installer-script-tests"
+              {
+                nativeBuildInputs = [
+                  pkgs.python3
+                  pkgs.openssh
+                  pkgs.openssl
+                  pkgs.tzdata
+                ];
+              }
+              ''
+                export TZDIR=${pkgs.tzdata}/share/zoneinfo
+                python3 ${./tests/module/test-installer.py} ${./modules/os/scripts/installer.py}
+                python3 ${./tests/module/test-installer-boot.py} ${./modules/os/scripts/installer-boot.py}
+                touch "$out"
+              '';
+          installer-manifest =
+            pkgs.runCommand "installer-manifest-tests" { nativeBuildInputs = [ pkgs.python3 ]; }
+              ''
+                python3 ${./scripts/test-onboarding-manifest.py} ${./scripts/publish-onboarding-manifest.py}
+                touch "$out"
+              '';
+          remote-admin-script =
+            pkgs.runCommand "remote-admin-script-tests"
+              {
+                nativeBuildInputs = [
+                  pkgs.python3
+                  pkgs.openssh
+                ];
+              }
+              ''
+                python3 ${./tests/module/test-remote-admin.py} ${./modules/os/scripts/remote-admin.py}
+                python3 ${./tests/module/test-device-enrollment.py} ${./modules/os/scripts/remote-admin.py}
+                touch $out
+              '';
+          unified-installer = import ./tests/unified-installer.nix { inherit pkgs; };
+          remote-administration = import ./tests/remote-administration.nix { inherit pkgs; };
           approve-exec-script = approveExecScript;
           polkit-keystone-approve-cache = polkitKeystoneApproveCache;
           polkit-update-session-inhibit = polkitUpdateSessionInhibit;
@@ -587,6 +661,9 @@
           # Lightweight shell script tests (runCommand, no heavy deps)
           check-scripts = pkgs.runCommand "check-scripts" { } ''
             mkdir -p "$out"
+            ln -s ${self.checks.x86_64-linux.installer-manifest} "$out/installer-manifest"
+            ln -s ${self.checks.x86_64-linux.installer-script} "$out/installer-script"
+            ln -s ${self.checks.x86_64-linux.remote-admin-script} "$out/remote-admin-script"
             ln -s ${agentctlRegression} "$out/agentctl-regression"
             ln -s ${keystoneSecretsMenu} "$out/keystone-secrets-menu"
             ln -s ${keystoneFingerprintMenu} "$out/keystone-fingerprint-menu"

@@ -43,13 +43,13 @@ jobs:
           # the merge queue), so the expensive ISO build is skipped on main.
           force_iso_build=false
           publish_iso=false
-          iso_artifact_name="starter-installer-iso"
-          iso_file_name="keystone-starter-installer-${GITHUB_REF_NAME//\//-}-${GITHUB_SHA::12}.iso"
+          iso_artifact_name="installer-iso"
+          iso_file_name="keystone-installer-${GITHUB_REF_NAME//\//-}-${GITHUB_SHA::12}.iso"
 
           if [[ "${GITHUB_REF_NAME}" == release/* ]]; then
             force_iso_build=true
             publish_iso=true
-            iso_file_name="keystone-starter-installer-${GITHUB_REF_NAME//\//-}.iso"
+            iso_file_name="keystone-installer-${GITHUB_REF_NAME//\//-}.iso"
           fi
 
           {
@@ -98,20 +98,20 @@ jobs:
       cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
-      - name: Download starter ISO artifact
+      - name: Download installer ISO artifact
         uses: actions/download-artifact@v4
         with:
           name: ${{ needs.validate.outputs.iso_artifact_name }}
-          path: ${{ runner.temp }}/starter-installer-iso
+          path: ${{ runner.temp }}/installer-iso
 
-      - name: Resolve starter ISO artifact
+      - name: Resolve installer ISO artifact
         id: iso
         run: |
           set -euo pipefail
 
-          iso_path="$RUNNER_TEMP/starter-installer-iso/${{ needs.validate.outputs.iso_file_name }}"
+          iso_path="$RUNNER_TEMP/installer-iso/${{ needs.validate.outputs.iso_file_name }}"
           if [[ ! -f "$iso_path" ]]; then
-            iso_path="$(find "$RUNNER_TEMP/starter-installer-iso" -maxdepth 1 -name '*.iso' -print -quit)"
+            iso_path="$(find "$RUNNER_TEMP/installer-iso" -maxdepth 1 -name '*.iso' -print -quit)"
           fi
 
           if [[ -z "$iso_path" || ! -f "$iso_path" ]]; then
@@ -121,23 +121,44 @@ jobs:
 
           echo "iso_path=$iso_path" >> "$GITHUB_OUTPUT"
 
-      - name: Publish rolling starter ISO
+      - name: Test and generate native download manifest
+        env:
+          ISO_PATH: ${{ steps.iso.outputs.iso_path }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/test-onboarding-manifest.py
+          python3 scripts/publish-onboarding-manifest.py "$ISO_PATH" \
+            --version "$GITHUB_SHA" \
+            --url "https://github.com/$GITHUB_REPOSITORY/releases/download/installer-$GITHUB_SHA/$(basename "$ISO_PATH")" \
+            --output "$(dirname "$ISO_PATH")/keystone-onboarding.json"
+
+      - name: Publish one installer for CLI and native clients
         env:
           GH_TOKEN: ${{ github.token }}
           ISO_PATH: ${{ steps.iso.outputs.iso_path }}
         run: |
           set -euo pipefail
-
-          # Rolling release: the `latest-iso` tag always points at the tip of
-          # the newest stabilized release line and carries that line's starter
-          # installer. This is artifact hosting for the bootstrap installer
-          # only — `ks update` never reads it. Consumers track the
-          # `release/<M>.<m>` branch directly. Recreate (not just upload) so
-          # the tag and release target advance to this commit.
+          directory=$(dirname "$ISO_PATH")
+          tag="installer-$GITHUB_SHA"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --prerelease --target "$GITHUB_SHA" \
+              --title "Keystone installer ${GITHUB_SHA::12}" \
+              --notes "Unified CLI/native SSH installer, onboarding protocol 2. Bootstrap is closed after owner-key verification." \
+              "$ISO_PATH" "$directory/SHA256SUMS" "$directory/keystone-onboarding.json"
+          fi
+          mkdir -p "$RUNNER_TEMP/published-manifest"
+          gh release download "$tag" --pattern keystone-onboarding.json --dir "$RUNNER_TEMP/published-manifest"
+          cmp "$directory/keystone-onboarding.json" "$RUNNER_TEMP/published-manifest/keystone-onboarding.json"
+          filename=$(basename "$ISO_PATH")
+          bytes=$(jq -er .bytes "$directory/keystone-onboarding.json")
+          gh release view "$tag" --json assets | jq -e --arg name "$filename" --argjson bytes "$bytes" '.assets | any(.name == $name and .size == $bytes)'
           gh release delete latest-iso --yes --cleanup-tag || true
-          gh release create latest-iso \
-            --prerelease \
-            --title "Keystone starter ISO (rolling)" \
-            --notes "Rolling starter installer ISO built from \`${GITHUB_REF_NAME}\` at \`${GITHUB_SHA::12}\`. Tracks the newest stabilized release line. \`ks update\` follows the release branch directly and does not consume this release." \
-            --target "$GITHUB_SHA" \
-            "$ISO_PATH"
+          gh release create latest-iso --prerelease --target "$GITHUB_SHA" \
+            --title "Keystone installer (rolling)" \
+            --notes "The same OS-owned installer supports CLI and native SSH setup. ks update continues to follow the release branch." \
+            "$ISO_PATH" "$directory/SHA256SUMS" "$directory/keystone-onboarding.json"
+          if ! gh release view latest-onboarding >/dev/null 2>&1; then
+            gh release create latest-onboarding --prerelease --target "$GITHUB_SHA" \
+              --title "Latest Keystone installer manifest" --notes "Discovery manifest for the unified OS installer."
+          fi
+          gh release upload latest-onboarding "$directory/keystone-onboarding.json" --clobber

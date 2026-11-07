@@ -92,3 +92,7 @@ require the approval broker to exist yet.
    hardware, such as Google Titan or Secure Enclave-backed credentials.
 2. Remote approval is a TODO requirement for a future iteration and MUST NOT be
    assumed by the initial local approval design.
+
+## Remote administration
+
+Remote clients may use enrolled SSH administrator credentials through the forced-command dispatcher. The client shows host, action, argv and reason, accepts confirmation/denial and invokes its hardware credential provider. The host independently enforces the same declared command catalog through exact root-owned wrappers and scoped sudo. This path does not invoke a remote polkit desktop agent or require a custom per-action cryptographic proof. Client application names are reported metadata; SSH key fingerprints are authenticated. Read `docs/os/remote-administration.md` for enrollment, audit, revocation and the versioned protocol.

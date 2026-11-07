@@ -107,6 +107,10 @@ jobs:
               - 'flake.lock'
               - 'packages/**/*.sh'
               - 'modules/**/*.sh'
+              - 'modules/os/scripts/*.py'
+              - 'tests/module/test-installer.py'
+              - 'tests/module/test-remote-admin.py'
+              - 'scripts/*onboarding-manifest.py'
               - 'bin/**'
               - 'tests/module/pz-*.nix'
               - 'tests/module/keystone-*-menu.nix'
@@ -372,6 +376,9 @@ jobs:
             nix-${{ runner.os }}-${{ github.event.repository.default_branch }}-${{ github.job }}-
           gc-max-store-size-linux: 6G
           save: ${{ github.event_name == 'workflow_call' && inputs.save_nix_cache || false }}
+
+      - name: Validate unified SSH bootstrap and recovery
+        run: nix build .#checks.x86_64-linux.unified-installer --no-link -L
 
       # Pull from ks-systems (read-only, trusted production cache)
       - name: Configure Cachix (ks-systems)
