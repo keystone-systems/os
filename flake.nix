@@ -128,6 +128,15 @@
           nixpkgs.overlays = [ self.overlays.default ];
           keystone.installer.version = releaseVersion;
           keystone.installer.remote.sourceArchive = installerSources;
+          # The live store is RAM-backed. Realize the exact target signing
+          # runtime before imaging, rather than compiling Rust/toolchains on
+          # the user's machine before disk erasure. Common server runtimes
+          # share this ISO's locked package set and remain disabled live.
+          system.extraDependencies = [
+            lanzaboote.packages.${system}.lzbt
+            nixpkgs.legacyPackages.${system}.k3s
+            nixpkgs.legacyPackages.${system}.tailscale
+          ];
         }
       ];
 
@@ -583,8 +592,12 @@
               }
               ''
                 export TZDIR=${pkgs.tzdata}/share/zoneinfo
+                export OVMF_REAL_BASELINE=${./tests/fixtures/ovmf/edk2-202408-setup-eventlog.bin}
                 python3 ${./tests/module/test-installer.py} ${./modules/os/scripts/installer.py}
                 python3 ${./tests/module/test-installer-boot.py} ${./modules/os/scripts/installer-boot.py}
+                python3 ${./tests/module/test-boot-security.py} ${./modules/os/scripts/boot-security.py}
+                python3 ${./tests/module/test-ovmf-pcr7.py} ${./modules/os/scripts/ovmf-pcr7.py}
+                python3 ${./tests/module/test-secure-install-boot.py} ${./modules/os/scripts/secure-install-boot.py}
                 touch "$out"
               '';
           installer-manifest =
@@ -606,6 +619,10 @@
                 python3 ${./tests/module/test-device-enrollment.py} ${./modules/os/scripts/remote-admin.py}
                 touch $out
               '';
+          boot-observer-runtime = import ./tests/module/boot-observer-runtime.nix {
+            inherit nixpkgs pkgs;
+            module = self.nixosModules.sshInstaller;
+          };
           unified-installer = import ./tests/unified-installer.nix { inherit pkgs; };
           remote-administration = import ./tests/remote-administration.nix { inherit pkgs; };
           approve-exec-script = approveExecScript;

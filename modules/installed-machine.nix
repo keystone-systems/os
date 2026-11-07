@@ -7,9 +7,14 @@
 let
   p = approved.profile;
   automaticBoot = metadata.automaticBoot or false;
+  secureBoot = metadata.secureBoot or false;
 in
 {
   imports = [ hardware ];
+  # This standalone LVM server shares the installer's cached LTS kernel. The
+  # general fleet's ZFS-patched default is unnecessary here and can otherwise
+  # pull another kernel toolchain into the RAM-backed live store.
+  boot.kernelPackages = pkgs.linuxPackages_6_12;
   networking.hostName = p.hostname;
   networking.hostId = builtins.substring 0 8 metadata.hostID;
   time.timeZone = p.timezone;
@@ -21,11 +26,9 @@ in
       devices = [ approved.disk.path ];
       swap.size = "0";
     };
-    # Production Secure Boot provisioning is separate; this unattended path is
-    # explicitly limited to experimental VMs by the live installer policy.
-    secureBoot.enable = false;
+    secureBoot.enable = secureBoot;
     tpm.enable = automaticBoot;
-    tpm.experimentalVM = automaticBoot;
+    tpm.experimentalVM = automaticBoot && !secureBoot;
     tpm.pcrs = lib.mkIf automaticBoot [ 7 ];
     tailscale.enable = false;
     releaseBootstrap.enable = false;
@@ -36,7 +39,7 @@ in
       hashedPassword = "!";
     };
   };
-  keystone.experimental = lib.mkIf automaticBoot true;
+  keystone.experimental = lib.mkIf metadata.experimental true;
   security.tpm2.enable = lib.mkIf automaticBoot true;
   boot.initrd.systemd.tpm2.enable = lib.mkIf automaticBoot true;
   boot.initrd.availableKernelModules = lib.optionals automaticBoot [

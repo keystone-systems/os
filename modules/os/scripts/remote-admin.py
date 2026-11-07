@@ -11,6 +11,7 @@ import platform
 import pwd
 import re
 import signal
+import stat
 import selectors
 import uuid
 import subprocess
@@ -192,7 +193,19 @@ def host_info(config):
         for line in Path('/etc/os-release').read_text().splitlines():
             if line.startswith('PRETTY_NAME='): os_name=line.split('=',1)[1].strip('"')
     k3s=run([config['systemctl'],'is-active','k3s.service'],5)
-    return dict(hostname=platform.node(),operatingSystem=os_name,architecture=platform.machine(),cpuCount=os.cpu_count() or 1,memoryBytes=memory,uptimeSeconds=uptime,k3sState=k3s['stdout'].strip() or 'unknown',observedAt=int(time.time()))
+    result=dict(hostname=platform.node(),operatingSystem=os_name,architecture=platform.machine(),cpuCount=os.cpu_count() or 1,memoryBytes=memory,uptimeSeconds=uptime,k3sState=k3s['stdout'].strip() or 'unknown',observedAt=int(time.time()))
+    # A boot-time root oneshot publishes public firmware evidence. Never read
+    # the private owner/recovery ledger from the unprivileged SSH account.
+    evidence=Path('/run/keystone/boot-security.json')
+    try:
+        info=evidence.lstat()
+        if info.st_uid==0 and stat.S_ISREG(info.st_mode) and not info.st_mode & 0o022 and info.st_size<=65536:
+            value=json.loads(evidence.read_text())
+            if isinstance(value,dict) and value.get('version')==1:
+                result['bootSecurity']=value
+    except (OSError,ValueError):
+        pass
+    return result
 
 def installer_request(config, request):
     dispatcher=config.get('installerDispatcher')

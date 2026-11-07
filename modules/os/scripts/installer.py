@@ -20,6 +20,8 @@ import time
 class Rejected(Exception):
     pass
 
+ROOT_SSH_SESSION_PATTERN = r'^(sshd|sshd-session): root(@| |$)'
+
 ENV = {'PATH': '/run/current-system/sw/bin', 'LANG': 'C.UTF-8', 'SYSTEMD_PAGER': ''}
 
 def atomic(path, value):
@@ -65,10 +67,47 @@ class Installer:
         self.state = json.loads(self.path.read_text()) if self.path.exists() else {'schema': 2, 'hostID': secrets.token_hex(16), 'claimed': False}
         if self.state.get('schema') != 2: raise Rejected('Legacy installer state requires explicit migration')
     def save(self): atomic(self.path, self.state)
+    def boot_security(self):
+        helper = self.config.get('bootSecurityHelper')
+        if not helper:
+            return dict(version=1,hostID=self.state['hostID'],observedAt=int(time.time()),
+                        uefi=False,tpm2=False,setupMode=None,secureBootEnforced=None,
+                        enrollmentReady=False,unattendedSupported=False,
+                        blockers=['This installer cannot report verified boot readiness.'])
+        command=[self.config['python'],helper,'--state-directory',str(self.directory)]
+        if self.config.get('secureBootHelper'):
+            command+=['--secure-helper',self.config['secureBootHelper'],'--predictor',self.config['bootPredictor'],
+                      '--tpm-plugin',self.config['tpmPluginPath']]
+        result=json.loads(run(command,timeout=35))
+        if result.get('version')!=1 or result.get('hostID')!=self.state['hostID']:
+            raise Rejected('Boot inventory identity mismatch')
+        result['ownerVerified']=self.state.get('claimed') is True and not self.state.get('pending')
+        if self.config['live'] and not self.state.get('job'):
+            result['eligibleDiskCount']=len(self.disks())
+            if result['eligibleDiskCount']==0:
+                result['enrollmentReady']=False
+                result['blockers'].append('No eligible installation disk with a stable identifier is available.')
+        return result
+    def boot_digest(self, value):
+        # Observation time and owner verification are not firmware policy.
+        fields={key:value.get(key) for key in ('version','hostID','uefi','tpm2','setupMode','secureBootEnforced','enrollmentReady','unattendedSupported','firmwarePolicyDigest')}
+        return hashlib.sha256(json.dumps(fields,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    def secure_readiness(self):
+        value=self.boot_security()
+        if not (value.get('version')==1 and value.get('hostID')==self.state['hostID']
+                and isinstance(value.get('firmwarePolicyDigest'),str)
+                and re.fullmatch(r'[a-f0-9]{64}',value['firmwarePolicyDigest'])
+                and value.get('uefi') is True and value.get('tpm2') is True
+                and value.get('enrollmentReady') is True and value.get('unattendedSupported') is True
+                and value.get('blockers')==[]
+                and ((value.get('setupMode') is True and value.get('secureBootEnforced') is False)
+                     or (value.get('setupMode') is False and value.get('secureBootEnforced') is True))):
+            raise Rejected('Firmware preparation or verified unattended boot support is required')
+        return value
     def identity(self):
         return dict(hostID=self.state['hostID'], claimed=self.state.get('claimed', False),
                     experimental=self.config['experimental'], mode='installer' if self.config['live'] else 'installed',
-                    bootstrapClosed=self.state.get('bootstrapClosed', False))
+                    bootstrapClosed=self.state.get('bootstrapClosed', False),bootSecurity=self.boot_security())
     def check_key(self, value):
         if not isinstance(value, dict) or set(value) != {'publicKey', 'kind'}: raise Rejected('Expected an SSH public key and provider description')
         key, kind = value['publicKey'], value['kind']
@@ -138,17 +177,33 @@ class Installer:
         marker=Path('/etc/keystone/install-id')
         if not self.config['live'] and marker.exists() and marker.read_text().strip()==job['id']:
             result=subprocess.run([self.config['systemctl'],'is-active','--quiet','k3s.service'],env=ENV)
-            if result.returncode==0: job.update(complete=True,failed=False,phase='complete',progress=1,message='Installed system and Kubernetes are healthy; owner verified')
+            if self.state.get('plan',{}).get('bootPolicy')=='secure-boot-tpm':
+                security=self.boot_security()
+                job['bootSecurity']=security
+                verified=(security.get('version')==1 and security.get('hostID')==self.state['hostID']
+                          and security.get('setupMode') is False
+                          and security.get('blockers')==[]
+                          and all(security.get(key) is True for key in ('uefi','tpm2','unattendedSupported','secureBootEnforced','ownerVerified','tpmUnlockVerified','unattendedBootVerified')))
+                if not verified:
+                    job.update(complete=False,phase='verifyingHost',message='Secure Boot, owner, TPM unlock and unattended boot verification are required')
+                elif result.returncode==0:
+                    job.update(complete=True,failed=False,phase='complete',progress=1,message='Secure Boot, TPM disk unlock and owner verified')
+                else:
+                    job.update(complete=False,phase='verifyingHost',progress=0.95,message='Secure Boot and TPM unlock verified; waiting for the Kubernetes foundation')
+            elif result.returncode==0: job.update(complete=True,failed=False,phase='complete',progress=1,message='Installed system and Kubernetes are healthy; owner verified')
         elif self.config['live'] and not job.get('failed') and job.get('phase') not in ('awaiting-reboot','rebooting'):
             raw=run([self.config['systemctl'],'show','keystone-install.service','--property=ActiveState,Result'])
             fields=dict(line.split('=',1) for line in raw.decode().splitlines() if '=' in line)
             if fields.get('ActiveState')=='failed' or fields.get('Result','success')!='success':
                 job.update(failed=True,phase='failed',message='Installation stopped; inspect the private host log')
+        if self.config['live'] and job.get('failed') and not (self.directory/'destructive-started').exists():
+            job['message']='Build/installation stopped before disk changes; your disk was not erased. Use an updated ISO before starting setup again.'
         self.save()
         return job
     def dispatch(self, operation, payload, account, authenticated=None):
         if operation=='identity':
             if account not in ('ks-bootstrap','ks-admin-owner','ks-admin-recovery'): raise Rejected('Account not permitted')
+            if account=='ks-bootstrap' and self.state.get('claimed'): raise Rejected('Bootstrap access is closed')
             return self.identity()
         if operation=='claim':
             if account!='ks-bootstrap' or not self.config['live'] or self.state.get('claimed'): raise Rejected('Bootstrap claim is closed')
@@ -170,26 +225,47 @@ class Installer:
             return self.identity()
         if operation=='recover':
             if account!='ks-admin-recovery' or not self.state.get('claimed'): raise Rejected('Recovery SSH credential required')
-            if self.state.get('job') and not self.status()['complete']: raise Rejected('Recovery requires a healthy installed system')
+            job=self.state.get('job')
+            if self.config['live']:
+                if job: raise Rejected('Recovery cannot replace ownership during a live installation job')
+            else:
+                # Recovery restores administrator access even when boot/TPM or
+                # K3s health is degraded. The authenticated recovery key and
+                # installed marker establish the target; health is not authority.
+                marker=Path('/etc/keystone/install-id')
+                if not job or not marker.is_file() or marker.read_text().strip()!=job.get('id'):
+                    raise Rejected('Recovery requires the matching installed system marker')
             self.pending_owner(payload)
             return self.identity()
         self.require_owner(account)
         if operation=='disks': return self.disks()
         if operation=='plan':
-            if set(payload)!={'disk','profile'}: raise Rejected('Unexpected plan fields')
+            if set(payload) not in ({'disk','profile'},{'disk','profile','bootPolicy'}): raise Rejected('Unexpected plan fields')
+            policy=payload.get('bootPolicy')
+            if policy is not None and policy!='secure-boot-tpm': raise Rejected('Unknown boot policy')
+            security=self.secure_readiness() if policy else None
             disk=payload['disk']; profile=self.profile(payload['profile'])
             if disk not in self.disks(): raise Rejected('Disk identity changed or is not eligible')
             plan=dict(id=secrets.token_hex(16),disk=disk,profile=profile,confirmation='ERASE '+disk['serial']+' '+disk['path'],expires=int(time.time())+900,bootID=boot_id())
+            if policy:
+                plan.update(bootPolicy=policy,bootSecurity=security,bootSecurityDigest=self.boot_digest(security),includeMicrosoftCertificates=True)
             self.state['plan']=plan; self.save(); return plan
         if operation=='recovery-kit': return self.recovery()
         if operation=='install':
             plan=self.state.get('plan')
             if not self.config['live'] or self.state.get('job') or not plan or plan['expires']<=time.time() or plan['bootID']!=boot_id(): raise Rejected('A current installation plan is required')
-            if set(payload)!={'planID','confirmation','disk','profile','recoveryAcknowledged'} or payload['planID']!=plan['id'] or payload['confirmation']!=plan['confirmation'] or payload['disk']!=plan['disk'] or payload['profile']!=plan['profile'] or payload['recoveryAcknowledged'] is not True: raise Rejected('The exact reviewed plan and recovery acknowledgment are required')
+            expected={'planID','confirmation','disk','profile','recoveryAcknowledged'}
+            if plan.get('bootPolicy'):
+                expected.add('bootPolicy')
+                if payload.get('bootPolicy')!=plan['bootPolicy']: raise Rejected('The reviewed boot policy is required')
+                if self.boot_digest(self.secure_readiness())!=plan['bootSecurityDigest']: raise Rejected('Firmware state changed since review; nothing was erased')
+            if set(payload)!=expected or payload['planID']!=plan['id'] or payload['confirmation']!=plan['confirmation'] or payload['disk']!=plan['disk'] or payload['profile']!=plan['profile'] or payload['recoveryAcknowledged'] is not True: raise Rejected('The exact reviewed plan and recovery acknowledgment are required')
             if not self.state.get('recoveryPrivate') or not self.state.get('diskUnlock'): raise Rejected('Export recovery material before erasing')
             if plan['disk'] not in self.disks(): raise Rejected('Disk changed since approval; nothing was erased')
             atomic(self.directory/'approved-plan.json',plan)
             self.state['job']=dict(id=plan['id'],phase='starting',progress=0.05,message='Preparing installation',complete=False,failed=False)
+            if plan.get('bootPolicy'):
+                self.state['job'].update(bootPolicy=plan['bootPolicy'],bootSecurity=plan['bootSecurity'])
             self.save()
             try: run([self.config['systemctl'],'start','--no-block','keystone-install.service'])
             except Exception:
@@ -203,6 +279,11 @@ class Installer:
 
 def close_bootstrap(config):
     if not Installer(config).state.get('claimed'): raise Rejected('No verified owner')
+    # Avahi watches its service directory. Retire the unclaimed installer hint
+    # after verification without editing the immutable store target or adding
+    # a long-running publisher. Installed hosts advertise their own claimed TXT.
+    advertisement=Path('/etc/avahi/services/keystone.service')
+    if advertisement.is_symlink(): advertisement.unlink()
     run([config['usermod'],'-L','ks-bootstrap'])
     if config['rootBootstrap']: run([config['usermod'],'-L','root'])
     subprocess.run([config['pkill'],'-KILL','-u','ks-bootstrap'],env=ENV,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
@@ -215,12 +296,24 @@ def close_bootstrap(config):
             if not re.fullmatch(r'[A-Za-z0-9_-]{1,32}',identifier): continue
             details=run([config['loginctl'],'show-session',identifier,'--property=Service,Name,Remote']).decode()
             fields=dict(line.split('=',1) for line in details.splitlines() if '=' in line)
-            if fields.get('Service')=='sshd' and fields.get('Name')=='root' and fields.get('Remote')=='yes':
+            if fields.get('Service') in ('sshd','sshd-session') and fields.get('Name')=='root':
                 run([config['loginctl'],'terminate-session',identifier])
-    # This oneshot lives outside sshd's cgroup, so it can terminate old password
-    # sessions including the optional root shell without killing installation jobs.
-    subprocess.run([config['systemctl'],'kill','--kill-whom=all','sshd.service'],env=ENV,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-    run([config['systemctl'],'restart','sshd.service'])
+    if config['rootBootstrap']:
+        # PAM may move sshd monitors outside the daemon cgroup. Idle transports
+        # may also have no loginctl session. Revoke only root SSH process titles,
+        # never arbitrary root processes or the independently named owner account.
+        subprocess.run([config['pkill'],'-KILL','-u','root','-f',ROOT_SSH_SESSION_PATTERN],env=ENV,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        # Legacy unrestricted root password transports may authenticate with -N
+        # before PAM creates a loginctl session. Kill their root-owned monitors
+        # through sshd's cgroup; account locking alone cannot revoke that session.
+        # This explicit compatibility mode interrupts owner transports as well.
+        subprocess.run([config['systemctl'],'kill','--kill-whom=all','sshd.service'],env=ENV,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        run([config['systemctl'],'restart','sshd.service'])
+    # Restricted account locking and per-user termination close bootstrap access.
+    # The default flow has no sshd configuration changes. A restart would kill
+    # the newly verified owner's connection and require hardware authentication
+    # again. A previously authenticated idle bootstrap transport cannot bypass
+    # the dispatcher's claimed-state gate when it opens a later channel.
     directory=Path(config['stateDirectory'])
     with open(directory/'lock','a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
