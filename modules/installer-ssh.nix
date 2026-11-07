@@ -25,11 +25,17 @@ let
       python3
       systemd
       efibootmgr
+      sbctl
+      sbsigntool
+      openssl
+      tpm2-tools
     ];
     text = ''
       export KEYSTONE_SOURCE=${cfg.source}
       export KEYSTONE_AUTOMATIC_BOOT=${if cfg.automaticBoot then "experimental-vm" else "manual"}
       export KEYSTONE_BOOT_HELPER=${./os/scripts/installer-boot.py}
+      export KEYSTONE_SECURE_BOOT_HELPER=${./os/scripts/secure-install-boot.py}
+      export KEYSTONE_BOOT_PREDICTOR=${./os/scripts/ovmf-pcr7.py}
       export KEYSTONE_TPM_PLUGIN_PATH=${pkgs.systemd}/lib/cryptsetup
       ${lib.optionalString (
         cfg.sourceArchive != null
@@ -124,8 +130,43 @@ in
       usermod = "${pkgs.shadow}/bin/usermod";
       admin = "/run/current-system/sw/bin/keystone-admin";
       zoneinfo = "${pkgs.tzdata}/share/zoneinfo";
+      python = "${pkgs.python3}/bin/python3";
+      bootSecurityHelper = "${./os/scripts/boot-security.py}";
+      secureBootHelper = "${./os/scripts/secure-install-boot.py}";
+      bootPredictor = "${./os/scripts/ovmf-pcr7.py}";
+      tpmPluginPath = "${pkgs.systemd}/lib/cryptsetup";
     };
     systemd.tmpfiles.rules = [ "d /var/lib/keystone-onboard 0700 root root -" ];
+    systemd.services.keystone-boot-security-observe = lib.mkIf (!cfg.live) {
+      description = "Publish observed public Keystone boot security state";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "local-fs.target" ];
+      # systemd script units do not inherit the interactive system profile.
+      # The read-only helper invokes these fixed tools by name.
+      path = with pkgs; [
+        tpm2-tools
+        util-linux
+        cryptsetup
+        systemd
+      ];
+      serviceConfig = {
+        Type = "oneshot";
+        UMask = "0077";
+        RuntimeDirectory = "keystone";
+        RuntimeDirectoryMode = "0755";
+        RuntimeDirectoryPreserve = "yes";
+      };
+      script = ''
+        ${pkgs.python3}/bin/python3 -I ${./os/scripts/boot-security.py} --state-directory /var/lib/keystone-onboard --secure-helper ${./os/scripts/secure-install-boot.py} --predictor ${./os/scripts/ovmf-pcr7.py} --tpm-plugin ${pkgs.systemd}/lib/cryptsetup > /run/keystone/boot-security.tmp
+        ${pkgs.coreutils}/bin/chmod 0644 /run/keystone/boot-security.tmp
+        ${pkgs.coreutils}/bin/mv /run/keystone/boot-security.tmp /run/keystone/boot-security.json
+      '';
+    };
+    environment.systemPackages = [
+      pkgs.tpm2-tools
+      pkgs.cryptsetup
+      pkgs.util-linux
+    ];
     security.sudo.extraRules = [
       {
         users = [
@@ -174,13 +215,17 @@ in
         MaxSessions 1
       Match all
     '';
-    services.avahi = lib.mkIf cfg.live {
+    services.avahi = {
       enable = true;
       publish.enable = true;
       extraServiceFiles.keystone = ''
         <?xml version="1.0" standalone='no'?>
         <!DOCTYPE service-group SYSTEM "avahi-service.dtd">
-        <service-group><name replace-wildcards="yes">Keystone on %h</name><service><type>_keystone._tcp</type><port>22</port><txt-record>version=2</txt-record><txt-record>transport=ssh</txt-record></service></service-group>
+        <service-group><name replace-wildcards="yes">Keystone on %h</name><service><type>_keystone._tcp</type><port>22</port><txt-record>version=2</txt-record><txt-record>transport=ssh</txt-record><txt-record>mode=${
+          if cfg.live then "installer" else "installed-host"
+        }</txt-record><txt-record>claimed=${
+          if cfg.live then "false" else "true"
+        }</txt-record></service></service-group>
       '';
     };
     systemd.services.keystone-bootstrap-close = lib.mkIf cfg.live {
@@ -198,6 +243,9 @@ in
       script = ''
         if ${pkgs.jq}/bin/jq -e '.claimed == true' /var/lib/keystone-onboard/state.json >/dev/null 2>&1; then
           ${pkgs.shadow}/bin/usermod -L ks-bootstrap
+          if test -L /etc/avahi/services/keystone.service; then
+            ${pkgs.coreutils}/bin/rm /etc/avahi/services/keystone.service
+          fi
           ${lib.optionalString cfg.rootBootstrap "${pkgs.shadow}/bin/usermod -L root"}
         fi
       '';

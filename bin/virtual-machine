@@ -1,6 +1,6 @@
 #!/usr/bin/env -S uv run --script
 # /// script
-# requires-python = ">=3.9"
+# requires-python = ">=3.12"
 # dependencies = [
 #   "libvirt-python>=9.0.0",
 # ]
@@ -280,6 +280,7 @@ def create_uefi_secureboot_vm(
     iso_path=None,
     ssh_port=None,
     headless=False,
+    serial_only=False,
     monitor_socket=None,
     zvol=False,
 ):
@@ -440,7 +441,7 @@ def create_uefi_secureboot_vm(
     # the same render context (guest virtio-gpu D-state).
     _qemu_args.extend([
         "<qemu:arg value='-display'/>",
-        "<qemu:arg value='egl-headless,rendernode=/dev/dri/renderD128'/>",
+        "<qemu:arg value='none'/>" if serial_only else "<qemu:arg value='egl-headless,rendernode=/dev/dri/renderD128'/>",
     ])
 
     if _qemu_args:
@@ -525,11 +526,9 @@ def create_uefi_secureboot_vm(
          not QEMU screendump (which returns "no surface" with virgl).
          Headed mode adds SPICE (no GL) for interactive viewing. -->
     {"" if not headless else "<!-- headless: no SPICE display -->"}
-    {"<graphics type='spice' autoport='yes'><listen type='address' address='127.0.0.1'/></graphics>" if not headless else ""}
+    {"<graphics type='spice' autoport='yes'><listen type='address' address='127.0.0.1'/></graphics>" if not headless and not serial_only else ""}
     <video>
-      <model type='virtio' heads='1' primary='yes'>
-        <acceleration accel3d='yes'/>
-      </model>
+      {"<model type='none'/>" if serial_only else "<model type='virtio' heads='1' primary='yes'><acceleration accel3d='yes'/></model>"}
     </video>
     
     <!-- Input devices -->
@@ -1006,6 +1005,7 @@ def main():
     parser.add_argument('--start', action='store_true', help='Start VM after creation')
     parser.add_argument('--disk-path', help='Custom disk image path (default: vms/<name>/disk.qcow2)')
     parser.add_argument('--headless', action='store_true', help='No SPICE display (CI-compatible)')
+    parser.add_argument('--serial-only', action='store_true', help='Server validation without a host GPU/render node')
     parser.add_argument('--monitor-socket', help='Expose QEMU monitor on a Unix socket for screendump/sendkey')
     parser.add_argument('--wait-ssh', action='store_true', help='After --start, block until SSH is ready')
     parser.add_argument('--ssh-timeout', type=int, default=240, help='Timeout in seconds for --wait-ssh (default: 240)')
@@ -1136,6 +1136,7 @@ def main():
         iso_path=iso_path,
         ssh_port=args.ssh_port,
         headless=args.headless,
+        serial_only=args.serial_only,
         monitor_socket=args.monitor_socket,
         zvol=uses_zvol,
     )

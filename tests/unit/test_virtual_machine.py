@@ -6,6 +6,7 @@ import sys
 import tempfile
 import types
 import unittest
+import xml.etree.ElementTree as ET
 from unittest import mock
 
 class LibvirtError(Exception):
@@ -54,6 +55,23 @@ class Connection:
 
 
 class VirtualMachineTests(unittest.TestCase):
+    def test_serial_only_server_uses_no_gpu_render_node(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base=Path(directory)
+            disk=base/'disk.qcow2';disk.write_bytes(b'fixture')
+            variables=base/'template.fd';variables.write_bytes(bytes(540672))
+            conn=Connection(Domain('<domain/>'))
+            with mock.patch.object(vm,'find_ovmf_firmware',return_value=('/test/secure-code.fd',str(variables))),mock.patch.object(vm.shutil,'which',return_value=None):
+                vm.create_uefi_secureboot_vm(conn,'serial-test',8192,2,str(disk),64,
+                                           ssh_port=12281,headless=True,serial_only=True)
+            self.assertNotIn('renderD128',conn.domain.xml)
+            domain=ET.fromstring(conn.domain.xml)
+            args=[node.get('value') for node in domain.findall('.//{http://libvirt.org/schemas/domain/qemu/1.0}arg')]
+            self.assertEqual(args[args.index('-display')+1],'none')
+            self.assertIn("<model type='none'/>",conn.domain.xml)
+            self.assertIn("secure='yes'",conn.domain.xml)
+            self.assertIn('127.0.0.1:12281',conn.domain.xml)
+
     def test_block_xml_has_direct_raw_io(self):
         xml = vm.render_disk_xml("/dev/zvol/rpool/crypt/vms/users/alice/demo/disk0", True)
         self.assertIn("type='block'", xml)

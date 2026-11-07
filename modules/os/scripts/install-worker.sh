@@ -17,7 +17,15 @@ progress() {
 }
 progress preflight 0.05 'Checking the approved disk and preparing configuration'
 automatic_boot=false
-if [[ "${KEYSTONE_AUTOMATIC_BOOT:-manual}" == experimental-vm ]]; then
+secure_boot=false
+if jq -e '.bootPolicy == "secure-boot-tpm"' "$plan" >/dev/null; then
+  python3 -I "$KEYSTONE_SECURE_BOOT_HELPER" preflight --state-directory "$state_dir" --predictor "$KEYSTONE_BOOT_PREDICTOR"
+  secure_boot=true
+  automatic_boot=true
+elif jq -e '.bootPolicy != null' "$plan" >/dev/null; then
+  echo 'Unknown boot policy; no disk was changed.' >&2
+  exit 1
+elif [[ "${KEYSTONE_AUTOMATIC_BOOT:-manual}" == experimental-vm ]]; then
   python3 -I "$KEYSTONE_BOOT_HELPER" preflight
   automatic_boot=true
 fi
@@ -56,7 +64,7 @@ cat > "$config_dir/flake.nix" <<NIX
 }
 NIX
 # No recovery private keys or disk secrets enter the build context.
-jq --argjson automaticBoot "$automatic_boot" '{hostID, experimental: ((.owner.kind == "software-debug") or $automaticBoot), automaticBoot: $automaticBoot}' "$state_dir/state.json" > "$config_dir/metadata.json"
+jq --argjson automaticBoot "$automatic_boot" --argjson secureBoot "$secure_boot" '{hostID, experimental: ((.owner.kind == "software-debug") or ($automaticBoot and ($secureBoot | not))), automaticBoot: $automaticBoot, secureBoot: $secureBoot}' "$state_dir/state.json" > "$config_dir/metadata.json"
 progress building 0.15 'Building your Keystone system before changing the disk'
 # Build BEFORE destruction. Cache/build failures must leave the disk untouched.
 nix build --extra-experimental-features 'nix-command flakes' --no-link --print-out-paths "$config_dir#nixosConfigurations.keystone.config.system.build.toplevel" > "$state_dir/system-path"
@@ -68,14 +76,38 @@ disko_path=$(cat "$state_dir/disko-path")
 # Recheck disk identity and mounted state immediately before disko.
 [[ "$(lsblk -dn -o SERIAL "$disk" | xargs)" == "$serial" && "$(lsblk -bdn -o SIZE "$disk" | xargs)" == "$bytes" ]]
 if lsblk -nr -o MOUNTPOINTS "$disk" | grep -q '[^[:space:]]'; then exit 1; fi
+if [[ "$secure_boot" == true ]]; then
+  python3 -I "$KEYSTONE_SECURE_BOOT_HELPER" preflight --state-directory "$state_dir" --predictor "$KEYSTONE_BOOT_PREDICTOR"
+  progress preparingKeys 0.45 'Preparing host-local Secure Boot signing keys'
+  if [[ ! -f /var/lib/sbctl/keys/db/db.pem ]]; then sbctl create-keys; fi
+fi
 touch "$state_dir/destructive-started"
 progress partitioning 0.55 'Preparing encrypted storage'
 # The SSH dispatcher already required the exact reviewed disk/plan confirmation. Do not
 # attempt to drive disko's redundant terminal prompt from the background job.
 "$disko_path/bin/disko-destroy-format-mount" --yes-wipe-all-disks 9>&-
 progress installing 0.65 'Installing your Keystone system'
+if [[ "$secure_boot" == true ]]; then
+  mkdir -p /mnt/var/lib
+  cp -a /var/lib/sbctl /mnt/var/lib/sbctl
+  chmod -R go-rwx /mnt/var/lib/sbctl
+fi
 nixos-install --system "$system_path" --no-root-passwd 9>&-
-if [[ "$automatic_boot" == true ]]; then
+# Persist the already verified owner, SSH identity and independent recovery
+# public credential before changing firmware. A failure after enrollment must
+# not leave a bootable target with a new/unexpected SSH identity. Only the
+# encrypted root receives private host material; the ESP never does.
+mkdir -p /mnt/var/lib/keystone-onboard /mnt/var/lib/keystone-admin
+chmod 700 /mnt/var/lib/keystone-onboard /mnt/var/lib/keystone-admin
+cp "$state_dir/ssh_host_ed25519_key" "$state_dir/ssh_host_ed25519_key.pub" /mnt/var/lib/keystone-onboard/
+cp /var/lib/keystone-admin/credentials.json /mnt/var/lib/keystone-admin/
+jq '.recoveryPrivate = null | .diskUnlock = "" | .bootstrapClosed = true | .job.phase = "verifyingHost" | .job.message = "Installation must verify firmware and TPM policy before completion"' "$state_dir/state.json" > /mnt/var/lib/keystone-onboard/state.json
+chmod 600 /mnt/var/lib/keystone-onboard/* /mnt/var/lib/keystone-admin/credentials.json
+sync
+if [[ "$secure_boot" == true ]]; then
+  progress signing 0.7 'Verifying signed boot files before firmware enrollment'
+  python3 -I "$KEYSTONE_SECURE_BOOT_HELPER" prepare --state-directory "$state_dir" --predictor "$KEYSTONE_BOOT_PREDICTOR" --legacy-helper "$KEYSTONE_BOOT_HELPER"
+elif [[ "$automatic_boot" == true ]]; then
   progress boot-setup 0.8 'Enrolling the experimental VM TPM and selecting the installed UEFI boot entry'
   python3 -I "$KEYSTONE_BOOT_HELPER" prepare
 fi
@@ -85,12 +117,16 @@ next_message='Reboot and unlock at the console'
 if [[ "$automatic_boot" == true ]]; then
   next_phase=rebooting
   next_message='Restarting into the installed system with experimental TPM auto-unlock'
+  if [[ "$secure_boot" == true ]]; then next_message='Restarting to verify enforced Secure Boot and TPM disk unlock'; fi
 fi
 mkdir -p /mnt/var/lib/keystone-onboard /mnt/etc/keystone-config
 chmod 700 /mnt/var/lib/keystone-onboard /mnt/etc/keystone-config
 # Preserve the SSH host identity, root-only credential ledger, and installation
 # state as runtime files. No private key or disk secret enters a Nix expression.
 cp "$state_dir/ssh_host_ed25519_key" "$state_dir/ssh_host_ed25519_key.pub" /mnt/var/lib/keystone-onboard/
+if [[ "$secure_boot" == true ]]; then
+  cp "$state_dir/secure-boot.json" /mnt/var/lib/keystone-onboard/
+fi
 mkdir -p /mnt/var/lib/keystone-admin
 chmod 700 /mnt/var/lib/keystone-admin
 cp /var/lib/keystone-admin/credentials.json /mnt/var/lib/keystone-admin/
@@ -110,7 +146,7 @@ cp -R "$config_dir/." /mnt/etc/keystone-config/
 
 sync
 if [[ "$automatic_boot" == true ]]; then
-  echo 'Experimental VM installation complete; rebooting with UEFI and TPM auto-unlock.'
+  echo 'Installation complete; rebooting to verify the approved UEFI and TPM boot policy.'
   if ! systemctl --no-block reboot; then
     jq '.phase="failed" | .failed=true | .message="Automatic reboot could not be requested; use the VM console"' "$state_dir/job-progress.json" > "$state_dir/job-progress.tmp"
     mv "$state_dir/job-progress.tmp" "$state_dir/job-progress.json"
