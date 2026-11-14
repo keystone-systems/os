@@ -44,7 +44,7 @@ AUTH="Authorization: token $ADMIN_TOKEN"
 
 # Delete the short-lived admin token on exit (success or failure)
 cleanup_token() {
-  curl -svf -X DELETE -H "$AUTH" \
+  curl -sf -X DELETE -H "$AUTH" \
     "$API/users/$ADMIN_USER/tokens/$TEMP_TOKEN_NAME" || true
 }
 trap cleanup_token EXIT

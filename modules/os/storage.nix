@@ -12,6 +12,7 @@
 {
   lib,
   config,
+  options,
   pkgs,
   utils,
   ...
@@ -127,8 +128,8 @@ in
 
       # Complex initrd configuration for ZFS with encrypted credstore
       boot.initrd = {
-        # SystemD initrd is required for complex service orchestration
-        systemd.enable = true;
+        # New Nixpkgs makes systemd initrd unconditional and removes enable.
+        systemd.enable = mkIf (options.boot.initrd.systemd.enable.type.name == "bool") true;
         systemd.emergencyAccess = lib.mkDefault false;
 
         # Disable NixOS's default zfs-import service
@@ -387,7 +388,7 @@ in
       boot.loader.systemd-boot.enable = true;
       boot.loader.efi.canTouchEfiVariables = true;
 
-      boot.initrd.systemd.enable = true;
+      boot.initrd.systemd.enable = mkIf (options.boot.initrd.systemd.enable.type.name == "bool") true;
 
       # Disko configuration for LUKS with an LVM volume group.
       disko.devices = {

@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Keep encrypted-root systemd initrd configuration compatible with Nixpkgs
+  that makes systemd initrd unconditional, while retaining the explicit toggle
+  on older supported option schemas.
+- Preserve Forgejo runner service name, static user, rootless Podman and private
+  `.runner` identity through an explicit unit instead of the removed Gitea
+  runner integration. Apply labels through configuration without re-enrollment;
+  only register absent state and refuse malformed existing identity files.
+- Avoid verbose authorization headers during temporary runner-token cleanup.
+
 - Fleet binary caches now use `keystone.os.binaryCaches.extra.<name>` with an
   enabled credential-free HTTPS URL and signing public key. Enabled fleet
   caches are prepended to Nix substituters and trusted keys.

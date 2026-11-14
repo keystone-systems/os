@@ -32,7 +32,7 @@ let
   provisionAgents = filterAttrs (_: a: a.git.provision) config.keystone.os.agents;
   hasProvisionAgents = provisionAgents != { };
 
-  # Systemd service name for the gitea-actions-runner instance
+  # Retain the deployed service/state identity across runner module changes.
   runnerServiceName = "gitea-runner-${utils.escapeSystemdPath cfg.runner.name}";
 
   # Get an agent's SSH public key from the keystone.keys registry
@@ -368,6 +368,12 @@ in
           let
             runnerSettings = {
               runner.file = ".runner";
+              runner.labels = [
+                "native:host"
+                "ubuntu-latest:docker://node:20-bookworm"
+                "ubuntu-22.04:docker://node:20-bookworm"
+                "ubuntu-20.04:docker://node:20-focal"
+              ];
             };
             runnerConfigFile =
               (pkgs.formats.yaml { }).generate "forgejo-runner-${cfg.runner.name}-config.yaml"
@@ -379,14 +385,12 @@ in
               export XDG_RUNTIME_DIR="/run/user/$uid"
               export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"
 
-              exec ${config.services.gitea-actions-runner.package}/bin/act_runner daemon --config ${runnerConfigFile}
+              exec ${lib.getExe pkgs.forgejo-runner} daemon --config ${runnerConfigFile}
             '';
           in
           {
             # Rootless podman for the runner user.
-            # The gitea-actions-runner module uses DynamicUser=true with User="gitea-runner".
-            # Declaring a static user with the same name causes systemd to reuse it
-            # (per the DynamicUser docs), giving us a stable user we can set up linger for.
+            # Keep the deployed static account and persistent legacy runner state.
             virtualisation.podman.enable = true;
 
             users.users.gitea-runner = {
@@ -445,11 +449,50 @@ in
             # Point the runner at the rootless podman socket by deriving
             # XDG_RUNTIME_DIR from the live service user at startup time.
             systemd.services.${runnerServiceName} = {
+              description = "Forgejo Actions Runner";
+              wantedBy = [ "multi-user.target" ];
+              wants = [ "network-online.target" ];
+              after = [
+                "network-online.target"
+                "forgejo-runner-podman-socket.service"
+                "provision-runner-token-${cfg.runner.name}.service"
+              ];
+              requires = [
+                "forgejo-runner-podman-socket.service"
+                "provision-runner-token-${cfg.runner.name}.service"
+              ];
+              path = with pkgs; [
+                bash
+                coreutils
+                curl
+                gawk
+                gitMinimal
+                gnused
+                nodejs
+                wget
+                jq
+              ];
+              environment = {
+                HOME = "/var/lib/gitea-runner/${cfg.runner.name}";
+                RUNNER_INSTANCE_DIR = "/var/lib/gitea-runner/${cfg.runner.name}";
+                RUNNER_BINARY = lib.getExe pkgs.forgejo-runner;
+                RUNNER_CONFIG = toString runnerConfigFile;
+                RUNNER_URL = "http://127.0.0.1:${toString cfg.httpPort}";
+                RUNNER_NAME = cfg.runner.name;
+                RUNNER_LABELS = concatStringsSep "," runnerSettings.runner.labels;
+              };
+              preStart = builtins.readFile ./scripts/prepare-runner.sh;
               serviceConfig = {
                 DynamicUser = mkForce false;
                 User = "gitea-runner";
                 Group = "gitea-runner";
                 ExecStart = mkForce runnerDaemonWrapper;
+                StateDirectory = "gitea-runner";
+                WorkingDirectory = "-/var/lib/gitea-runner/${cfg.runner.name}";
+                EnvironmentFile = "/var/lib/forgejo-runner/runner-token";
+                UMask = "0077";
+                Restart = "on-failure";
+                RestartSec = 2;
               };
             };
 
@@ -493,25 +536,8 @@ in
               script = builtins.readFile ./scripts/provision-runner-token.sh;
             };
 
-            # Use the official Forgejo runner (pkgs.forgejo-runner) rather than the
-            # older gitea act_runner (pkgs.gitea-actions-runner) that the module
-            # defaults to. Labels follow the standard Forgejo runner label format
-            # (see `forgejo-runner generate-config`); docker:// scheme is satisfied
-            # by the rootless podman socket via DOCKER_HOST above.
-            services.gitea-actions-runner.package = pkgs.forgejo-runner;
-            services.gitea-actions-runner.instances.${cfg.runner.name} = {
-              enable = true;
-              name = cfg.runner.name;
-              url = "http://127.0.0.1:${toString cfg.httpPort}";
-              settings = runnerSettings;
-              labels = [
-                "native:host"
-                "ubuntu-latest:docker://node:20-bookworm"
-                "ubuntu-22.04:docker://node:20-bookworm"
-                "ubuntu-20.04:docker://node:20-focal"
-              ];
-              tokenFile = "/var/lib/forgejo-runner/runner-token";
-            };
+            # Forgejo 13 retains runner.file support. Avoid NixOS's retired
+            # gitea runner module and a forced declarative identity migration.
           }
         ))
       ]);
