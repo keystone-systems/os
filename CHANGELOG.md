@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Forgejo native CI runs OS userspace tests via `bin/check-native.sh` on same-repository pull requests and pushes to main. It covers installer and boot security, remote administration, device enrollment, runner state, VM command logic, onboarding manifests and CLI dotfiles and identity handling. Nix module evaluation and booted VM tests remain separate.
+
 ### Changed
 
 - Keep encrypted-root systemd initrd configuration compatible with Nixpkgs
