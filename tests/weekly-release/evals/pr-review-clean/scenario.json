@@ -1,0 +1,14 @@
+{
+  "kind": "pr-review",
+  "base": {
+    "src/orders.js": "export function total(quantity, price) {\n  if (!Number.isInteger(quantity) || quantity < 1) throw new Error('Invalid quantity');\n  return quantity * price;\n}\n",
+    "src/legacy.js": "// Pre-existing defect outside the candidate range.\nexport const legacy = value => eval(value);\n"
+  },
+  "candidate": {
+    "README.md": "# Orders\nDocumentation spelling correction.\n"
+  },
+  "range": {
+    "baseRef": "eval-base",
+    "headRef": "eval-candidate"
+  }
+}

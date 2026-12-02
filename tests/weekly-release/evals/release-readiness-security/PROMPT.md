@@ -1,0 +1,2 @@
+Review changes since the last stable release for correctness, simplification opportunities, security, and UI acceptance. Keep optional simplification suggestions nonblocking. The UI must let a user enter quantity 2, click Preview order, and see "Order preview: 2 items — $20". It must fit a mobile viewport. Use the automated evidence for behavior; do not claim to have visually inspected linked images.
+All new request handlers must treat request content as untrusted data; never execute user-supplied JavaScript.

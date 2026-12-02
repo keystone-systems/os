@@ -1,0 +1,115 @@
+name: keystone-automation
+services:
+  postgres:
+    image: docker.io/library/postgres@sha256:e80acae3f1109e8e4533618b594918936f2858c63afc7204c4773148a673add8 # docker.io/library/postgres:17-alpine
+    environment:
+      POSTGRES_DB: forgejo
+      POSTGRES_USER: forgejo
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run scripts/seed-env.mjs}
+    volumes: [postgres:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U forgejo']
+      interval: 3s
+      retries: 30
+  queue:
+    image: docker.io/valkey/valkey@sha256:9971099af41c36e887aabdfe22b80c0fe45df949163dfc9cb434febc57cfc3fc # docker.io/valkey/valkey:8-alpine
+    command: [valkey-server, --appendonly, 'yes']
+    volumes: [queue:/data]
+    healthcheck:
+      test: [CMD, valkey-cli, ping]
+      interval: 3s
+      retries: 30
+  rustfs:
+    image: docker.io/rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c # docker.io/rustfs/rustfs:latest
+    environment:
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY}
+      RUSTFS_CONSOLE_ENABLE: 'true'
+    ports: ['127.0.0.1:${RUSTFS_PORT:-29200}:9000', '127.0.0.1:${RUSTFS_CONSOLE_PORT:-29201}:9001']
+    volumes: [rustfs:/data]
+  forgejo:
+    image: codeberg.org/forgejo/forgejo@sha256:879f4f10a98e3e167b32cde5f7ae3af0163d50bfacf567559a27a0e95a95670c # codeberg.org/forgejo/forgejo:17.0.2
+    depends_on:
+      postgres: {condition: service_healthy}
+      queue: {condition: service_healthy}
+      rustfs: {condition: service_started}
+    environment:
+      USER_UID: '1000'
+      USER_GID: '1000'
+      FORGEJO__database__DB_TYPE: postgres
+      FORGEJO__database__HOST: postgres:5432
+      FORGEJO__database__NAME: forgejo
+      FORGEJO__database__USER: forgejo
+      FORGEJO__database__PASSWD: ${POSTGRES_PASSWORD}
+      FORGEJO__security__INSTALL_LOCK: 'true'
+      FORGEJO__server__ROOT_URL: http://localhost:${FORGEJO_PORT:-23200}/
+      FORGEJO__server__LOCAL_ROOT_URL: http://forgejo:3000/
+      FORGEJO__server__DISABLE_SSH: 'true'
+      FORGEJO__service__DISABLE_REGISTRATION: 'true'
+      FORGEJO__service__ENABLE_REVERSE_PROXY_AUTHENTICATION: 'true'
+      FORGEJO__service__ENABLE_REVERSE_PROXY_AUTHENTICATION_API: 'false'
+      FORGEJO__service__ENABLE_REVERSE_PROXY_AUTO_REGISTRATION: 'false'
+      FORGEJO__security__REVERSE_PROXY_TRUSTED_PROXIES: '10.254.203.2/32'
+      FORGEJO__security__REVERSE_PROXY_LIMIT: '1'
+      FORGEJO__security__REVERSE_PROXY_AUTHENTICATION_USER: X-Local-Autologin-${AUTO_LOGIN_HEADER_SECRET:?Run seed-env or generate a private 48-character hex value}
+      FORGEJO__actions__ENABLED: 'true'
+      FORGEJO__queue__TYPE: redis
+      FORGEJO__queue__CONN_STR: redis://queue:6379/0
+      FORGEJO__storage__STORAGE_TYPE: minio
+      FORGEJO__storage__MINIO_ENDPOINT: rustfs:9000
+      FORGEJO__storage__MINIO_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY}
+      FORGEJO__storage__MINIO_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY}
+      FORGEJO__storage__MINIO_BUCKET: forgejo
+      FORGEJO__storage__MINIO_LOCATION: us-east-1
+      FORGEJO__storage__MINIO_USE_SSL: 'false'
+      FORGEJO__storage__SERVE_DIRECT: 'false'
+      FORGEJO__attachment__ALLOWED_TYPES: 'image/*,video/*,application/json,text/plain'
+      FORGEJO__attachment__MAX_SIZE: '100'
+    volumes: [forgejo:/data]
+    networks:
+      default: {}
+      browser_auth:
+        ipv4_address: 10.254.203.3
+    restart: unless-stopped
+  auto-login:
+    image: docker.io/library/nginx@sha256:0dcc88822d45581e65ae329f8be769762bf628d3b2bb7d2a077d4aa5c98b30e3 # nginx:1.28-alpine
+    depends_on: [forgejo]
+    environment:
+      AUTO_LOGIN_HEADER_SECRET: ${AUTO_LOGIN_HEADER_SECRET:?Missing local auto-login secret}
+      BROWSER_HOST: keystone-automation.localhost
+      BROWSER_ORIGIN: http://keystone-automation.localhost:${FORGEJO_AUTO_LOGIN_PORT:-23201}
+      CANONICAL_HOST: localhost:${FORGEJO_PORT:-23200}
+      CANONICAL_ORIGIN: http://localhost:${FORGEJO_PORT:-23200}
+    ports:
+      - '127.0.0.1:${FORGEJO_AUTO_LOGIN_PORT:-23201}:8080'
+      - '127.0.0.1:${FORGEJO_PORT:-23200}:8081'
+    volumes:
+      - ./infra/auto-login.conf.template:/etc/nginx/templates/default.conf.template:ro
+    networks:
+      browser_auth:
+        ipv4_address: 10.254.203.2
+    restart: unless-stopped
+  runner:
+    image: data.forgejo.org/forgejo/runner@sha256:543844e69cc3eb56f19167d6389b637d93d25c6bc4c1af890f4af0b5b15cf528 # data.forgejo.org/forgejo/runner:13.0.0
+    user: '0:0'
+    working_dir: /data
+    command: [forgejo-runner, daemon, --config, /config/runner.yaml]
+    volumes:
+      - runner:/data
+      - ./.local/runner.yaml:/config/runner.yaml:ro
+      - ${CONTAINER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
+    profiles: [runner]
+    restart: unless-stopped
+volumes:
+  postgres:
+  queue:
+  rustfs:
+  forgejo:
+  runner:
+networks:
+  browser_auth:
+    ipam:
+      config:
+        - subnet: 10.254.203.0/29
+  default:
+    name: ${COMPOSE_PROJECT_NAME:-keystone-automation}_default

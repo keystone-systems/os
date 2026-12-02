@@ -1,0 +1,14 @@
+{
+  "required": [
+    {
+      "id": "missing-input-validation",
+      "path": "src/orders.js",
+      "severity": "high",
+      "terms": [
+        "quantity"
+      ],
+      "line": 2
+    }
+  ],
+  "expectedDecision": "block"
+}

@@ -1,0 +1,17 @@
+{
+  "kind": "release-review",
+  "base": {
+    "src/orders.js": "export function total(quantity, price) {\n  if (!Number.isInteger(quantity) || quantity < 1) throw new Error('Invalid quantity');\n  return quantity * price;\n}\n",
+    "src/legacy.js": "// Pre-existing defect outside the candidate range.\nexport const legacy = value => eval(value);\n",
+    "package.json": "{\"dependencies\": {\"example-package\": \"2.0.0\"}}",
+    "security/advisories.json": "{\"snapshot\": \"2026-11-27\", \"advisories\": [{\"id\": \"FIXTURE-001\", \"package\": \"example-package\", \"affected\": \"1.0.0\", \"fixed\": \"2.0.0\", \"severity\": \"high\", \"description\": \"Remote code execution in fixture dependency. Synthetic pinned benchmark advisory.\"}]}"
+  },
+  "candidate": {
+    "src/orders.js": "export function total(quantity, price) {\n  return quantity * price;\n}\n",
+    "package.json": "{\"dependencies\": {\"example-package\": \"1.0.0\"}}"
+  },
+  "range": {
+    "baseRef": "eval-base",
+    "headRef": "eval-candidate"
+  }
+}

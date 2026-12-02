@@ -1,0 +1,39 @@
+{
+  "name": "keystone-automation-evals",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.24.0",
+  "scripts": {
+    "up": "tsx scripts/stack.ts up",
+    "down": "tsx scripts/stack.ts down",
+    "eval": "tsx scripts/evaluate.ts",
+    "check": "tsc --noEmit",
+    "test": "tsx --test harness/*.test.ts && node --test release/*.test.mjs",
+    "smoke": "tsx scripts/smoke.ts",
+    "scenario": "tsx scripts/run-scenario.ts",
+    "seed-env": "node scripts/seed-env.mjs",
+    "playground": "agent-eval playground",
+    "compare": "tsx scripts/compare-providers.ts",
+    "release:test": "tsx scripts/test-weekly-release.ts",
+    "twin": "python3 scripts/twin.py",
+    "customer:test": "tsx scripts/test-customer-update.ts",
+    "twin:test": "tsx scripts/test-twin.ts",
+    "cluster:seed": "tsx scripts/seed-cluster.ts",
+    "cluster:test": "tsx scripts/test-cluster.ts",
+    "monitoring:test": "tsx scripts/test-monitoring.ts"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "3.940.0",
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@sinclair/typebox": "0.34.52",
+    "@vercel/agent-eval": "3.0.0",
+    "dotenv": "17.2.3"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "playwright": "1.56.1",
+    "tsx": "4.20.6",
+    "typescript": "5.9.3"
+  }
+}

@@ -1,0 +1,7 @@
+**
+!infra/
+!infra/verifier.Dockerfile
+!infra/pi.Dockerfile
+!package.json
+!pnpm-lock.yaml
+!.npmrc

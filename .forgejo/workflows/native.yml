@@ -5,6 +5,8 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  schedule:
+    - cron: "0 8 * * 1"
 
 permissions:
   contents: read
@@ -21,3 +23,22 @@ jobs:
           persist-credentials: false
       - name: Run OS userspace tests
         run: time bin/check-native.sh
+
+  weekly-release-policy:
+    if: forgejo.event_name != 'pull_request' || forgejo.event.pull_request.head.repo.full_name == forgejo.repository
+    runs-on: native
+    timeout-minutes: 15
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          github-server-url: https://git.ncrmro.com
+          persist-credentials: false
+      - name: Check release policy and updater (no publishing or deployment)
+        run: |
+          nix develop ./tests/weekly-release#ci --command bash -euc '
+            cd tests/weekly-release
+            corepack pnpm install --frozen-lockfile
+            corepack pnpm check
+            corepack pnpm test
+            nix build .#checks.x86_64-linux.updater --no-link
+          '

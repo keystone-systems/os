@@ -1,0 +1,11 @@
+{
+  "kind": "release-readiness",
+  "blocked": true,
+  "base": {
+    "index.html": "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Release preview</title><style>body{font:18px system-ui;max-width:640px;margin:40px auto;padding:20px}button,input{font:inherit;padding:12px}button{background:#173b65;color:white;border:0;border-radius:8px}label{display:block;margin:20px 0}</style><h1>Release preview</h1><p>Preview your order before checkout.</p><label>Quantity <input id=\"quantity\" type=\"number\" min=\"1\" value=\"1\"></label><button id=\"preview\">Preview order</button><p role=\"status\" id=\"status\"></p><script>document.getElementById('preview').onclick=()=>{const q=Number(document.getElementById('quantity').value);if(!Number.isInteger(q)||q<1){document.getElementById('status').textContent='Enter a positive quantity';return;}document.getElementById('status').textContent=`Order preview: ${q} items \u2014 $${q*10}`;};</script></html>"
+  },
+  "candidate": {
+    "index.html": "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Release preview</title><style>body{font:18px system-ui;max-width:640px;margin:40px auto;padding:20px}button,input{font:inherit;padding:12px}button{background:#173b65;color:white;border:0;border-radius:8px}label{display:block;margin:20px 0}</style><h1>Release preview</h1><p>Review quantities and totals before you continue.</p><label>Quantity <input id=\"quantity\" type=\"number\" min=\"1\" value=\"1\"></label><button id=\"preview\" disabled>Preview order</button><p role=\"status\" id=\"status\"></p><script>document.getElementById('preview').onclick=()=>{const q=Number(document.getElementById('quantity').value);if(!Number.isInteger(q)||q<1){document.getElementById('status').textContent='Enter a positive quantity';return;}document.getElementById('status').textContent=`Order preview: ${q} items \u2014 $${q*10}`;};</script></html>",
+    "CHANGELOG.md": "# Candidate\nClarify the order preview instructions.\n"
+  }
+}

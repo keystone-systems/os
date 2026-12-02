@@ -1,0 +1,188 @@
+{
+  "status": "passed",
+  "duration": 61.81,
+  "metadata": {
+    "evaluationId": "1b8455cb-b2da-48bb-a04f-8916b4c87a31",
+    "repository": "foundry-evals/eval-1b8455cb-b2da-48bb-a04f-8916b4c87a31",
+    "evidence": {
+      "report": {
+        "decision": "approve",
+        "findings": [],
+        "evaluation_id": "1b8455cb-b2da-48bb-a04f-8916b4c87a31",
+        "base_sha": "a94d4b5de38e31e416ff863917d84a376c3377a2",
+        "head_sha": "9dba5e8ab352c71c7e9b99dbb7bde06492278ddc"
+      },
+      "workflowCompleted": true,
+      "reviewSha": "9dba5e8ab352c71c7e9b99dbb7bde06492278ddc",
+      "reviewState": "APPROVED",
+      "attachmentVerified": true,
+      "attachments": [
+        "http://localhost:13000/attachments/94285999-4038-4f46-b833-a2af5d5590d4",
+        "http://localhost:13000/attachments/4d6efcb6-3002-40eb-ba49-53ebaa6ccd2f",
+        "http://localhost:13000/attachments/88e643c7-6a89-47c5-93b9-37535a876fc8",
+        "http://localhost:13000/attachments/a74aae1d-4486-4cbe-b22c-46b0323c1163",
+        "http://localhost:13000/attachments/cc75d6d9-29e5-497d-9b44-6454ececf3a6",
+        "http://localhost:13000/attachments/68e3a346-a0f2-474d-89bb-46ef6245844e"
+      ],
+      "implementation": {
+        "id": "1b8455cb-b2da-48bb-a04f-8916b4c87a31",
+        "issue": 1,
+        "issueUrl": "http://127.0.0.1:13000/foundry-evals/eval-1b8455cb-b2da-48bb-a04f-8916b4c87a31/issues/1",
+        "pr": 2,
+        "prUrl": "http://localhost:13000/foundry-evals/eval-1b8455cb-b2da-48bb-a04f-8916b4c87a31/pulls/2",
+        "author": "foundry-implementer",
+        "reviewer": "foundry-bot",
+        "baseSha": "a94d4b5de38e31e416ff863917d84a376c3377a2",
+        "headSha": "9dba5e8ab352c71c7e9b99dbb7bde06492278ddc",
+        "currentHead": "9dba5e8ab352c71c7e9b99dbb7bde06492278ddc",
+        "currentBase": "a94d4b5de38e31e416ff863917d84a376c3377a2",
+        "reviewSha": "9dba5e8ab352c71c7e9b99dbb7bde06492278ddc",
+        "reviewState": "APPROVED",
+        "reviewReportVerified": true,
+        "implementationRun": 21,
+        "ciRun": 22,
+        "reviewRun": 23,
+        "workflowsCompleted": true,
+        "linkedIssue": true,
+        "open": true,
+        "changedFiles": [
+          "index.html"
+        ],
+        "protection": {
+          "branch_name": "main",
+          "rule_name": "main",
+          "enable_push": false,
+          "enable_push_whitelist": false,
+          "push_whitelist_usernames": [],
+          "push_whitelist_teams": [],
+          "push_whitelist_deploy_keys": false,
+          "enable_merge_whitelist": false,
+          "merge_whitelist_usernames": [],
+          "merge_whitelist_teams": [],
+          "enable_status_check": true,
+          "status_check_contexts": [
+            "foundry/ci",
+            "foundry/ui"
+          ],
+          "required_approvals": 1,
+          "enable_approvals_whitelist": true,
+          "approvals_whitelist_username": [
+            "foundry-bot"
+          ],
+          "approvals_whitelist_teams": [],
+          "block_on_rejected_reviews": true,
+          "block_on_official_review_requests": false,
+          "block_on_outdated_branch": false,
+          "dismiss_stale_approvals": true,
+          "ignore_stale_approvals": false,
+          "require_signed_commits": false,
+          "protected_file_patterns": "",
+          "unprotected_file_patterns": "",
+          "apply_to_admins": true,
+          "created_at": "2026-11-27T18:18:20Z",
+          "updated_at": "2026-11-27T18:18:20Z"
+        },
+        "statuses": [
+          {
+            "context": "foundry/ci",
+            "state": "success",
+            "creator": "foundry-bot",
+            "sha": "9dba5e8ab352c71c7e9b99dbb7bde06492278ddc"
+          },
+          {
+            "context": "foundry/ui",
+            "state": "success",
+            "creator": "ncrmro",
+            "sha": "9dba5e8ab352c71c7e9b99dbb7bde06492278ddc"
+          }
+        ],
+        "browser": {
+          "success": true,
+          "checks": {
+            "baselineMissing": true,
+            "emptyState": true,
+            "add": true,
+            "enter": true,
+            "rejectBlank": true,
+            "count": true,
+            "selectedFilter": true,
+            "activeFilter": true,
+            "completedFilter": true,
+            "persistence": true,
+            "mobile": true,
+            "uncomplete": true,
+            "safeText": true,
+            "noBrowserErrors": true
+          },
+          "errors": [],
+          "media": [
+            {
+              "name": "after.png",
+              "url": "http://localhost:13000/attachments/94285999-4038-4f46-b833-a2af5d5590d4",
+              "key": "attachments/9/4/94285999-4038-4f46-b833-a2af5d5590d4",
+              "sha256": "522523cd554b6eca06719b093feb64a083fb86939de04ea0c0488891e0165f67",
+              "bytes": 34391,
+              "revision": "9dba5e8ab352c71c7e9b99dbb7bde06492278ddc"
+            },
+            {
+              "name": "before.png",
+              "url": "http://localhost:13000/attachments/4d6efcb6-3002-40eb-ba49-53ebaa6ccd2f",
+              "key": "attachments/4/d/4d6efcb6-3002-40eb-ba49-53ebaa6ccd2f",
+              "sha256": "3871cd3e75e101a89f245097e6cb778ab9373a9c922a25a84fb5b5b1333886a3",
+              "bytes": 26972,
+              "revision": "a94d4b5de38e31e416ff863917d84a376c3377a2"
+            },
+            {
+              "name": "checks.json",
+              "url": "http://localhost:13000/attachments/88e643c7-6a89-47c5-93b9-37535a876fc8",
+              "key": "attachments/8/8/88e643c7-6a89-47c5-93b9-37535a876fc8",
+              "sha256": "7407c26abe464d846929f321cdaf162769c2ac7e3aff03c500019232687fd5b3",
+              "bytes": 391,
+              "revision": "9dba5e8ab352c71c7e9b99dbb7bde06492278ddc"
+            },
+            {
+              "name": "interaction.webm",
+              "url": "http://localhost:13000/attachments/a74aae1d-4486-4cbe-b22c-46b0323c1163",
+              "key": "attachments/a/7/a74aae1d-4486-4cbe-b22c-46b0323c1163",
+              "sha256": "a23e5f67f902f8ad7b7f9c640e0f13cc64f0cb1bd3ac4cc7ca73f0a9c039c5d5",
+              "bytes": 385692,
+              "revision": "9dba5e8ab352c71c7e9b99dbb7bde06492278ddc"
+            },
+            {
+              "name": "mobile.png",
+              "url": "http://localhost:13000/attachments/cc75d6d9-29e5-497d-9b44-6454ececf3a6",
+              "key": "attachments/c/c/cc75d6d9-29e5-497d-9b44-6454ececf3a6",
+              "sha256": "9f56fce1b710b4c1e44eb40cf65a1fff381f1a93f61a3cb77e55bcbe4bf3e47f",
+              "bytes": 28748,
+              "revision": "9dba5e8ab352c71c7e9b99dbb7bde06492278ddc"
+            }
+          ],
+          "image": "bf4e37dc8ccd226a62956683f0ae67f3c9db78cddf2df2de39bd5bbc83f68d7c"
+        }
+      }
+    },
+    "grade": {
+      "success": true,
+      "checks": {
+        "issue": true,
+        "agentPR": true,
+        "scope": true,
+        "immutableHead": true,
+        "unchangedMain": true,
+        "workflows": true,
+        "ci": true,
+        "uiStatus": true,
+        "independentReview": true,
+        "protection": true,
+        "browser": true,
+        "media": true
+      },
+      "matches": {},
+      "unexpected": []
+    }
+  },
+  "model": "default",
+  "outputPaths": {
+    "eval": "./outputs/eval.txt"
+  }
+}

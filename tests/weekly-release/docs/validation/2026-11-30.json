@@ -1,0 +1,259 @@
+{
+  "date": "2026-11-30",
+  "scope": "Local experiment only; no production activation",
+  "typecheck": "passed",
+  "typescriptAndJavaScriptTests": 25,
+  "pythonUpdaterTests": 5,
+  "nixosStorageRebootTest": "passed",
+  "weeklyRelease": [
+    {
+      "id": "8c8aebc2-1cd9-4387-8647-e55177ba65e2",
+      "blocked": false,
+      "seconds": 15.147,
+      "grade": {
+        "success": true,
+        "checks": {
+          "workflowPassed": true,
+          "duplicatePassed": true,
+          "singleRelease": true,
+          "signatureVerified": true,
+          "manifestMatches": true
+        },
+        "matches": {},
+        "unexpected": []
+      },
+      "evidence": {
+        "report": {
+          "evaluation_id": "8c8aebc2-1cd9-4387-8647-e55177ba65e2",
+          "base_sha": "02b7a39b47ce82ed0eb46736157583c31fb5d485",
+          "head_sha": "02b7a39b47ce82ed0eb46736157583c31fb5d485",
+          "decision": "approve",
+          "findings": []
+        },
+        "workflowCompleted": true,
+        "attachments": [],
+        "releaseReadiness": {
+          "firstStatus": "success",
+          "expectedFailure": false,
+          "duplicateStatus": "success",
+          "published": 1,
+          "signatureVerified": true,
+          "manifestMatches": true
+        }
+      },
+      "runIds": [
+        13,
+        14
+      ]
+    },
+    {
+      "id": "6f278302-6bea-4445-9e0e-2519d3046a78",
+      "blocked": true,
+      "seconds": 6.808,
+      "grade": {
+        "success": true,
+        "checks": {
+          "failedCheckBlocksWorkflow": true,
+          "unpublished": true
+        },
+        "matches": {},
+        "unexpected": []
+      },
+      "evidence": {
+        "report": {
+          "evaluation_id": "6f278302-6bea-4445-9e0e-2519d3046a78",
+          "base_sha": "e4eb19f65083721a906a4fd9120ac8e468d23998",
+          "head_sha": "e4eb19f65083721a906a4fd9120ac8e468d23998",
+          "decision": "block",
+          "findings": []
+        },
+        "workflowCompleted": true,
+        "attachments": [],
+        "releaseReadiness": {
+          "firstStatus": "failure",
+          "expectedFailure": true,
+          "published": 0,
+          "signatureVerified": false,
+          "manifestMatches": false
+        }
+      },
+      "runIds": [
+        15
+      ]
+    }
+  ],
+  "customerUpdate": {
+    "success": true,
+    "checks": {
+      "idempotentProposal": true,
+      "onlyGeneratedLockChanged": true,
+      "mainUnchanged": true,
+      "tamperRejected": true
+    },
+    "repository": "keystone-evals/customer-d14df2ff-440d-48ee-92a6-d1e6f3953c23"
+  },
+  "twinUpgrades": [
+    {
+      "success": true,
+      "checks": {
+        "startedExpectedRelease": true,
+        "tamperedManifestRejected": true,
+        "stagedClosure": true,
+        "scheduledWindowRespected": true,
+        "activatedTargetRelease": true,
+        "reportedHealthy": true,
+        "rebooted": true,
+        "bootedCandidate": true,
+        "dataRetained": true,
+        "kubernetesReady": true
+      },
+      "transferSeconds": 1.768,
+      "elapsedSeconds": 50.075,
+      "closure": "/nix/store/ngfi0jl2dynzrm8qd19k0l0kn9pnk7gv-nixos-system-nas-twin-26.11.20260903.0968519"
+    },
+    {
+      "success": true,
+      "checks": {
+        "startedExpectedRelease": true,
+        "tamperedManifestRejected": true,
+        "stagedClosure": true,
+        "scheduledWindowRespected": true,
+        "activatedTargetRelease": true,
+        "reportedHealthy": true,
+        "rebooted": true,
+        "bootedCandidate": true,
+        "dataRetained": true,
+        "kubernetesReady": true
+      },
+      "transferSeconds": 1.76,
+      "elapsedSeconds": 49.344,
+      "closure": "/nix/store/ryv51cfa2xdq3z1rr27ifqljj8ymffdk-nixos-system-nas-twin-26.11.20260903.0968519"
+    },
+    {
+      "success": true,
+      "checks": {
+        "startedExpectedRelease": true,
+        "tamperedManifestRejected": true,
+        "stagedClosure": true,
+        "scheduledWindowRespected": true,
+        "activatedTargetRelease": true,
+        "reportedHealthy": true,
+        "rebooted": true,
+        "bootedCandidate": true,
+        "dataRetained": true,
+        "kubernetesReady": true
+      },
+      "transferSeconds": 1.303,
+      "elapsedSeconds": 51.333,
+      "closure": "/nix/store/d1rpaynd28mnsh61ail5y3xfyiky2mpk-nixos-system-nas-twin-26.11.20260903.0968519"
+    }
+  ],
+  "cluster": [
+    {
+      "success": true,
+      "checks": {
+        "fluxReady": true,
+        "allVolumesOnDataPool": true,
+        "poolMounted": true,
+        "login": true,
+        "upload": true,
+        "downloadMatches": true,
+        "databaseRestore": true,
+        "rebooted": true,
+        "photoRetainedAfterReboot": true,
+        "thumbnailGenerated": true
+      },
+      "elapsedSeconds": 141.455
+    },
+    {
+      "success": true,
+      "checks": {
+        "fluxReady": true,
+        "allVolumesOnDataPool": true,
+        "poolMounted": true,
+        "login": true,
+        "upload": true,
+        "downloadMatches": true,
+        "databaseRestore": true,
+        "rebooted": true,
+        "photoRetainedAfterReboot": true
+      },
+      "elapsedSeconds": 102.3
+    }
+  ],
+  "monitoring": [
+    {
+      "success": true,
+      "checks": {
+        "hostVersionRecorded": true,
+        "grafanaDashboard": true,
+        "realUpdateFailure": true,
+        "webhookDelivered": true,
+        "failureRecorded": true,
+        "updateLogsRecorded": true,
+        "recovered": true
+      },
+      "notifications": [
+        {
+          "status": "firing",
+          "name": "Watchdog"
+        },
+        {
+          "status": "firing",
+          "name": "KeystoneUpdateFailed",
+          "host": "nas-twin"
+        }
+      ],
+      "elapsedSeconds": 106.456
+    }
+  ],
+  "applicationImageInventory": {
+    "images": [
+      "docker.io/grafana/alloy:v1.22.0@sha256:9acc2529bc1edb7f5b2bd801dd8334ebc80c158e3a9e5526ecd7c9a273d43189",
+      "docker.io/grafana/grafana:13.1.1@sha256:7cb8c64c4d57a57e734073f3cc94620adb24a0acb929bd80ba9f14017e3a975b",
+      "docker.io/grafana/loki:3.7.4@sha256:87f0a067673756a3cede1bcbf0c74875f7df9b09fddb53e399d0c576f756cfcc",
+      "docker.io/kiwigrid/k8s-sidecar:2.10.0@sha256:21b9fe7bb29d65caf2445ccbf96ff6eda5e589a92bd8f5188f957fe75b551d72",
+      "docker.io/library/busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4",
+      "docker.io/valkey/valkey:9.1.2-alpine@sha256:48332870af354a799964c0012ae1194a0bf2bf894eb508f945810596dc2d8d11",
+      "ghcr.io/cloudnative-pg/cloudnative-pg:1.28.0@sha256:34198e85b6e6dd81471cb1c3ee222ca5231b685220e7ae38a634d35ed4826a40",
+      "ghcr.io/cloudnative-pg/postgresql:18.6-standard-trixie@sha256:de572898499fab9406f0da51929da562f96f3be40ca79fafea8ec1a8d5b42065",
+      "ghcr.io/fluxcd/helm-controller:v1.6.3@sha256:16ada99456385100698a5d7adf90aba8a2089d987ab541c9566b6d7b0e897038",
+      "ghcr.io/fluxcd/kustomize-controller:v1.9.4@sha256:2b8bec54ffb6caf421bd2a6c005d27f567d5dd4db7feb55794fb51fcabd69b8f",
+      "ghcr.io/fluxcd/source-controller:v1.9.4@sha256:8a8ed0a57b8b86f561d5a4309a69f65e62f0cebe4de8801593c5ff35a3bc3c23",
+      "ghcr.io/immich-app/immich-machine-learning@sha256:f8b2869891c861a58dde969d86e7ea8a186e6059a55886632ee3249e51fb574a",
+      "ghcr.io/immich-app/immich-server@sha256:ae13784ffcfcce8f4178113eb6661602a1fd1912f3d539880b8ac0dd95fc8ac2",
+      "ghcr.io/tensorchord/vchord-scratch:pg18-v1.1.1@sha256:bdea43bed2a414e21bbf71767bf6f0739747ac480b267b51772dc214ac28dcb3",
+      "quay.io/kiwigrid/k8s-sidecar:2.10.0@sha256:21b9fe7bb29d65caf2445ccbf96ff6eda5e589a92bd8f5188f957fe75b551d72",
+      "quay.io/prometheus-operator/prometheus-config-reloader:v0.93.0@sha256:0ccb22ca9f3f6fd9f76ce95585d18bd2e363d421c534dde710be4bd13caa551d",
+      "quay.io/prometheus-operator/prometheus-config-reloader:v0.94.2@sha256:a1897c67478bc23434534e91ad3855280771196b1daf17144db9dbcb655bef71",
+      "quay.io/prometheus-operator/prometheus-operator:v0.93.0@sha256:a001ed10a3823bbf2410ea347796d0e35ff8decd24fb98acbe7ab9e98d431c39",
+      "quay.io/prometheus/alertmanager:v0.33.1@sha256:9e082985f56f4c8c9f724e18f2288c6708f472e56a5286b8863d080434ea065d",
+      "quay.io/prometheus/prometheus:v3.13.2-distroless@sha256:64f71bb84e03c855948418b0fc5dea53e9543d8e3fc9931598f583805507f05e",
+      "registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.19.1@sha256:85108987d044b18a098126732f98602df408888c0f7d456241f5abefb9744bc1"
+    ],
+    "unpinned": []
+  },
+  "failuresRetained": [
+    "ZFS import through whole-disk path failed after reboot; changed to standard pool import and reran persistence test.",
+    "Initial app PVCs used K3s root-disk default; configured the data-pool path before provisioning and verified every PV in the revised guest.",
+    "Helm image sha values included a duplicated sha256 prefix; corrected chart-specific value format and verified actual Pod references.",
+    "Alertmanager inherited a null child receiver route; explicitly replaced child routes and verified real webhook delivery.",
+    "Database restore test wrote into read-only container /tmp; moved the test dump to the writable data volume.",
+    "Container build scanned runtime storage despite ignore rules; now supplies a four-file build context.",
+    "Repeated runner registration reset declaration and left a job queued; reuse registration and rerun warm Actions scenarios.",
+    "Initial binary upload fixture did not validate PNG decoding; replaced it with a valid PNG and added thumbnail-generation acceptance."
+  ],
+  "limitations": [
+    "Component build statuses are fixtures; the publication job itself runs in real Forgejo Actions.",
+    "Host and component manifests are tested separately, not as a connected production pipeline.",
+    "Database restore is local and logical; off-host recovery and app-version migration rollback remain untested.",
+    "Activation rollback is unit-tested; automatic failed-boot recovery has not been demonstrated.",
+    "No live LLM scenario rerun, SMTP capture, multi-host HA, or physical Maia activation in this change.",
+    "Elapsed times use a warm host Nix store; no cold-build or NVMe write-reduction claim."
+  ],
+  "baseImageRestart": {
+    "sshReadySeconds": 18.51,
+    "dataRetained": true,
+    "candidateGcRootPresent": true
+  }
+}

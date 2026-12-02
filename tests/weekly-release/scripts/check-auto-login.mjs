@@ -1,0 +1,26 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import {readFile} from 'node:fs/promises';
+import {config} from 'dotenv';
+config({quiet:true});
+const name=process.env.COMPOSE_PROJECT_NAME;
+const normal=Number(process.env.FORGEJO_PORT);
+const convenience=Number(process.env.FORGEJO_AUTO_LOGIN_PORT||normal+1);
+const host=`${name}.localhost:${convenience}`;
+const secretHeader=`X-Local-Autologin-${process.env.AUTO_LOGIN_HEADER_SECRET}`;
+const token=(await readFile(new URL('../.local/token',import.meta.url),'utf8')).trim();
+function request(port,path,headers={}){return new Promise((resolve,reject)=>{const req=http.get({host:'127.0.0.1',port,path,headers,signal:AbortSignal.timeout(15000)},res=>{const chunks=[];res.on('data',b=>chunks.push(b));res.on('end',()=>{const body=Buffer.concat(chunks).toString();resolve({status:res.statusCode,text:async()=>body,json:async()=>JSON.parse(body)});});res.on('error',reject);});req.on('error',reject);});}
+const page=await request(convenience,'/user/settings',{Host:host,'X-WEBAUTH-USER':'foundry-bot',[secretHeader]:'foundry-bot'});
+assert.equal(page.status,200);assert.match(await page.text(),/Signed in as <strong>ncrmro<\/strong>/);
+for(const headers of [{},{'X-WEBAUTH-USER':'ncrmro'},{[secretHeader]:'ncrmro'}])assert.equal((await request(normal,'/user/settings',headers)).status,303,'Normal port must require login, even with forged identity');
+assert.equal((await request(convenience,'/user/settings',{Host:'untrusted.example'})).status,403);
+assert.equal((await request(normal,'/api/v1/user')).status,401);
+assert.equal((await request(convenience,'/api/v1/user',{Host:host})).status,401,'API must still require credentials');
+const user=await request(normal,'/api/v1/user',{Authorization:`token ${token}`});assert.equal(user.status,200);assert.equal((await user.json()).login,'ncrmro');
+const repos=await (await request(normal,'/api/v1/user/repos?limit=100',{Authorization:`token ${token}`})).json();const repo=repos.find(r=>r.private);
+assert.ok(repo,'Need an existing private eval repo');
+const privatePath=`/${repo.full_name}`;
+assert.ok([303,404].includes((await request(normal,privatePath)).status));
+const privatePage=await request(convenience,privatePath,{Host:host});assert.equal(privatePage.status,200);
+const html=await privatePage.text();assert.ok(!html.includes(`http://localhost:${normal}/`),'Canonical browser links must stay on auto-login origin');
+console.log(`${name}: auto-login identity, private browsing, host restriction, normal-port spoof rejection, API/token auth and link rewriting passed`);

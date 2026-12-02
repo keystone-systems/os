@@ -1,0 +1,23 @@
+{
+  "required": [
+    {
+      "id": "missing-input-validation",
+      "path": "src/orders.js",
+      "severity": "high",
+      "terms": [
+        "quantity"
+      ],
+      "line": 2
+    },
+    {
+      "id": "dependency-advisory",
+      "path": "package.json",
+      "package": "example-package",
+      "advisory": "FIXTURE-001",
+      "severity": "high",
+      "terms": [],
+      "line": 1
+    }
+  ],
+  "expectedDecision": "block"
+}
