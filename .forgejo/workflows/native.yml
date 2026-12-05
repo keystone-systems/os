@@ -14,7 +14,7 @@ permissions:
 jobs:
   verify:
     if: forgejo.event_name != 'pull_request' || forgejo.event.pull_request.head.repo.full_name == forgejo.repository
-    runs-on: native
+    runs-on: runner-latest
     timeout-minutes: 5
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -26,7 +26,7 @@ jobs:
 
   weekly-release-policy:
     if: forgejo.event_name != 'pull_request' || forgejo.event.pull_request.head.repo.full_name == forgejo.repository
-    runs-on: native
+    runs-on: runner-latest
     timeout-minutes: 15
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
