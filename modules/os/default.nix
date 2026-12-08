@@ -248,9 +248,6 @@ in
     ./ssh.nix
     ./eternal-terminal.nix
     ./airplay.nix
-    ./mail.nix
-    ./git-server
-    ./agents
     ./hypervisor.nix
     ./iphone-tether.nix
     ./ollama.nix

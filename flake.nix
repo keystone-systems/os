@@ -252,7 +252,7 @@
         default = ./modules/default.nix;
         diskoVmToolsCompat = ./modules/disko-vm-tools-compat.nix;
 
-        # Shared domain option (keystone.domain) — used by OS agents and server services
+        # Shared domain option (keystone.domain) — used by server services
         domain = ./modules/domain.nix;
 
         # Shared service registry (keystone.services.*) — declares which host runs each service
@@ -381,7 +381,7 @@
       #
       # CI runs check-* groups as parallel matrix jobs with per-group path
       # filtering. Individual checks remain available for local use:
-      #   nix build .#checks.x86_64-linux.agent-evaluation
+      #   nix build .#checks.x86_64-linux.os-evaluation
       checks.x86_64-linux =
         let
           pkgs = nixpkgs.legacyPackages.x86_64-linux;
@@ -457,16 +457,6 @@
             inherit pkgs lib;
             self = self;
           };
-          agentEvaluation = import ./tests/module/agent-evaluation.nix {
-            inherit
-              pkgs
-              lib
-              nixpkgs
-              sops-nix
-              home-manager
-              ;
-            self = self;
-          };
           templateEvaluation = import ./tests/module/template-evaluation.nix {
             inherit
               pkgs
@@ -510,9 +500,6 @@
             pkgs = ksPkgs;
             inherit lib ks;
           };
-          agentctlRegression = import ./tests/module/agentctl-regression.nix {
-            inherit pkgs;
-          };
           binaryCacheMerge = import ./tests/module/binary-cache-merge.nix {
             inherit pkgs lib self;
           };
@@ -534,28 +521,6 @@
               home-manager
               ;
           };
-          agentTaskLoopHashRegression = import ./tests/module/agent-task-loop-hash-regression.nix {
-            inherit pkgs lib;
-          };
-          agentTaskLoopPingPong = import ./tests/module/agent-task-loop-ping-pong.nix {
-            inherit pkgs lib;
-          };
-          agentTaskLoopInvalidPendingTask = import ./tests/module/agent-task-loop-invalid-pending-task.nix {
-            inherit pkgs lib;
-          };
-          agentRuntimeCoherence = import ./tests/module/agent-runtime-coherence.nix {
-            inherit pkgs lib;
-          };
-          agentQueueMigration = import ./tests/module/agent-queue-migration.nix {
-            inherit pkgs lib;
-          };
-          deepworkRemoval =
-            assert !(keystoneInputs ? deepwork);
-            assert !(self.packages.x86_64-linux ? deepwork-library-jobs);
-            assert !(self.packages.x86_64-linux ? keystone-deepwork-jobs);
-            pkgs.runCommand "deepwork-removal" { } ''
-              touch "$out"
-            '';
         in
         {
           # Individual checks — for local debugging (nix build .#checks.x86_64-linux.<name>)
@@ -571,7 +536,6 @@
           zrepl-backup-evaluation = zreplBackupEvaluation;
           device-backups-evaluation = deviceBackupsEvaluation;
           cached-user-share-evaluation = cachedUserShareEvaluation;
-          agent-evaluation = agentEvaluation;
           template-evaluation = templateEvaluation;
           notes-evaluation = notesEvaluation;
           template-update-channel = templateUpdateChannel;
@@ -628,15 +592,8 @@
           approve-exec-script = approveExecScript;
           polkit-keystone-approve-cache = polkitKeystoneApproveCache;
           polkit-update-session-inhibit = polkitUpdateSessionInhibit;
-          agentctl-regression = agentctlRegression;
           alloy-graceful-shutdown = alloyGracefulShutdown;
           theme-hook-transaction = themeHookTransaction;
-          agent-task-loop-hash-regression = agentTaskLoopHashRegression;
-          agent-task-loop-ping-pong = agentTaskLoopPingPong;
-          agent-task-loop-invalid-pending-task = agentTaskLoopInvalidPendingTask;
-          agent-runtime-coherence = agentRuntimeCoherence;
-          agent-queue-migration = agentQueueMigration;
-          deepwork-removal = deepworkRemoval;
           ks-hardware-key-register = ksHardwareKeyRegister;
           ks-age-identity = ksAgeIdentity;
           ks-dotfiles = ksDotfiles;
@@ -653,7 +610,6 @@
             ln -s ${deviceBackupsEvaluation} "$out/device-backups-evaluation"
             ln -s ${ollamaZfsDataset} "$out/ollama-zfs-dataset"
             ln -s ${cachedUserShareEvaluation} "$out/cached-user-share-evaluation"
-            ln -s ${agentEvaluation} "$out/agent-evaluation"
             ln -s ${templateEvaluation} "$out/template-evaluation"
             ln -s ${notesEvaluation} "$out/notes-evaluation"
             ln -s ${templateUpdateChannel} "$out/template-update-channel"
@@ -681,7 +637,6 @@
             ln -s ${self.checks.x86_64-linux.installer-manifest} "$out/installer-manifest"
             ln -s ${self.checks.x86_64-linux.installer-script} "$out/installer-script"
             ln -s ${self.checks.x86_64-linux.remote-admin-script} "$out/remote-admin-script"
-            ln -s ${agentctlRegression} "$out/agentctl-regression"
             ln -s ${keystoneSecretsMenu} "$out/keystone-secrets-menu"
             ln -s ${keystoneFingerprintMenu} "$out/keystone-fingerprint-menu"
             ln -s ${keystoneUpdateApproveFlow} "$out/keystone-update-approve-flow"
@@ -690,16 +645,6 @@
             ln -s ${powerWakeFallback} "$out/power-wake-fallback"
           '';
 
-          # Agent runtime and miscellaneous module tests
-          check-agents = pkgs.runCommand "check-agents" { } ''
-            mkdir -p "$out"
-            ln -s ${agentTaskLoopHashRegression} "$out/agent-task-loop-hash-regression"
-            ln -s ${agentTaskLoopPingPong} "$out/agent-task-loop-ping-pong"
-            ln -s ${agentTaskLoopInvalidPendingTask} "$out/agent-task-loop-invalid-pending-task"
-            ln -s ${agentRuntimeCoherence} "$out/agent-runtime-coherence"
-            ln -s ${agentQueueMigration} "$out/agent-queue-migration"
-            ln -s ${deepworkRemoval} "$out/deepwork-removal"
-          '';
         }
         // {
           hardware-keys = import ./tests/hardware-keys.nix {
@@ -828,7 +773,6 @@
               ;
             iso = self.lib.mkInstallerIso { inherit nixpkgs; };
             inherit (pkgs.keystone)
-              agents-e2e
               repo-sync
               ks
               zellij-tab-name

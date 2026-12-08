@@ -9,7 +9,7 @@ goal.
 
 ```
 1. Develop in a worktree branch or consumer flake (never dirty main)
-2. Push branch → PR → agent review (at least one)
+2. Push branch → PR on Forgejo → review (at least one)
 3. Squash-merge to main
 4. ks update --lock   ← pulls main, relocks, builds, pushes, deploys
 ```
@@ -31,17 +31,18 @@ this checkout — a dirty tree produces unpredictable builds.
 
 ### Worktree branches
 
-Worktrees live at the global standard `~/repos/{owner}/worktrees/{repo}/{type}/{branch-tail}/`, preserving the slash from the branch name. Use Conventional Commit types (`docs`, `feat`, `fix`, `milestone`, `spec`, `spike`, `refactor`, `chore`, `test`, `ci`, `perf`, `build`); prefix the branch tail with `M{N}-` when the work is tied to a milestone.
+Worktrees live beside the primary checkout at `~/repos/ks.systems/<repo>.worktrees/<prefix>/<slug>`, preserving the slash from the branch name. Use Conventional Commit types (`docs`, `feat`, `fix`, `milestone`, `spec`, `spike`, `refactor`, `chore`, `test`, `ci`, `perf`, `build`); prefix the branch tail with `M{N}-` when the work is tied to a milestone.
 
 ```bash
-git worktree add ~/repos/ncrmro/worktrees/keystone/feat/M1-fde-namespace -b feat/M1-fde-namespace
-cd ~/repos/ncrmro/worktrees/keystone/feat/M1-fde-namespace
+git -C ~/repos/ks.systems/os worktree add ~/repos/ks.systems/os.worktrees/feat/M1-fde-namespace -b feat/M1-fde-namespace
+cd ~/repos/ks.systems/os.worktrees/feat/M1-fde-namespace
 # develop, commit, push
 git push origin feat/M1-fde-namespace
-gh pr create
 ```
 
-`~/repos/ncrmro/worktrees/keystone/` is the single canonical worktree root. Do not create worktrees under `~/repos/ncrmro/keystone/worktrees/`, `~/.keystone/repos/.../.claude/worktrees/`, or other dotfile roots — those locations are being phased out.
+Then open a pull request on Forgejo (see [Pull request workflow](#pull-request-workflow)).
+
+`~/repos/ks.systems/os.worktrees/` is the single canonical worktree root. Do not create worktrees inside the primary checkout or under dotfile roots.
 
 ### Consumer flake changes
 
@@ -61,38 +62,33 @@ at activation time as `/run/current-system/keystone-system-flake`.
 When developing in a worktree, pass `--flake` explicitly:
 
 ```bash
-ks --flake ~/repos/ncrmro/worktrees/keystone/<type>/<branch-tail> update --dev
+ks --flake ~/repos/ks.systems/os.worktrees/<prefix>/<slug> update --dev
 ```
 
 No shell exports, no `KEYSTONE_SYSTEM_FLAKE` env var, no `NIXOS_CONFIG_DIR`.
 
 ## Review before merge
 
-Worktree branches MUST be reviewed by at least one agent (via PR) before merging
+Worktree branches MUST be reviewed by at least one reviewer (via PR) before merging
 to main. This catches regressions early, creates an audit trail, and ensures the
 change validates against CI before `ks update --lock` consumes it.
 
 ## Pull request workflow
 
-Agents shepherd PRs end-to-end per the `process.pr-shepherding` skill
-(24 rules covering draft delivery, CI stabilization, Copilot iteration,
-merge queue, post-merge verification). The operational loop has three
-stages.
+Forgejo at `https://git.ncrmro.com/ks.systems` is the canonical forge: pull
+requests, reviews, and merges happen there. The GitHub repositories under
+`keystone-systems` are push-only mirrors — never open a pull request on
+GitHub.
 
-### Stage 1 — Draft
-
-```bash
-gh pr create --draft --title "type(scope): subject" --body "...Closes #N..."
-gh pr checks --watch                 # watch PR-event CI to green
-```
-
-PR-event CI runs the cheap checks for fast feedback: `changes`, `eval`,
-`ks`, `scripts`, `desktop`, `agents`, `nixfmt`, `shellcheck`,
-`warm-cache`. The expensive `iso-build` is deferred to the merge queue
-(Stage 3) and will appear `skipping` on PR-event runs — that is
-expected.
-
-Do NOT undraft while CI is failing or in progress.
+1. Push the branch and open a pull request against `main` on Forgejo, with a
+   Conventional Commit title (`type(scope): subject`).
+2. Wait for the required checks to go green. The Forgejo workflow
+   `.forgejo/workflows/native.yml` runs the `verify` and
+   `weekly-release-policy` jobs on pull requests.
+3. Get at least one review and address the comments on follow-up commits.
+4. Squash-merge to `main` and delete the branch.
+5. Verify `main` is green on Forgejo, then push that exact `main` ref to the
+   GitHub mirror's `main`. Do not create GitHub-only history.
 
 ### Issue and milestone linkage
 
@@ -101,60 +97,20 @@ the current work stream, be assigned to the milestone — milestones
 are the unit of stakeholder-visible progress and an unassigned PR is
 invisible on the project board.
 
-```bash
-# Issue linkage lives in the PR body. Use a closing keyword
-# (Closes / Fixes / Resolves) ONLY if this PR fully resolves the issue;
-# the forge auto-closes the issue on merge. For partial work or PRs
-# under a tracking issue / epic, use a plain reference instead so the
-# issue stays open after merge:
-gh pr edit <PR> --body "...Closes #N..."         # full resolution
-gh pr edit <PR> --body "...Part of #N..."        # partial / epic
+Issue linkage lives in the PR body. Use a closing keyword
+(`Closes` / `Fixes` / `Resolves`) ONLY if the PR fully resolves the issue;
+the forge auto-closes the issue on merge. For partial work or PRs under a
+tracking issue / epic, use a plain reference (`Part of #N`) instead so the
+issue stays open after merge.
 
-# Milestone assignment is a separate field — no closing keyword in
-# the body. Set it on both the PR and its originating issue:
-gh pr edit <PR> --milestone "<milestone name>"
-gh issue edit <ISSUE> --milestone "<milestone name>"
-```
+Milestone assignment is a separate field — no closing keyword in the body.
+Set it on both the PR and its originating issue.
 
 Cross-repo references MUST use `owner/repo#N`; bare `#N` is ambiguous.
-If no milestone fits, check with the product agent before creating one
+If no milestone fits, check with the maintainers before creating one
 — milestones are a product artifact, not an engineering convenience.
 Merging a PR does not close its milestone; the forge closes a milestone
 only when every contained issue is closed.
-
-### Stage 2 — Ready for review + Copilot
-
-```bash
-gh pr ready <PR>
-gh pr edit <PR> --add-reviewer copilot-pull-request-reviewer
-```
-
-After Copilot files inline comments, address each on a follow-up commit
-with the conventional subject `<type>(scope): address Copilot review on
-PR #<PR>` (or `address post-merge Copilot review on PR #<PR>` for issues
-caught after a fast merge). Reply on the PR thread for each comment,
-then push and re-watch CI to green before re-requesting review.
-
-### Stage 3 — Merge queue
-
-```bash
-gh pr merge <PR> --auto --squash --delete-branch
-
-gh run list --event merge_group --limit 3       # find the queue run
-gh run watch <RUN_ID>                           # watch it to completion
-gh run view <RUN_ID> --log-failed               # if iso-build or another
-                                                # merge_group check fails
-# Fix, push — the merge queue automatically re-queues.
-
-gh pr view <PR> --json state,mergedAt           # verify merge landed
-```
-
-`iso-build` only runs under the `merge_group` event, against the final
-merged tree. Required gating checks for merge: all of the PR-event
-checks plus `iso-build` under merge_group.
-
-After the PR exits the queue, verify the default-branch CI is green on
-the merge commit.
 
 ## After merge: `ks update --lock`
 
@@ -168,7 +124,7 @@ ks update --lock
 This runs the full cycle: pull latest inputs, relock `flake.lock` (picking up
 your keystone change), build, push lock, and deploy. Even when the local system
 has `keystone.development = true`, `--lock` ensures the consumer flake lock
-points to the merged commit on GitHub — not the local checkout.
+points to the merged commit — not the local checkout.
 
 ## Verifying changes
 
@@ -180,10 +136,10 @@ nix flake check             # Full: repo-native checks and CI parity
 ks build                    # Home-manager profiles when host integration matters
 ```
 
-Agents MUST run `ks build` when a change affects host integration, generated
+Contributors MUST run `ks build` when a change affects host integration, generated
 assets, or behavior that isolated flake checks cannot validate.
 
-For sops user-home secrets, agents MUST ensure both sides of the contract are
+For sops user-home secrets, contributors MUST ensure both sides of the contract are
 updated together: the secret's sops file (`secrets/<host>.yaml`, or a
 shared/service file with matching entries in `secrets/recipients.nix`) must be
 encrypted to every host where that Home Manager user is installed, and the
@@ -240,19 +196,11 @@ generally works with `bin/test-e2e` too. It may also add wrapper
 defaults such as `--dev` and a default mode (`--e2e --headless`) when
 no mode flag is provided.
 
-## AI instruction regeneration
-
-AI instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`) are automatically
-regenerated from `archetypes.yaml` and the `conventions/` directory during
-`ks build`, `ks switch`, and `ks update --dev`. In development mode
-(`keystone.development = true`), these files are symlinked from the repository,
-and `ks switch` regenerates them as committable git diffs.
-
 ## Consumer-flake docs sync
 
 User-facing docs that ship into every scaffolded `keystone-config` repo
 (onboarding walkthrough, `mkSystemFlake` reference, ISO build + USB write,
-secrets PAT setup, agent prompt library) are **canonically located** in
+secrets PAT setup) are **canonically located** in
 `templates/default/docs/keystone/`. The keystone repo's own
 `docs/keystone/` directory is a flat set of in-repo symlinks pointing back
 into that template path.
@@ -277,9 +225,8 @@ To add a new shared doc:
    in its web UI, so the root path displays the same markdown as the
    template path.
 
-This sync is *not* regenerated by `ks build` / `ks switch` (the AI
-instruction flow above is separate). The docs are hand-authored content,
-not derived from `archetypes.yaml`.
+This sync is *not* regenerated by `ks build` / `ks switch`. The docs are
+hand-authored content.
 
 ## llm-agents input strategy
 

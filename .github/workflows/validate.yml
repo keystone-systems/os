@@ -71,7 +71,6 @@ jobs:
       check_ks: ${{ steps.pr-policy.outputs.check_ks || steps.merge-policy.outputs.check_ks || steps.call-policy.outputs.check_ks || 'true' }}
       check_scripts: ${{ steps.pr-policy.outputs.check_scripts || steps.merge-policy.outputs.check_scripts || steps.call-policy.outputs.check_scripts || 'true' }}
       check_desktop: ${{ steps.pr-policy.outputs.check_desktop || steps.merge-policy.outputs.check_desktop || steps.call-policy.outputs.check_desktop || 'true' }}
-      check_agents: ${{ steps.pr-policy.outputs.check_agents || steps.merge-policy.outputs.check_agents || steps.call-policy.outputs.check_agents || 'true' }}
       cached_user_share: ${{ steps.pr-policy.outputs.cached_user_share || steps.merge-policy.outputs.cached_user_share || steps.call-policy.outputs.cached_user_share || 'false' }}
       iso_build: ${{ steps.pr-policy.outputs.iso_build || steps.merge-policy.outputs.iso_build || steps.call-policy.outputs.iso_build || 'false' }}
       nixfmt: ${{ steps.pr-policy.outputs.nixfmt || steps.merge-policy.outputs.nixfmt || steps.call-policy.outputs.nixfmt || 'false' }}
@@ -114,7 +113,6 @@ jobs:
               - 'bin/**'
               - 'tests/module/pz-*.nix'
               - 'tests/module/keystone-*-menu.nix'
-              - 'tests/module/agentctl-*.nix'
               - 'tests/module/projects-schema.nix'
             check_desktop:
               - '.github/workflows/validate.yml'
@@ -123,20 +121,6 @@ jobs:
               - 'modules/desktop/**'
               - 'tests/module/desktop-*.nix'
               - 'tests/module/hyprland-*.nix'
-            check_agents:
-              - '.github/workflows/validate.yml'
-              - 'flake.nix'
-              - 'flake.lock'
-              - 'lib/binary-caches.nix'
-              - 'modules/os/agents/**'
-              - 'modules/os/default.nix'
-              - 'modules/terminal/**'
-              - 'tests/module/agent-task-loop-*.nix'
-              - 'tests/module/agent-runtime-coherence.nix'
-              - 'tests/module/agent-queue-migration.nix'
-              - 'tests/module/binary-cache-*.nix'
-              - 'tests/module/terminal-sandbox-binary-caches.nix'
-              - 'tests/module/zellij-*.nix'
             cached_user_share:
               - '.github/actions/nix-check/action.yml'
               - '.github/workflows/validate.yml'
@@ -171,7 +155,6 @@ jobs:
             echo "check_ks=${{ steps.filter.outputs.check_ks }}"
             echo "check_scripts=${{ steps.filter.outputs.check_scripts }}"
             echo "check_desktop=${{ steps.filter.outputs.check_desktop }}"
-            echo "check_agents=${{ steps.filter.outputs.check_agents }}"
             echo "cached_user_share=${{ steps.filter.outputs.cached_user_share }}"
             echo "iso_build=false"
             echo "nixfmt=${{ steps.filter.outputs.nixfmt }}"
@@ -188,7 +171,6 @@ jobs:
             echo "check_ks=true"
             echo "check_scripts=true"
             echo "check_desktop=true"
-            echo "check_agents=true"
             echo "cached_user_share=true"
             echo "iso_build=true"
             echo "nixfmt=true"
@@ -209,7 +191,6 @@ jobs:
             echo "check_ks=true"
             echo "check_scripts=true"
             echo "check_desktop=true"
-            echo "check_agents=true"
             echo "cached_user_share=true"
             echo "iso_build=${{ inputs.force_iso_build }}"
             echo "nixfmt=true"
@@ -266,19 +247,6 @@ jobs:
         with:
           check: checks.x86_64-linux.check-desktop
           cache-name: desktop
-          cache-branch-name: ${{ github.event_name == 'workflow_call' && inputs.cache_branch_name || '' }}
-          cachix-ci-auth-token: ${{ secrets.CACHIX_CI_AUTH_TOKEN }}
-
-  agents:
-    needs: changes
-    if: needs.changes.outputs.check_agents == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/nix-check
-        with:
-          check: checks.x86_64-linux.check-agents
-          cache-name: agents
           cache-branch-name: ${{ github.event_name == 'workflow_call' && inputs.cache_branch_name || '' }}
           cachix-ci-auth-token: ${{ secrets.CACHIX_CI_AUTH_TOKEN }}
 

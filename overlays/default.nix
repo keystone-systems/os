@@ -14,7 +14,6 @@ let
   # get evaluated in the wrong context when the overlay is applied by a consumer flake
   repo-sync-src = ../packages/repo-sync;
   zellij-tab-name-src = ../packages/zellij-tab-name;
-  agents-e2e-src = ../packages/agents-e2e;
   ks-src = ../packages/ks;
   lfs-s3-pkg-src = ../packages/lfs-s3;
   slidev-src = ../packages/slidev;
@@ -32,7 +31,6 @@ in
 
   keystone = {
     repo-sync = final.callPackage repo-sync-src { };
-    agents-e2e = final.callPackage agents-e2e-src { };
     ks = final.callPackage ks-src { };
     zellij-tab-name = final.callPackage zellij-tab-name-src { };
     # hyprpolkitagent and write-polkit-theme moved to ks.systems/desktop;

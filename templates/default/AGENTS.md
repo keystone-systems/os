@@ -148,7 +148,6 @@ update --lock` does the same thing as part of the full deploy.
 - `flake.lock` age (drift signal)
 - Ollama diagnostics
 - Per-host fleet health (other hosts' generations via SSH probe)
-- Agent service health and current task status
 - Desktop-trigger prerequisites: polkit agent, notification daemon,
   `pkexec` setuid bit
 
@@ -201,7 +200,7 @@ The platform — modules, packages, the `ks` CLI — is at
 understand *why* an option exists or what a module wires up, that's where to
 look:
 
-- `keystone/modules/` — NixOS modules (OS, server, desktop, agents)
+- `keystone/modules/` — NixOS modules (OS, server, desktop)
 - `ks.systems/terminal` — Home Manager terminal product
 - `keystone/lib/templates.nix` — the `mkSystemFlake` helper that turns your
   `flake.nix` into `nixosConfigurations` / `homeConfigurations` / `packages.iso`

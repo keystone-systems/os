@@ -36,8 +36,6 @@ Gmail requires an App Password when two-step verification is enabled (which it m
 
 ## Gmail Configuration
 
-### Human User (nixos-config)
-
 ```nix
 keystone.terminal.mail = {
   enable = true;
@@ -47,37 +45,6 @@ keystone.terminal.mail = {
   login = "nicholas@gmail.com";  # Gmail uses full email as login
   host = "imap.gmail.com";
   passwordCommand = "rbw get gmail-app-password";
-  smtp = {
-    host = "smtp.gmail.com";
-    port = 465;
-    encryption = "tls";
-  };
-  folders = {
-    sent = "[Gmail]/Sent Mail";
-    drafts = "[Gmail]/Drafts";
-    trash = "[Gmail]/Trash";
-  };
-};
-```
-
-### Agent (keystone.os.agents)
-
-Agents using a Gmail account follow the same pattern. The `passwordCommand` must read from wherever the agent's credentials are stored (typically a sops secret under /run/secrets/):
-
-```nix
-keystone.os.agents.drago = {
-  # ... other agent options ...
-};
-
-# In the agent's home-manager config (via home-manager.nix or users.nix extra config):
-keystone.terminal.mail = {
-  enable = true;
-  accountName = "gmail";
-  email = "agent@gmail.com";
-  displayName = "Drago";
-  login = "agent@gmail.com";
-  host = "imap.gmail.com";
-  passwordCommand = "cat /run/secrets/drago-gmail-app-password";
   smtp = {
     host = "smtp.gmail.com";
     port = 465;
@@ -116,8 +83,6 @@ Google Calendar's CalDAV endpoint requires OAuth2 — App Passwords do not grant
 
 ## iCloud Configuration
 
-### Human User (nixos-config)
-
 ```nix
 keystone.terminal.mail = {
   enable = true;
@@ -153,47 +118,6 @@ keystone.terminal.contacts = {
   url = "https://contacts.icloud.com";
   login = "user@icloud.com";
   passwordCommand = "rbw get icloud-app-password";
-};
-```
-
-### Agent (keystone.os.agents)
-
-```nix
-# In the agent's home-manager config:
-keystone.terminal.mail = {
-  enable = true;
-  accountName = "icloud";
-  email = "agent@icloud.com";
-  displayName = "Agent";
-  login = "agent@icloud.com";
-  host = "imap.mail.me.com";
-  passwordCommand = "cat /run/secrets/drago-icloud-app-password";
-  smtp = {
-    host = "smtp.mail.me.com";
-    port = 587;
-    encryption = "start-tls";
-  };
-  folders = {
-    sent = "Sent Messages";
-    drafts = "Drafts";
-    trash = "Deleted Messages";
-  };
-};
-
-keystone.terminal.calendar = {
-  enable = true;
-  accountName = "icloud";
-  url = "https://caldav.icloud.com";
-  login = "agent@icloud.com";
-  passwordCommand = "cat /run/secrets/drago-icloud-app-password";
-};
-
-keystone.terminal.contacts = {
-  enable = true;
-  accountName = "icloud";
-  url = "https://contacts.icloud.com";
-  login = "agent@icloud.com";
-  passwordCommand = "cat /run/secrets/drago-icloud-app-password";
 };
 ```
 

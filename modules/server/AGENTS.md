@@ -1,7 +1,7 @@
 # Server Module — Editing Guide (`modules/server/`)
 
 This guide covers conventions for editing the server module. For the full user-facing
-reference, see `docs/server.md`.
+reference, see `docs/os/server.md`.
 
 ## Service Pattern
 
@@ -35,13 +35,11 @@ generate `virtualHosts` and DNS records automatically.
 |---------|-----------|------|--------|
 | immich | photos | 2283 | tailscale |
 | vaultwarden | vaultwarden | 8222 | tailscale |
-| forgejo | git | 3001 | tailscale |
 | grafana | grafana | 3002 | tailscale |
 | prometheus | prometheus | 9090 | tailscale |
 | loki | loki | 3100 | tailscale |
 | headscale | mercury | 8080 | **public** |
 | miniflux | miniflux | 8070 | tailscale |
-| mail | mail | 8082 | tailscale |
 | adguard | adguard.home | 3000 | tailscaleAndLocal |
 | seaweedfs | s3 | 8333 | tailscale |
 | journal-remote | journal | dynamic† | tailscale |
@@ -68,12 +66,11 @@ service enabled
 
 ## Domain Architecture
 
-`keystone.domain` is the shared TLD for both server services and OS agents:
+`keystone.domain` is the shared TLD for server services:
 
 ```nix
 keystone.domain = "example.com";
 keystone.server.services.immich.enable = true;  # → photos.example.com
-keystone.os.agents.drago = {};                   # → agent-drago@example.com
 ```
 
 Each service has a `subdomain` option (defaults to service name, can be overridden).
@@ -87,6 +84,6 @@ share a port — no manual check needed.
 recommended config (e.g., `keystone.domain == null`). Evaluation always succeeds;
 only deploy warns.
 
-**Legacy modules**: `vpn`, `mail`, `headscale` use the old
+**Legacy modules**: `vpn`, `headscale` use the old
 pattern (configure service only; consumer handles nginx/TLS/access). Migration to
 `services.*` pattern is pending.

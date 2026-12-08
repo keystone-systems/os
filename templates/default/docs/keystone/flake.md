@@ -78,12 +78,14 @@ Skip a hook entirely if you have nothing fleet-wide to apply at that scope.
 
 Global service-to-host wiring. Keystone validates each `*.host` matches a
 declared host, then auto-enables both the server and any clients on the
-fleet.
+fleet. `git.host` and `mail.host` are registry metadata only: Forgejo and
+mail run in Kubernetes from `ks.systems/services`, so no NixOS server is
+enabled for them.
 
 ```nix
 keystoneServices = {
-  git.host = "server";       # forgejo runs on `server`, every host gets the SSH config
-  mail.host = "server";      # stalwart runs on `server`, every host gets aliases
+  git.host = "server";       # host that fronts Forgejo (metadata only)
+  mail.host = "server";      # host that fronts mail (metadata only)
   monitoring.host = "server";
 };
 ```

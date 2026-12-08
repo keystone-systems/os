@@ -143,15 +143,15 @@ let
       }
     ];
 
-    # SeaweedFS alongside forgejo (validates no port conflict)
-    seaweedfs-with-forgejo = eval "seaweedfs-with-forgejo" [
+    # SeaweedFS alongside grafana (validates no port conflict)
+    seaweedfs-with-grafana = eval "seaweedfs-with-grafana" [
       {
         keystone = {
           domain = "example.com";
           server = {
             enable = true;
             services.seaweedfs.enable = true;
-            services.forgejo.enable = true;
+            services.grafana.enable = true;
           };
         };
       }
@@ -251,7 +251,7 @@ pkgs.runCommand "test-server-evaluation"
     echo "  - seaweedfs-minimal: SeaweedFS with defaults"
     echo "  - seaweedfs-with-s3-config: SeaweedFS with S3 credentials file"
     echo "  - seaweedfs-custom: SeaweedFS with custom ports and subdomain"
-    echo "  - seaweedfs-with-forgejo: SeaweedFS alongside Forgejo (no port conflict)"
+    echo "  - seaweedfs-with-grafana: SeaweedFS alongside Grafana (no port conflict)"
     echo "  - journal-remote-proxy: Journal HTTPS proxy registration"
     echo "  - grafana-locked-dashboards: keystone dashboards are provisioned outside development mode"
     echo "  - grafana-development-dashboards: keystone dashboards are not provisioned in development mode"

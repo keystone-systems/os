@@ -20,9 +20,8 @@ nix run home-manager/master -- switch --flake ~/repos/ncrmro/nixos-config#<user>
 What this covers:
 
 - Everything under `keystone.terminal.*` — shell, editor, zellij, AI
-  extensions, conventions install, agent-assets, mcp configs, secrets-CLI
-  wrappers.
-- Per-user files in `$HOME` (config files, scripts, layouts, agent assets).
+  extensions, mcp configs, secrets-CLI wrappers.
+- Per-user files in `$HOME` (config files, scripts, layouts).
 - Per-user `~/.config/nix/nix.conf` — but only via home-manager `home.file`
   writes, not via `nix.settings`. The existing Darwin block in
   `ks.systems/terminal` writes flake/nix-command experimental features
@@ -108,7 +107,7 @@ who don't want nix-darwin.
 | Disk steady-state | +500MB–2GB (retained generations) | — |
 
 The important property: **most everyday edits touch home-manager**
-(terminal config, AI extensions, conventions, mcp configs). Those rebuilds
+(terminal config, AI extensions, mcp configs). Those rebuilds
 do **not** re-derive the system-toplevel — they evaluate and activate at
 home-manager speed. The system layer only re-evaluates when system-level
 modules change.

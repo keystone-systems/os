@@ -15,9 +15,9 @@ git-committed consumer flake (e.g., `nixos-config` or `keystone-config`).
 Enabling a service wires up both the server and its clients across the fleet.
 A typical deployment:
 
-- **Workstation** — primary desktop, GPU, agents, full development environment
+- **Workstation** — primary desktop, GPU, full development environment
 - **Laptop** — thin client, remotes into workstation via SSH or Eternal Terminal
-- **Server/NAS** — headless services (Forgejo, Grafana, Immich, mail, DNS, monitoring)
+- **Server/NAS** — headless services (Grafana, Immich, DNS, monitoring)
 - **Offsite/VPS** — backup target, public-facing reverse proxy, or Headscale coordinator
 
 `ks update --lock` deploys the current host by default. Pass a comma-separated
@@ -25,11 +25,10 @@ list to deploy multiple: `ks update --lock ocean,mercury`.
 
 ## Modules
 
-- `modules/os/` — Core OS: storage, Secure Boot, TPM, users, SSH, agents, containers, Tailscale
-- `modules/os/agents/` — Autonomous agent service accounts: task loop, scheduler, desktop, mail
+- `modules/os/` — Core OS: storage, Secure Boot, TPM, users, SSH, containers, Tailscale
 - `ks.systems/terminal` input — Home Manager terminal product for headless, desktop, Linux, and macOS users
 - `modules/desktop/` — keystone glue only (`keystone-glue.nix`); the desktop implementation lives in the ks.systems/desktop flake (the `desktop` input)
-- `modules/server/` — Server services: DNS, mail, monitoring, Forgejo, Grafana, Immich, Vaultwarden
+- `modules/server/` — Server services: DNS, monitoring, Grafana, Immich, Vaultwarden
 - `modules/notes/` — Zettelkasten notebook management via zk
 
 ## Docs
@@ -38,7 +37,7 @@ list to deploy multiple: `ks update --lock ocean,mercury`.
 - `docs/milestones/` — product deliverables, one dir per GitHub milestone (`M<N>-<slug>/`)
 - `docs/specs/` — normative requirement specs (`REQ-NNN-<slug>.md`, flat files)
 - `docs/releases/` — release artifacts and per-tag release notes
-- `docs/{os,desktop,agents,cluster,research,posts}/` — topical guides and supporting material
+- `docs/{os,desktop,cluster,research,posts}/` — topical guides and supporting material
 - `conventions/` — project-level conventions (process, code style, archetypes)
 
 ## Packages
@@ -53,7 +52,7 @@ list to deploy multiple: `ks update --lock ocean,mercury`.
 
 | Module | Description |
 |---|---|
-| `operating-system` | Core OS — storage, Secure Boot, TPM, users, agents (includes disko + lanzaboote) |
+| `operating-system` | Core OS — storage, Secure Boot, TPM, users (includes disko + lanzaboote) |
 | `server` | Server services (includes domain) |
 | `desktop` | Desktop environments — re-export of ks.systems/desktop plus keystone glue |
 | `hardwareKey` | YubiKey/FIDO2 support |
@@ -90,11 +89,11 @@ under `~/repos/OWNER/REPO/`; `~/.keystone/repos/OWNER/REPO/` is legacy fallback 
 
 ## Pull request workflow
 
-PR mechanics — draft → Copilot review → merge queue, plus issue and
-milestone linkage — live in
+PR mechanics — Forgejo pull request → required checks → review →
+squash-merge → mirror `main` to GitHub, plus issue and milestone linkage —
+live in
 [`CONTRIBUTOR.md` § Pull request workflow](CONTRIBUTOR.md#pull-request-workflow).
-Agents follow that section for every PR; the canonical source is the
-`process.pr-shepherding` skill convention.
+Follow that section for every PR.
 
 ## Tailscale service ordering
 

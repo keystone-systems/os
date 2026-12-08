@@ -167,5 +167,4 @@ Their replacements, where one exists:
 | Removed | Use instead |
 | --- | --- |
 | `ks install` | `ks-fleet install` (nixos-anywhere against the ISO's sshd) |
-| `ks agent-loop` | the agent task-loop shell script (always used now) |
 | `ks menu update` | nothing — the Walker update menu is gated off |

@@ -419,7 +419,7 @@ more reliable on flaky networks or shared IPs.
 
 - More hosts: copy `hosts/laptop/` to a new directory, adjust `configuration.nix`
   and `hardware.nix`, add the host name to `flake.nix`.
-- Services (mail, monitoring, photos, etc.): see the keystone main repo's
+- Services (monitoring, photos, etc.): see the keystone main repo's
   `modules/server/` for opt-in service modules.
 - Desktop environment: `hosts/<name>/configuration.nix` can enable
   `keystone.desktop.enable = true;` for Hyprland + Walker.

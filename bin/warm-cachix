@@ -19,23 +19,11 @@ TOKEN="${CACHIX_AUTH_TOKEN:-}"
 IN_CI="${CI:-}"
 
 CURATED_ATTRS=(
-    .#packages.x86_64-linux.agent-coding-agent
-    .#packages.x86_64-linux.agent-mail
-    .#packages.x86_64-linux.chrome-devtools-mcp
-    .#packages.x86_64-linux.fetch-email-source
-    .#packages.x86_64-linux.fetch-forgejo-sources
-    .#packages.x86_64-linux.fetch-github-sources
-    .#packages.x86_64-linux.forgejo-cli-ex
-    .#packages.x86_64-linux.forgejo-project
-    .#packages.x86_64-linux.grafana-mcp
-    .#packages.x86_64-linux.keystone-conventions
     .#packages.x86_64-linux.ks
     .#packages.x86_64-linux.lfs-s3
-    .#packages.x86_64-linux.podman-agent
     .#packages.x86_64-linux.repo-sync
     .#packages.x86_64-linux.slidev
     .#packages.x86_64-linux.zellij-tab-name
-    .#packages.x86_64-linux.zesh
 )
 
 WATCHLIST_REGEX='(claude-code|codex|gemini-cli|opencode|himalaya|yazi|walker|hyprland|hypr[a-z-]*|aquamarine|xdg-desktop-portal-hyprland|llm-agents)'

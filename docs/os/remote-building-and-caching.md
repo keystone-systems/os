@@ -44,9 +44,6 @@ have no effect. An enabled entry MUST set both `url` and `publicKey`, and its UR
 MUST use credential-free HTTPS. URI user-info and credential-bearing query
 parameters are rejected.
 
-The same enabled caches are passed into Keystone's Podman agent sandbox so
-containerized builds use the system's trust policy.
-
 Keystone holds only cache-reader configuration. Cache writer credentials and
 private signing keys MUST remain in the publishing system, such as a trusted CI
 runner or the fleet's secret store.

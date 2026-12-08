@@ -45,7 +45,7 @@ For full details, see [Screen Recording](screen-recording.md).
 
 ### Setup
 
-Slidev is pre-installed on all keystone desktop and agent profiles via `pkgs.keystone.slidev`. The `slidev` command is available immediately — no npm install needed.
+Slidev is pre-installed on all keystone desktop profiles via `pkgs.keystone.slidev`. The `slidev` command is available immediately — no npm install needed.
 
 To create a new presentation:
 

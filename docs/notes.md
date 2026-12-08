@@ -1,17 +1,16 @@
 ---
 title: Notes
-description: Shared zk note-taking system for humans and agents
+description: zk note-taking system for notes, reports, and project hubs
 ---
 
 # Notes
 
-Keystone uses a shared `zk` notebook model for human notes, agent notes, and
-workflow-generated reports. The same system supports quick captures, durable
+Keystone uses a `zk` notebook model for notes and reports. The same system
+supports quick captures, durable
 knowledge notes, decision records, operational reports, and archived project
 history.
 
-For a human user, the notebook usually lives at `~/notes`. For OS agents, it
-usually lives at `/home/agent-{name}/notes/`.
+The notebook usually lives at `~/notes`.
 
 ## Why notes matter in Keystone
 
@@ -26,27 +25,13 @@ discovery.
 That project metadata is used by Keystone Desktop and related project tooling
 that needs repo URLs, summaries, and current state.
 
-### Long-term memory for agents
-
-Agents use their notes repo as long-term memory.
-
-That includes:
-
-- project hub notes,
-- report chains,
-- decision records,
-- promoted research output, and
-- other durable artifacts that should survive beyond the current task run.
-
 ### Automatic sync
 
-Keystone automatically fetches and pushes the notes repo on a timer.
+Keystone automatically fetches and pushes the notes repo on a timer through
+`keystone-notes-sync`.
 
-- Human users typically rely on `keystone-notes-sync` for `~/notes`
-- OS agents use `agent-{name}-notes-sync` for `/home/agent-{name}/notes`
-
-This makes the notes repo usable as shared state between the human operator,
-desktop project navigation and agent workflows.
+This makes the notes repo usable as shared state between the human operator
+and desktop project navigation.
 
 When `keystone.notes.daily.enable = true`, the same sync path also keeps
 `daily.md` pointed at today's dated journal note (for example
@@ -63,30 +48,6 @@ Use the notes system to:
 - store recurring reports such as diagnostics and reviews, and
 - preserve completed work in an archive without breaking the graph.
 
-The notes system is shared. Humans and agents should both write into the same
-structure and use the same linking and tagging model.
-
-## Executive assistant task loop
-
-The `executive_assistant/task_loop` workflow uses zk notes as its coordination
-state.
-
-For this workflow:
-
-- the human operator's notes repo is the canonical coordination ledger,
-- active work should be represented as zk notes rather than a separate YAML task
-  ledger,
-- milestone, issue, pull request, assignee, and source references should live
-  in frontmatter fields, and
-- GitHub refs should use `gh:<owner>/<repo>#<number>` while Forgejo refs should
-  use `fj:<owner>/<repo>#<number>`,
-- tags should remain within the existing namespaces such as `project/<slug>`,
-  `repo/<owner>/<repo>`, `status/<value>`, and `source/<value>`.
-
-The workflow also maintains a dated executive-assistant daily note that rolls
-unfinished work forward by linking existing task notes instead of copying task
-bodies into a new note each day.
-
 ## Notebook layout
 
 The current notes model uses these groups:
@@ -102,7 +63,7 @@ The current notes model uses these groups:
 
 New or older notebooks may start with only the core `zk` groups scaffolded by
 the notes module. If your notebook does not yet have `reports/` or `archive/`,
-run the notes repair workflow to normalize it to the current model.
+create them to match the current model.
 
 ## Note types and flow
 
@@ -128,13 +89,12 @@ Example:
 project: "keystone"
 repos:
   - "git@github.com:ncrmro/keystone.git"
-  - "ssh://forgejo@git.ncrmro.com:2222/drago/notes.git"
 tags: [index, project/keystone, status/active]
 ---
 ```
 
-Use the declared remote URLs as the source of truth. Humans and agents should
-derive `repo/<owner>/<repo>` tags and local checkout paths from those URLs:
+Use the declared remote URLs as the source of truth. Derive
+`repo/<owner>/<repo>` tags and local checkout paths from those URLs:
 
 - keystone-managed repos: `~/.keystone/repos/{owner}/{repo}`
 - non-keystone project repos: `$HOME/code/{owner}/{repo}`
@@ -143,8 +103,6 @@ derive `repo/<owner>/<repo>` tags and local checkout paths from those URLs:
 
 Reports belong in `reports/`. Use them for:
 
-- `ks.doctor` output,
-- agent research output,
 - review writeups,
 - operational checks, and
 - other dated run results.
@@ -168,13 +126,9 @@ Keystone uses a tight tag set. The most important tags are:
 - `status/active`
 - `status/archived`
 - `source/human`
-- `source/agent`
-- `source/agent`
-- `source/agent/ks-doctor`
 
-Prefer links and frontmatter over inventing new tags. Agents should be
-especially conservative about creating new tags outside the established
-namespaces.
+Prefer links and frontmatter over inventing new tags. Be conservative about
+creating new tags outside the established namespaces.
 
 Use wikilinks for internal note references:
 
@@ -182,9 +136,9 @@ Use wikilinks for internal note references:
 See [[202603241230]] for the latest fleet health report.
 ```
 
-## Human workflow
+## Everyday workflow
 
-For a human operator, the normal pattern is:
+The normal pattern is:
 
 ```bash
 # Create a durable note
@@ -290,38 +244,7 @@ When reopening a report note, usually update:
 If the report belongs to a recurring series, keep the series link structure
 consistent so the history remains easy to follow.
 
-## Agent workflow
-
-Agents should write durable output into the notebook
-instead of leaving it only in scratch files or workflow output folders.
-
-The new notes workflows are:
-
-- `/notes.project` to create or refresh a hub note
-- `/notes.report` to create a standardized report note
-- `/notes.doctor` to repair and normalize a notebook
-- `/notes.process_inbox` to review and promote fleeting notes
-
-Typical agent behavior:
-
-- search for an existing hub and related reports before starting work,
-- write material decisions into `decisions/` or a report note,
-- mirror important decisions into the related issue or pull request,
-- link new reports back to the hub note.
-
-Agents are configured to put durable workflow output into notes automatically
-when that output should be kept. Common examples include:
-
-- spike output,
-- research summaries,
-- status reports,
-- review writeups, and
-- refreshed project hubs.
-
-That is what turns notes into long-term memory instead of just temporary task
-scratch space.
-
-### Example: human report capture
+## Example: report capture
 
 ```bash
 cat system_diagnostics.log | zk new reports/ \
@@ -332,30 +255,18 @@ cat system_diagnostics.log | zk new reports/ \
   --extra source_ref="system_diagnostics.log"
 ```
 
-### Example: agent report flow
-
-An agent running `ks.doctor` should create a report note in `reports/`, tag it
-as `report/keystone-system`, `repo/ncrmro/nixos-config`, and
-`source/agent/ks-doctor`, link it to the previous report in the same series,
-and update a relevant system or operations hub if one exists.
-
 ## Where this is configured
 
 - The home-manager notes module syncs the notes repo and can scaffold a zk
   notebook for human users. When `keystone.notes.daily.enable = true`, it also
   rotates `daily.md` to the current `journal/YYYY-MM-DD.md` target before the
   sync commit/push step.
-- OS agents use the same notebook model in their agent-space.
-- The AI command layer exposes the notes workflows across the supported coding
-  agents, with tool-specific UX differences.
 - Notes sync is handled by `repo-sync`, which clones if absent and then
   fetches, commits, rebases, and pushes changes automatically.
 
 ## Related docs
 
-- [Terminal](https://git.ncrmro.com/ks.systems/terminal/src/branch/main/docs/terminal/terminal.md) for the terminal environment and AI command support
-- [Agents](agents/agents.md) for human-side agent interaction
-- [OS Agents](agents/os-agents.md) for agent-space provisioning and notes sync
+- [Terminal](https://git.ncrmro.com/ks.systems/terminal/src/branch/main/docs/terminal/terminal.md) for the terminal environment
 
 For the authoritative policy and CLI details, see:
 

@@ -2,8 +2,8 @@
 #
 # Grafana Alloy is a telemetry collector that ships logs to Loki and metrics
 # to Prometheus. This module provides standard keystone telemetry shipping
-# with pre-configured processing for agent logs (journal priority mapping,
-# task/step extraction, and structured metadata).
+# with pre-configured processing for journal logs (priority mapping and
+# unit labels).
 #
 {
   lib,
@@ -110,7 +110,7 @@ in
 
           ${staticLabels}
 
-          // Extract log level and agent-relevant fields from journal
+          // Extract log level and unit fields from journal
           stage.json {
             expressions = {
               priority = "PRIORITY",
@@ -127,31 +127,11 @@ in
             template = "{{ if eq . \"0\" }}emergency{{ else if eq . \"1\" }}alert{{ else if eq . \"2\" }}critical{{ else if eq . \"3\" }}error{{ else if eq . \"4\" }}warning{{ else if eq . \"5\" }}notice{{ else if eq . \"6\" }}info{{ else }}debug{{ end }}"
           }
 
-          // Extract agent name from syslog identifier (agent-drago-task-loop -> drago)
-          stage.regex {
-            source = "syslog_identifier"
-            expression = "^agent-(?P<agent_name>[^-]+)-(?:task-loop|scheduler|notes-sync)$"
-          }
-
-          // Extract step and task from structured log tags
-          stage.regex {
-            source = "message"
-            expression = "\\[step=(?P<agent_step>[a-z]+)\\](?:\\[task=(?P<agent_task>[^\\]]+)\\])?"
-          }
-
           stage.labels {
             values = {
               level = "priority",
               unit = "unit",
               user_unit = "user_unit",
-              agent = "agent_name",
-              agent_step = "agent_step",
-            }
-          }
-
-          stage.structured_metadata {
-            values = {
-              task = "agent_task",
             }
           }
 

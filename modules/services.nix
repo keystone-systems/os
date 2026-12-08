@@ -3,9 +3,6 @@
 # Shared top-level options declaring which host runs each infrastructure service.
 # Set once per infrastructure, consumed by multiple modules:
 #
-#   - modules/os/mail.nix: auto-enables Stalwart when hostName matches services.mail.host
-#   - modules/os/git-server.nix: auto-enables Forgejo when hostName matches services.git.host
-#   - modules/os/agents.nix: agentctl provision uses mail.host for secret recipients
 #   - modules/os/users.nix: bridges forgejo.enable into home-manager when git.host is set
 #   - ks.systems/terminal: installs Forgejo clients when forgejo.enable is true
 #
@@ -72,9 +69,9 @@ in
       default = null;
       example = "ocean";
       description = ''
-        The networking.hostName of the mail server.
-        Auto-enables Stalwart on that host. Used by agentctl provision
-        to determine mail-password secret recipients.
+        The networking.hostName of the host that fronts the mail server.
+        Registry metadata only. Mail runs in Kubernetes (ks.systems/services);
+        no NixOS service is enabled from this option.
       '';
     };
 
@@ -83,8 +80,10 @@ in
       default = null;
       example = "ocean";
       description = ''
-        The networking.hostName of the git server.
-        Auto-enables Forgejo on that host. Used by terminal to install forgejo-cli.
+        The networking.hostName of the host that fronts Forgejo.
+        Registry metadata only. Forgejo runs in Kubernetes (ks.systems/services);
+        no NixOS service is enabled from this option. Used by terminal to
+        install forgejo-cli.
       '';
     };
 

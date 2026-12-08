@@ -33,8 +33,6 @@ in
   };
 
   config = lib.mkIf (config.keystone.os.enable && cfg.enable) {
-    # The textfile directory tmpfiles rule lives in agents/notes.nix (the
-    # producer). This module only configures the node exporter (the consumer).
     services.prometheus.exporters.node = lib.mkIf cfg.nodeExporter.enable {
       enable = true;
       enabledCollectors = [

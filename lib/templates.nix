@@ -338,7 +338,7 @@ let
         # Home Manager runs the keystone terminal module for the installer
         # admin so the live ISO ships starship/zoxide/helix/git config that
         # matches the installed-system experience. Heavy submodules (mail,
-        # calendar, agent-mail, forgejo, grafana, etc.) stay off
+        # calendar, forgejo, grafana, etc.) stay off
         # because each `keystone.terminal.<feature>.enable` flag defaults
         # to false and the installer admin HM config below only sets the
         # root `keystone.terminal.enable = true` — not any opt-in subsystem.
@@ -504,8 +504,8 @@ let
             # Home Manager configuration for the installer admin user.
             # The keystone terminal module is imported with only its root
             # `keystone.terminal.enable = true;` — none of the opt-in
-            # subsystems (mail, calendar, agent-mail, forgejo,
-            # grafana, secrets tooling, etc.) are enabled, so they no-op under
+            # subsystems (mail, calendar, forgejo, grafana, secrets
+            # tooling, etc.) are enabled, so they no-op under
             # their own `mkIf` guards. This keeps the ISO closure small
             # without the `_module.args.terminalMinimal` argument that
             # historically wrapped this site — that gate caused an infinite
@@ -836,11 +836,6 @@ rec {
         "sshKeys"
       ];
       sharedUsers = shared.users or { };
-      # Agent identities applied to every host's keystone.os.agents.
-      # The module system merges this attrset with any per-host
-      # keystone.os.agents declarations, so hosts can add agents without
-      # losing the fleet-wide set.
-      sharedAgents = shared.agents or { };
       # NixOS modules applied OS-wide on every host.
       sharedSystemModules = shared.systemModules or [ ];
       # Home Manager modules applied per-user on every host.
@@ -1011,9 +1006,6 @@ rec {
                 # NixOS system activation (which overwrites ~/.ssh/authorized_keys).
                 users.users.${adminUsername}.openssh.authorizedKeys.keys = adminSshKeys;
               }
-              ++ lib.optional (sharedAgents != { }) {
-                keystone.os.agents = sharedAgents;
-              }
               ++ lib.optional (defaultSecretsDir != null) {
                 keystone.secrets.dir = lib.mkDefault defaultSecretsDir;
               }
@@ -1115,7 +1107,6 @@ rec {
           ) vmImageHosts;
         in
         {
-          agents-e2e = self.packages.${installerSystem}.agents-e2e;
           installerTargetsJson = pkgs.writeText "installer-targets.json" (builtins.toJSON installerTargets);
           iso = mkInstallerIsoForFlake {
             system = installerSystem;

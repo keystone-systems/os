@@ -486,7 +486,7 @@ gpu-screen-recorder \
 
 ## Contributing
 
-Found an issue or have a feature request? See [CLAUDE.md](../CLAUDE.md) for contribution guidelines.
+Found an issue or have a feature request? See [CONTRIBUTOR.md](../../CONTRIBUTOR.md) for contribution guidelines.
 
 Common enhancement requests:
 

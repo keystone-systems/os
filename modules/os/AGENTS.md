@@ -1,7 +1,7 @@
 # OS Module — Editing Guide (`modules/os/`)
 
 This guide covers conventions for editing the OS module. For the full user-facing
-reference (option schemas, examples, deployment patterns), see `docs/os-agents.md`.
+reference (option schemas, examples, deployment patterns), see `docs/os/`.
 
 ## Storage (`storage.nix`)
 
@@ -97,8 +97,6 @@ See `docs/os/hardware-keys.md` for the enrollment workflow.
 | Tailscale        | `keystone.os.tailscale`                | VPN client                               |
 | iPhone Tether    | `keystone.os.iphoneTether.enable`      | libimobiledevice + usbmuxd               |
 | Ollama           | `keystone.os.ollama`                   | LLM runtime                              |
-| Mail             | `keystone.mail.host`                   | Stalwart (auto-enables on matching host) |
-| Git Server       | `keystone.os.gitServer`                | Forgejo + agent repo provisioning        |
 | Journal Remote   | `keystone.os.journalRemote`            | Port 19532, Tailscale-only               |
 
 ## Deployment Patterns
@@ -112,12 +110,7 @@ See `docs/os/hardware-keys.md` for the enrollment workflow.
 ## Development and Testing
 
 - `bash packages/ks/ks.sh --help` — run `ks` directly without rebuilding (it's a plain shell script)
-- `agentctl` uses `replaceVars` and **cannot** be tested without a rebuild
 - `./bin/build-vm terminal` — fast VM with host Nix store mounted via 9P
 - `./bin/virtual-machine --name keystone-test-vm --start` — full Libvirt VM with Secure Boot + TPM
 
-See `docs/testing-vm.md` for full VM testing procedure.
-
-## Agent Provisioning
-
-For agent-specific options and provisioning, see `modules/os/agents/AGENTS.md`.
+See `docs/os/testing-vm.md` for full VM testing procedure.

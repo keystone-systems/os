@@ -60,9 +60,9 @@ keystone.lib.mkSystemFlake {
   };
 
   keystoneServices = {
-    git.host        = "server";   # Forgejo runs on `server`; every other host
-    mail.host       = "server";   # gets the matching client config wired up
-    monitoring.host = "server";   # without you having to repeat yourself.
+    git.host        = "server";   # Name the host that fronts each service once;
+    mail.host       = "server";   # every other host gets the matching client
+    monitoring.host = "server";   # config without you having to repeat yourself.
   };
 
   hosts = {
@@ -177,8 +177,6 @@ entry in `hosts = { ... }` and the directory under `hosts/` in sync.
 
 - [`flake.md`](flake.md) — full `mkSystemFlake` argument + output reference
 - [`onboarding.md`](onboarding.md) — step-by-step first-host walkthrough
-- [`system-agent-prompts.md`](system-agent-prompts.md) — prompts for
-  asking your AI agent to handle common workflows
 - Keystone's helper source:
   [`lib/templates.nix`](https://github.com/ncrmro/keystone/blob/main/lib/templates.nix)
 - sops-nix: [Mic92/sops-nix](https://github.com/Mic92/sops-nix)

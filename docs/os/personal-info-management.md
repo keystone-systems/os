@@ -259,24 +259,6 @@ The module enables desktop notifications by default:
 - **Rest started** — "Take a break!"
 - **Long rest started** — "Long break time!"
 
-## OS Agents
-
-Agents provisioned via `keystone.os.agents` automatically receive email, calendar, and contacts when mail is enabled. No extra configuration is needed — credentials are derived from the agent's mail account.
-
-| Tool      | Agent Config                                                 |
-| --------- | ------------------------------------------------------------ |
-| Himalaya  | `keystone.terminal.mail.enable = true` (auto-configured)     |
-| Calendula | `keystone.terminal.calendar.enable = true` (auto-configured) |
-| Cardamum  | `keystone.terminal.contacts.enable = true` (auto-configured) |
-
-Verify an agent's access:
-
-```bash
-agentctl drago exec himalaya envelope list
-agentctl drago exec calendula calendars list
-agentctl drago exec cardamum addressbooks list
-```
-
 ## Stalwart DAV Endpoints
 
 All CalDAV/CardDAV access goes through Stalwart's built-in DAV support:

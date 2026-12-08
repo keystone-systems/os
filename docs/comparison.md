@@ -13,10 +13,9 @@ across platforms.
 | Self-hosted services | One-toggle enable with auto TLS/DNS                                                         | Manual or Docker             | Manual or Docker            | Manual or Docker        | Manual or Docker          |
 | Desktop environment  | Hyprland (tiling, 15 themes)                                                                | Aqua (proprietary)           | Explorer (proprietary)      | GNOME                   | Hyprland                  |
 | Terminal environment | Zsh + Helix + Zellij + AI tools                                                             | Zsh + user choice            | PowerShell / WSL            | Bash + user choice      | Zsh + user choice         |
-| AI agents            | Sandboxed OS users with own UID, SSH keys, email, desktop ([compare](agents/comparison.md)) | Third-party only             | Third-party only            | Third-party only        | Third-party only          |
 | Rollbacks            | Instant (NixOS generations + ZFS snapshots)                                                 | Time Machine (slow)          | System Restore (unreliable) | Snapper (if configured) | Timeshift (if configured) |
 | Secure Boot          | Custom key enrollment via lanzaboote                                                        | Apple Secure Boot            | Microsoft keys              | shim-signed             | No                        |
-| Multi-user           | Declarative user accounts + agents                                                          | Yes                          | Yes                         | Yes                     | Yes                       |
+| Multi-user           | Declarative user accounts                                                                   | Yes                          | Yes                         | Yes                     | Yes                       |
 
 ## keystone.terminal Cross-Platform
 
@@ -28,7 +27,7 @@ runs in userspace, it works anywhere Nix runs.
 
 Full integration. The terminal module is applied via `home-manager.nixosModules.home-manager`
 inside your NixOS configuration. Everything works out of the box including hardware key
-support, system-level agent integration, and service coordination.
+support and service coordination.
 
 ```nix
 # In your NixOS flake

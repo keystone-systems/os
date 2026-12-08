@@ -30,7 +30,6 @@ keystone.server = {
   services = {
     immich.enable = true;      # -> photos.example.com
     vaultwarden.enable = true; # -> vaultwarden.example.com
-    forgejo.enable = true;     # -> git.example.com
   };
 };
 ```
@@ -67,13 +66,11 @@ modules/server/
 | ----------- | ------------ | ---- | ----------------- | ------------------ |
 | immich      | photos       | 2283 | tailscale         | maxBodySize=50G    |
 | vaultwarden | vaultwarden  | 8222 | tailscale         |                    |
-| forgejo     | git          | 3001 | tailscale         |                    |
 | grafana     | grafana      | 3002 | tailscale         |                    |
 | prometheus  | prometheus   | 9090 | tailscale         |                    |
 | loki        | loki         | 3100 | tailscale         |                    |
 | headscale   | mercury      | 8080 | **public**        | VPN control server |
 | miniflux    | miniflux     | 8070 | tailscale         |                    |
-| mail        | mail         | 8082 | tailscale         | Stalwart admin     |
 | adguard     | adguard.home | 3000 | tailscaleAndLocal | DNS admin          |
 
 ## Configuration Reference
@@ -202,12 +199,10 @@ keystone.headscale = {
     services = {
       immich.enable = true;
       vaultwarden.enable = true;
-      forgejo.enable = true;
       grafana.enable = true;
       prometheus.enable = true;
       loki.enable = true;
       miniflux.enable = true;
-      mail.enable = true;
       adguard.enable = true;
     };
   };

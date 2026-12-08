@@ -263,7 +263,7 @@ git add .sops.yaml secrets/
 git commit -m "chore: rekey secrets"
 ```
 
-The YubiKey identity file is provided by `keystone.terminal.ageYubikey` — see the [Terminal Module](terminal.md#secrets-rekeying-ks-secrets-rekey) docs for configuration.
+The YubiKey identity file is provided by `keystone.terminal.ageYubikey` — see the [Terminal Module](https://git.ncrmro.com/ks.systems/terminal/src/branch/main/docs/terminal/terminal.md) docs for configuration.
 
 ### 5. Commit and Rebuild
 

@@ -44,22 +44,6 @@ zk integration may be restructured.
 `.commitPrefix`, `.sync.enable`, `.daily.enable`, `.daily.symlinkPath`,
 `.daily.journalPath`, `.daily.dateFormat`, `.zk.enable`
 
-### `keystone.terminal.conventions` — Agent instruction generation
-
-| | |
-|---|---|
-| **Module** | `ks.systems/terminal/modules/terminal/conventions.nix` |
-| **Flag** | `keystone.terminal.conventions.enable` (defaults to `keystone.experimental`) |
-| **Milestone** | [v2 — Un-experimental](https://github.com/ncrmro/keystone/milestone/10) |
-
-Reads `archetypes.yaml` and generates tool-native instruction files
-(`~/.claude/CLAUDE.md`, `~/.gemini/GEMINI.md`, `~/.codex/AGENTS.md`).
-In development mode, also generates `~/.keystone/repos/AGENTS.md`.
-
-**Why experimental**: The archetype schema, convention composition model, and
-generated file format are actively evolving. Role definitions and convention
-assignment patterns may change.
-
 ### `keystone.os.zram` — Compressed RAM swap
 
 | | |

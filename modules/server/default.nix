@@ -15,7 +15,7 @@
 #
 #     services.immich.enable = true;      # -> photos.example.com, port 2283, tailscale
 #     services.vaultwarden.enable = true; # -> vaultwarden.example.com, port 8222
-#     services.forgejo.enable = true;     # -> git.example.com, port 3001
+#     services.grafana.enable = true;     # -> grafana.example.com, port 3002
 #   };
 #
 # Port Allocation Registry:
@@ -23,12 +23,10 @@
 #   -----|--------------|-------------
 #   2283 | immich       |
 #   3000 | adguard      | Admin UI
-#   3001 | forgejo      | HTTP
 #   3002 | grafana      |
 #   3100 | loki         |
 #   8070 | miniflux     |
 #   8080 | headscale    |
-#   8082 | mail         | Stalwart admin
 #   8222 | vaultwarden  |
 #   8333 | seaweedfs    | S3-compatible API (proxied); 8880/8888/9333 internal
 #   9090 | prometheus   |
@@ -54,7 +52,6 @@ in
   imports = [
     # Legacy modules (to be migrated)
     ./vpn.nix
-    ./mail.nix
     ./monitoring.nix
     ./headscale.nix
 
@@ -66,13 +63,11 @@ in
     # Service modules
     ./services/immich.nix
     ./services/vaultwarden.nix
-    ./services/forgejo.nix
     ./services/grafana
     ./services/prometheus.nix
     ./services/loki.nix
     ./services/headscale.nix
     ./services/miniflux.nix
-    ./services/mail.nix
     ./services/adguard.nix
     ./services/seaweedfs.nix
     ./services/journal-remote.nix
@@ -87,10 +82,6 @@ in
     # Legacy options (keep for backwards compatibility)
     vpn = {
       enable = lib.mkEnableOption "VPN server with Headscale (Kubernetes-based)";
-    };
-
-    mail = {
-      enable = lib.mkEnableOption "Mail server (legacy module)";
     };
 
     monitoring = {
