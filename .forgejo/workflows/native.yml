@@ -33,8 +33,8 @@ jobs:
             mkdir -p "$SHIM/bin"
             printf 'ci:x:%s:%s:ci:%s:/bin/sh\n' "$(id -u)" "$(id -g)" "$HOME" > "$SHIM/passwd"
             printf 'ci:x:%s:\n' "$(id -g)" > "$SHIM/group"
-            openssh=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#openssh)
-            nss_wrapper=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#nss_wrapper)
+            openssh=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#openssh^out)
+            nss_wrapper=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#nss_wrapper^out)
             cat > "$SHIM/bin/ssh-keygen" <<EOF
           #!/bin/sh
           exec env LD_PRELOAD=$nss_wrapper/lib/libnss_wrapper.so NSS_WRAPPER_PASSWD=$SHIM/passwd NSS_WRAPPER_GROUP=$SHIM/group $openssh/bin/ssh-keygen "\$@"
