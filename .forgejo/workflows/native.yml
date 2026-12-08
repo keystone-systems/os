@@ -22,7 +22,27 @@ jobs:
           github-server-url: https://git.ncrmro.com
           persist-credentials: false
       - name: Run OS userspace tests
-        run: time bin/check-native.sh
+        env:
+          SHIM: ${{ runner.temp }}/nss-shim
+        run: |
+          set -euo pipefail
+          # runner-latest runs jobs under a mapped uid with no passwd entry, and
+          # ssh-keygen refuses to start without one. Give only ssh-keygen an
+          # identity: Nix openssh plus nss_wrapper share one libc.
+          if ! getent passwd "$(id -u)" >/dev/null; then
+            mkdir -p "$SHIM/bin"
+            printf 'ci:x:%s:%s:ci:%s:/bin/sh\n' "$(id -u)" "$(id -g)" "$HOME" > "$SHIM/passwd"
+            printf 'ci:x:%s:\n' "$(id -g)" > "$SHIM/group"
+            openssh=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#openssh)
+            nss_wrapper=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#nss_wrapper)
+            cat > "$SHIM/bin/ssh-keygen" <<EOF
+          #!/bin/sh
+          exec env LD_PRELOAD=$nss_wrapper/lib/libnss_wrapper.so NSS_WRAPPER_PASSWD=$SHIM/passwd NSS_WRAPPER_GROUP=$SHIM/group $openssh/bin/ssh-keygen "\$@"
+          EOF
+            chmod +x "$SHIM/bin/ssh-keygen"
+            export PATH="$SHIM/bin:$PATH"
+          fi
+          time bin/check-native.sh
 
   weekly-release-policy:
     if: forgejo.event_name != 'pull_request' || forgejo.event.pull_request.head.repo.full_name == forgejo.repository
@@ -34,6 +54,10 @@ jobs:
           github-server-url: https://git.ncrmro.com
           persist-credentials: false
       - name: Check release policy and updater (no publishing or deployment)
+        env:
+          # The runner's shared /tmp/ci-xdg cache is not writable by every job uid.
+          XDG_CACHE_HOME: ${{ runner.temp }}/xdg-cache
+          COREPACK_HOME: ${{ runner.temp }}/corepack
         run: |
           nix develop ./tests/weekly-release#ci --command bash -euc '
             cd tests/weekly-release
