@@ -419,8 +419,8 @@ more reliable on flaky networks or shared IPs.
 
 - More hosts: copy `hosts/laptop/` to a new directory, adjust `configuration.nix`
   and `hardware.nix`, add the host name to `flake.nix`.
-- Services (monitoring, photos, etc.): see the keystone main repo's
-  `modules/server/` for opt-in service modules.
+- Services (monitoring, photos, etc.): run them in Kubernetes. Keystone
+  manages only the host and ships no NixOS-native application modules.
 - Desktop environment: `hosts/<name>/configuration.nix` can enable
   `keystone.desktop.enable = true;` for Hyprland + Walker.
 - Day-to-day updates: `ks update` (relocks the consumer flake, rebuilds, and

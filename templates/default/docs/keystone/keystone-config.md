@@ -60,9 +60,8 @@ keystone.lib.mkSystemFlake {
   };
 
   keystoneServices = {
-    git.host        = "server";   # Name the host that fronts each service once;
-    mail.host       = "server";   # every other host gets the matching client
-    monitoring.host = "server";   # config without you having to repeat yourself.
+    git.host  = "server";   # Name the host that fronts each service once;
+    mail.host = "server";   # every other host gets the matching client config.
   };
 
   hosts = {

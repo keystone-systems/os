@@ -926,100 +926,6 @@ let
         touch $out
       '';
 
-    journal-remote-server = eval "journal-remote-server" [
-      {
-        keystone = {
-          domain = "example.com";
-          hosts.ocean = {
-            hostname = "journal-server";
-            role = "server";
-            journalRemote = true;
-          };
-          os = {
-            enable = true;
-            storage = {
-              type = "zfs";
-              devices = [ "/dev/vda" ];
-            };
-            users.testuser = {
-              fullName = "Test User";
-              initialPassword = "testpass";
-              admin = true;
-            };
-          };
-        };
-        networking.hostName = "journal-server";
-        networking.hostId = "deadbeef";
-        fileSystems."/" = {
-          device = lib.mkForce "rpool/crypt/system";
-          fsType = lib.mkForce "zfs";
-        };
-      }
-    ];
-
-    journal-remote-client = eval "journal-remote-client" [
-      {
-        keystone = {
-          domain = "example.com";
-          hosts.ocean = {
-            hostname = "ocean";
-            role = "server";
-            journalRemote = true;
-          };
-          os = {
-            enable = true;
-            storage = {
-              type = "zfs";
-              devices = [ "/dev/vda" ];
-            };
-            journalRemote.serverHost = "ocean";
-            users.testuser = {
-              fullName = "Test User";
-              initialPassword = "testpass";
-              admin = true;
-            };
-          };
-        };
-        networking.hostName = "workstation";
-        networking.hostId = "deadbeef";
-        fileSystems."/" = {
-          device = lib.mkForce "rpool/crypt/system";
-          fsType = lib.mkForce "zfs";
-        };
-      }
-    ];
-
-    journal-remote-client-no-domain = eval "journal-remote-client-no-domain" [
-      {
-        keystone = {
-          hosts.ocean = {
-            hostname = "ocean";
-            role = "server";
-            journalRemote = true;
-          };
-          os = {
-            enable = true;
-            storage = {
-              type = "zfs";
-              devices = [ "/dev/vda" ];
-            };
-            journalRemote.serverHost = "ocean";
-            users.testuser = {
-              fullName = "Test User";
-              initialPassword = "testpass";
-              admin = true;
-            };
-          };
-        };
-        networking.hostName = "workstation";
-        networking.hostId = "deadbeef";
-        fileSystems."/" = {
-          device = lib.mkForce "rpool/crypt/system";
-          fsType = lib.mkForce "zfs";
-        };
-      }
-    ];
-
     # ZFS backup sender — host with backups declared in keystone.hosts
     zfs-backup-sender = eval "zfs-backup-sender" [
       {
@@ -1325,9 +1231,6 @@ pkgs.runCommand "test-os-evaluation"
     echo "  - zfs-arc-policy: native OpenZFS default with an explicit override"
     echo "  - zfs-user-home-bootstrap: User homes exist before Home Manager"
     echo "  - zram-experimental: experimental keystone.os.zram defaults"
-    echo "  - journal-remote-server: Journal collection server (HTTPS via nginx)"
-    echo "  - journal-remote-client: Journal upload client (HTTPS via nginx)"
-    echo "  - journal-remote-client-no-domain: Journal upload client (HTTP fallback)"
     echo ""
     echo "All configurations evaluated successfully!"
     touch $out

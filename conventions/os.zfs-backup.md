@@ -106,8 +106,7 @@ these metrics and present backup state on system and host dashboard pages.
 
 ## Verification (ks doctor)
 
-See also `tool.journal-remote` rules 15-17 for the parallel pattern of per-subsystem
-`ks doctor` health checks. See `process.grafana-dashboard-development` for the
+See `process.grafana-dashboard-development` for the
 dashboard requirements that consume the health signals defined here.
 
 28. `ks doctor` MUST check the following ZFS backup health indicators on every host:

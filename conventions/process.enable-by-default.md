@@ -28,10 +28,10 @@ per-host `enable = true` flags that must be maintained in lockstep.
 5. Module configuration MUST auto-derive from shared registries
    (`keystone.hosts`, `keystone.services`, `keystone.domain`) rather than
    requiring per-host declarations in nixos-config.
-6. When a host registry field (e.g., `journalRemote = true`) determines
+6. When a host registry field (e.g., `zfs.backups.<pool>.targets`) determines
    behavior for the entire fleet, the module MUST consume that field directly
-   — not require each host to also set `keystone.os.journalRemote.upload.enable`.
-7. Cross-host concerns (e.g., journal forwarding, binary cache, DNS) SHOULD
+   — not require each host to also enable its own side.
+7. Cross-host concerns (e.g., ZFS backup, binary cache, DNS) SHOULD
    require exactly one declaration in the host registry; all other hosts
    MUST auto-configure from that single source of truth.
 8. New modules MUST NOT require mirrored config in both keystone and
@@ -104,13 +104,5 @@ enable = mkOption {
 # mail is already configured. Zero config maintenance.
 ```
 
-Similarly, journal-remote and ZFS backup auto-derive from `keystone.hosts`
-(see also `os.zfs-backup` for the ZFS application of this pattern):
-
-```nix
-# nixos-config/hosts.nix — single declaration
-ocean = { journalRemote = true; ... };
-
-# Every other host auto-forwards. No per-host upload config needed.
-# The module reads keystone.hosts and configures itself.
-```
+ZFS backup auto-derives from `keystone.hosts` in the same way; see
+`os.zfs-backup`.

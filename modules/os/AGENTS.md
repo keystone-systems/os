@@ -97,15 +97,14 @@ See `docs/os/hardware-keys.md` for the enrollment workflow.
 | Tailscale        | `keystone.os.tailscale`                | VPN client                               |
 | iPhone Tether    | `keystone.os.iphoneTether.enable`      | libimobiledevice + usbmuxd               |
 | Ollama           | `keystone.os.ollama`                   | LLM runtime                              |
-| Journal Remote   | `keystone.os.journalRemote`            | Port 19532, Tailscale-only               |
 
 ## Deployment Patterns
 
-**Headless server**: `keystone.os.enable = true; keystone.server.enable = true;`
+**Headless server**: `keystone.os.enable = true;` with `kind = "server"` in `mkSystemFlake`.
 
 **Workstation**: `keystone.os.enable = true; keystone.os.users.alice.desktop.enable = true;`
 
-**Multi-service server**: Set `keystone.domain`, `keystone.server.tailscaleIP`, enable services.
+**Applications**: Run them in Kubernetes. Do not add NixOS-native application modules here.
 
 ## Development and Testing
 

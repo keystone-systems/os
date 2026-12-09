@@ -129,7 +129,6 @@ archetypes:
       - process.version-control-advanced
       - process.git-repos
       - tool.github
-      - tool.journal-remote
       - os.zfs-backup
       - os.systemd-over-activation
       - process.user-groups

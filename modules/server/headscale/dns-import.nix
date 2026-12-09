@@ -1,14 +1,13 @@
 # Keystone Headscale DNS Import Module
 #
-# Consumes DNS records from keystone.server.generatedDNSRecords and integrates
-# them into headscale's extra_records configuration.
+# Adds DNS records to headscale's extra_records configuration.
 #
 # Usage on headscale host:
 #   keystone.headscale = {
 #     enable = true;
-#     dnsRecords =
-#       oceanConfig.keystone.server.generatedDNSRecords
-#       ++ mercuryConfig.keystone.server.generatedDNSRecords;
+#     dnsRecords = [
+#       { name = "photos.example.com"; value = "100.64.0.6"; }
+#     ];
 #   };
 #
 {
@@ -39,7 +38,7 @@ in
       default = [ ];
       description = ''
         DNS records to add to headscale's extra_records.
-        Typically aggregated from keystone.server.generatedDNSRecords of all hosts.
+        The consumer flake supplies the list; nothing generates it.
       '';
     };
 
@@ -59,7 +58,7 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    # Merge dnsRecords into headscale configuration
+    # Add the records to the headscale configuration
     services.headscale.settings.dns.extra_records = cfg.dnsRecords ++ cfg.extraRecords;
   };
 }

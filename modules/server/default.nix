@@ -1,123 +1,12 @@
 # Keystone Server Module
 #
-# This module provides a unified server services configuration:
-# - Auto-configures nginx reverse proxy with SSL
-# - Auto-configures ACME wildcard certificates
-# - Auto-generates headscale DNS records
-# - Standard defaults for domains, ports, access control
-#
-# Usage:
-#   keystone.domain = "example.com";  # shared top-level domain
-#   keystone.server = {
-#     enable = true;
-#     tailscaleIP = "100.64.0.6";
-#     acme.credentialsFile = config.keystone.secrets.provided.cloudflare-api-token.path;
-#
-#     services.immich.enable = true;      # -> photos.example.com, port 2283, tailscale
-#     services.vaultwarden.enable = true; # -> vaultwarden.example.com, port 8222
-#     services.grafana.enable = true;     # -> grafana.example.com, port 3002
-#   };
-#
-# Port Allocation Registry:
-#   Port | Service      | Notes
-#   -----|--------------|-------------
-#   2283 | immich       |
-#   3000 | adguard      | Admin UI
-#   3002 | grafana      |
-#   3100 | loki         |
-#   8070 | miniflux     |
-#   8080 | headscale    |
-#   8222 | vaultwarden  |
-#   8333 | seaweedfs    | S3-compatible API (proxied); 8880/8888/9333 internal
-#   9090 | prometheus   |
-#
-{
-  lib,
-  config,
-  ...
-}:
-let
-  cfg = config.keystone.server;
-
-  # Collect ports from enabled services for conflict detection
-  enabledServices = lib.filterAttrs (n: v: v.enable or false) cfg._enabledServices;
-  enabledPorts = lib.mapAttrsToList (n: v: {
-    name = n;
-    port = v.port;
-  }) enabledServices;
-  portList = map (s: s.port) enabledPorts;
-  uniquePorts = lib.unique portList;
-in
+# Nix manages only the host. Applications run in Kubernetes, so this module
+# no longer configures a reverse proxy, certificates, or any service. It
+# remains as the `server` export for `kind = "server"` hosts and carries the
+# Headscale DNS options (`keystone.headscale.{enable,dnsRecords,extraRecords}`).
+{ ... }:
 {
   imports = [
-    # Legacy modules (to be migrated)
-    ./vpn.nix
-    ./monitoring.nix
-    ./headscale.nix
-
-    # New infrastructure
-    ./acme.nix
-    ./nginx.nix
-    ./dns.nix
-
-    # Service modules
-    ./services/immich.nix
-    ./services/vaultwarden.nix
-    ./services/grafana
-    ./services/prometheus.nix
-    ./services/loki.nix
-    ./services/headscale.nix
-    ./services/miniflux.nix
-    ./services/adguard.nix
-    ./services/seaweedfs.nix
-    ./services/journal-remote.nix
-
-    # Headscale DNS integration
     ./headscale/dns-import.nix
   ];
-
-  options.keystone.server = {
-    enable = lib.mkEnableOption "Keystone server services";
-
-    # Legacy options (keep for backwards compatibility)
-    vpn = {
-      enable = lib.mkEnableOption "VPN server with Headscale (Kubernetes-based)";
-    };
-
-    monitoring = {
-      enable = lib.mkEnableOption "Monitoring stack with Prometheus and Grafana (legacy module)";
-    };
-
-    headscale = {
-      enable = lib.mkEnableOption "Headscale exit node (legacy module)";
-    };
-  };
-
-  config = lib.mkIf cfg.enable {
-    warnings = lib.optional (
-      config.keystone.domain == null
-    ) "keystone.domain is not set. Sub-services cannot auto-derive their subdomains.";
-
-    assertions = [
-      {
-        assertion = lib.length portList == lib.length uniquePorts;
-        message =
-          let
-            # Find duplicate ports
-            findDuplicates =
-              ports:
-              let
-                counts = lib.groupBy (p: toString p.port) enabledPorts;
-                duplicates = lib.filterAttrs (port: services: lib.length services > 1) counts;
-              in
-              lib.concatStringsSep ", " (
-                lib.mapAttrsToList (
-                  port: services: "port ${port} used by: ${lib.concatMapStringsSep ", " (s: s.name) services}"
-                ) duplicates
-              );
-          in
-          "keystone.server: Port conflict detected among enabled services. ${findDuplicates enabledPorts}";
-      }
-    ];
-  };
 }

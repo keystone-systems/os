@@ -3,8 +3,9 @@
 @CONTRIBUTOR.md — development workflow, verification commands, and deployment flow
 
 Keystone is a NixOS-based self-sovereign infrastructure platform for deploying secure,
-encrypted infrastructure on any hardware. It provides declarative modules for OS
-configuration and server services. `ks.systems/terminal` owns terminal tooling.
+encrypted infrastructure on any hardware. It provides declarative modules for the
+host operating system. Applications run in Kubernetes, not as NixOS services.
+`ks.systems/terminal` owns terminal tooling.
 `ks.systems/desktop` owns desktop environments and depends on the terminal
 product.
 
@@ -12,12 +13,13 @@ product.
 
 A keystone system is a **fleet of hosts configured as a whole** in a single
 git-committed consumer flake (e.g., `nixos-config` or `keystone-config`).
-Enabling a service wires up both the server and its clients across the fleet.
+Nix manages only the host layer. The `keystone.services` registry records
+which host fronts each service; it enables client configuration, not servers.
 A typical deployment:
 
 - **Workstation** — primary desktop, GPU, full development environment
 - **Laptop** — thin client, remotes into workstation via SSH or Eternal Terminal
-- **Server/NAS** — headless services (Grafana, Immich, DNS, monitoring)
+- **Server/NAS** — headless host, storage, and the Kubernetes node that runs applications
 - **Offsite/VPS** — backup target, public-facing reverse proxy, or Headscale coordinator
 
 `ks update --lock` deploys the current host by default. Pass a comma-separated
@@ -28,7 +30,7 @@ list to deploy multiple: `ks update --lock ocean,mercury`.
 - `modules/os/` — Core OS: storage, Secure Boot, TPM, users, SSH, containers, Tailscale
 - `ks.systems/terminal` input — Home Manager terminal product for headless, desktop, Linux, and macOS users
 - `modules/desktop/` — keystone glue only (`keystone-glue.nix`); the desktop implementation lives in the ks.systems/desktop flake (the `desktop` input)
-- `modules/server/` — Server services: DNS, monitoring, Grafana, Immich, Vaultwarden
+- `modules/server/` — Server host role: thin module plus the Headscale DNS and ACL imports
 - `modules/notes/` — Zettelkasten notebook management via zk
 
 ## Docs
@@ -53,13 +55,13 @@ list to deploy multiple: `ks update --lock ocean,mercury`.
 | Module | Description |
 |---|---|
 | `operating-system` | Core OS — storage, Secure Boot, TPM, users (includes disko + lanzaboote) |
-| `server` | Server services (includes domain) |
+| `server` | Server host role (domain, service registry, secrets interface, Headscale DNS options) |
 | `desktop` | Desktop environments — re-export of ks.systems/desktop plus keystone glue |
 | `hardwareKey` | YubiKey/FIDO2 support |
 | `isoInstaller` | Bootable installer |
 | `experimental` | Experimental feature flag (`keystone.experimental`) |
 | `domain`, `hosts`, `repos`, `services`, `keys` | Shared options modules |
-| `headscale-dns` | Consume server DNS records on headscale host |
+| `headscale-dns`, `headscale-acl` | Feed DNS records and ACL rules to the headscale host (`keystone.headscale`) |
 
 ### Home Manager modules
 

@@ -252,7 +252,7 @@
         default = ./modules/default.nix;
         diskoVmToolsCompat = ./modules/disko-vm-tools-compat.nix;
 
-        # Shared domain option (keystone.domain) — used by server services
+        # Shared domain option (keystone.domain)
         domain = ./modules/domain.nix;
 
         # Shared service registry (keystone.services.*) — declares which host runs each service
@@ -320,14 +320,14 @@
           ];
         };
 
-        # Server module - VPN, monitoring, mail, and optional services
+        # Server module - host role only (domain, service registry, secrets
+        # interface, Headscale DNS options). Applications run in Kubernetes.
         server = {
           imports = [
             ./modules/domain.nix
             ./modules/services.nix
-            # Secrets interface — server services resolve credential paths
-            # through keystone.secrets.provided (its backend defines sops.*,
-            # so the sops-nix module must come along).
+            # Secrets interface — keystone.secrets.provided (its backend
+            # defines sops.*, so the sops-nix module must come along).
             sops-nix.nixosModules.sops
             ./modules/secrets.nix
             ./modules/server
@@ -356,7 +356,7 @@
           ];
         };
 
-        # Headscale DNS import — consume server DNS records on headscale host
+        # Headscale DNS and ACL import — feed records and rules to the headscale host
         headscale-dns = ./modules/server/headscale/dns-import.nix;
         headscale-acl = ./modules/server/headscale/acl-import.nix;
       };
@@ -482,7 +482,7 @@
             self = self;
           };
           serverEvaluation = import ./tests/module/server-evaluation.nix {
-            inherit pkgs lib nixpkgs;
+            inherit pkgs nixpkgs;
             self = self;
           };
           # Menu shell scripts moved to ks.systems/desktop; these wiring tests

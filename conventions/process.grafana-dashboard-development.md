@@ -27,21 +27,9 @@ and future keystone services.
 See `process.keystone-development-mode` for the generic path-resolution rules
 that apply to all repo-backed assets in development mode.
 
-6. Nix modules that provision Grafana dashboards MUST treat the checked-in JSON
-   files as the canonical input and MUST provision them through
-   `services.grafana.provision.dashboards`.
-7. The `keystone.server.services.grafana.extraDashboardPaths` option SHOULD be used
-   to provision non-keystone dashboards. It supports both simple directory paths
-   and complex provider attribute sets (e.g., for dashboards sourced via `linkFarm`
-   or `fetchurl`).
-8. When `keystone.development = true`, keystone-managed dashboards MUST use the
-   CLI/API sync path rather than Grafana file provisioning.
-9. In development mode, the built-in keystone dashboard set MUST NOT be added
-   to `services.grafana.provision.dashboards`. Non-keystone dashboard providers
-   MAY remain provisioned through host-specific config.
-10. Dashboard development flows MUST preserve the locked-build behavior from
-   `process.keystone-development-mode` when `keystone.development = false`;
-   development mode MUST only change path resolution and iteration speed.
+6. Grafana runs in Kubernetes. Keystone's NixOS modules MUST NOT provision
+   Grafana, its datasources or its dashboards; the cluster's Grafana loads the
+   checked-in JSON through its own provisioning.
 11. The repo MUST provide a documented dashboard iteration path, such as a
     helper command, development-mode provisioning path, or API-driven import
     flow, that lets a developer edit repo JSON and apply the changed dashboard
@@ -57,14 +45,13 @@ dashboards are expected to consume.
 
 12. Keystone dashboards MUST prefer Grafana datasources backed by Prometheus and
     Loki.
-13. When `keystone.server.services.prometheus` or `loki` are enabled, the Grafana
-    module MUST automatically provision them as datasources using the well-known
-    UIDs (`prometheus` and `loki`).
+13. The cluster's Grafana MUST provision Prometheus and Loki as datasources
+    with the well-known UIDs (`prometheus` and `loki`).
 14. A new datasource, Alloy pipeline change, or JSON/API bridge MAY be added
     only when the required data cannot be represented cleanly through the
     existing Prometheus and Loki model.
 15. Dashboard JSON, alert rules, and links MUST use the well-known datasource
-    UIDs defined by keystone modules rather than ad hoc per-dashboard strings.
+    UIDs rather than ad hoc per-dashboard strings.
 16. Metrics that represent durable numeric state, such as backup age, backup
     success, host health, and timer success timestamps, MUST be exposed to
     Prometheus rather than reconstructed from log lines.

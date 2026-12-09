@@ -93,7 +93,6 @@ agentctl luce resume
 ks agents pause all "human focus block"
 ```
 
-For fleet-wide journal queries across all hosts, see `tool.journal-remote`.
 
 Alloy/Loki integration extracts `[step=X]` labels from structured log tags for observability dashboards.
 

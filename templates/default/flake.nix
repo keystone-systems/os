@@ -102,8 +102,10 @@
       keystoneServices = {
         # Shared infrastructure services are placed globally here.
         #
-        # Keystone validates that each `*.host` matches a host declared below,
-        # then the matching machine auto-enables the corresponding service.
+        # Keystone validates that each `*.host` matches a host declared below.
+        # The entries are registry metadata: they configure clients across
+        # the fleet. No NixOS server is enabled; applications run in
+        # Kubernetes.
         #
         # Examples:
         # git.host = "server";

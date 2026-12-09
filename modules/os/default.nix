@@ -251,10 +251,8 @@ in
     ./hypervisor.nix
     ./iphone-tether.nix
     ./ollama.nix
-    ./immich.nix
     ./tailscale.nix
     ./containers.nix
-    ./journal-remote.nix
     ./alloy.nix
     ./observability.nix
     ./zfs-backup.nix

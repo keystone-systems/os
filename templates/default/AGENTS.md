@@ -130,8 +130,9 @@ update --lock` does the same thing as part of the full deploy.
   drop a matching `hosts/<name>/configuration.nix` (and `hardware.nix` for
   Linux). Pick a `kind`: `laptop` | `workstation` | `server` | `macbook`.
 - "Add a service" → set `keystoneServices.<service>.host = "<host-name>"` in
-  `flake.nix`. Keystone validates the host exists and auto-enables both the
-  server and any clients on the fleet.
+  `flake.nix`. Keystone validates the host exists and configures the matching
+  clients on the fleet. It does not run the service; applications run in
+  Kubernetes.
 - "Add a package to every machine" → `shared.systemModules` for OS-wide,
   `shared.userModules` for per-user, `shared.desktopUserModules` for GUI hosts
   only. Comments inside `flake.nix` show each.

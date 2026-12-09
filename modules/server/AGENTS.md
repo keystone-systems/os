@@ -1,89 +1,35 @@
 # Server Module — Editing Guide (`modules/server/`)
 
-This guide covers conventions for editing the server module. For the full user-facing
-reference, see `docs/os/server.md`.
+Nix manages only the host. Applications run in Kubernetes. This directory
+MUST NOT gain NixOS-native application modules, a reverse proxy, or
+certificate management.
 
-## Service Pattern
+## What remains
 
-All services use `mkServiceOptions` from `lib.nix`:
+| File | Export | Purpose |
+|------|--------|---------|
+| `default.nix` | `nixosModules.server` | Thin server host role. Imports `headscale/dns-import.nix`. |
+| `headscale/dns-import.nix` | `nixosModules.headscale-dns` | `keystone.headscale.{enable,dnsRecords,extraRecords}` |
+| `headscale/acl-import.nix` | `nixosModules.headscale-acl` | `keystone.headscale.{tagOwners,staticACLs,generatedTagOwners,aclRules}` |
+
+`nixosModules.server` also brings `keystone.domain`, the `keystone.services`
+registry, and the `keystone.secrets.provided` interface (see `flake.nix`).
+`mkSystemFlake` imports it for every `kind = "server"` host.
+
+## Headscale integration
 
 ```nix
-keystone.server.services.<name> = mkServiceOptions {
-  description = "Service description";
-  subdomain = "<name>";
-  port = 8080;
-  access = "tailscale";  # tailscale | tailscaleAndLocal | public | local
-  websockets = true;
+keystone.headscale = {
+  enable = true;
+  dnsRecords = [ { name = "photos.example.com"; value = "100.64.0.6"; } ];
+  aclRules = oceanConfig.keystone.services.generatedACLRules;
+  generatedTagOwners = oceanConfig.keystone.services.generatedTagOwners;
 };
 ```
 
-When enabled, the service auto-registers in `_enabledServices` and nginx/dns modules
-generate `virtualHosts` and DNS records automatically.
+The consumer flake supplies the DNS records. Nothing generates them. The
+module writes `services.headscale.settings.dns.extra_records` and
+`/etc/headscale/acl.hujson`; it does not enable Headscale itself.
 
-## Access Presets
-
-| Preset | Networks |
-|--------|----------|
-| `tailscale` | 100.64.0.0/10, fd7a:115c:a1e0::/48 |
-| `tailscaleAndLocal` | Tailscale + 192.168.1.0/24 |
-| `public` | No restrictions |
-| `local` | 192.168.1.0/24 only |
-
-## Available Services
-
-| Service | Subdomain | Port | Access |
-|---------|-----------|------|--------|
-| immich | photos | 2283 | tailscale |
-| vaultwarden | vaultwarden | 8222 | tailscale |
-| grafana | grafana | 3002 | tailscale |
-| prometheus | prometheus | 9090 | tailscale |
-| loki | loki | 3100 | tailscale |
-| headscale | mercury | 8080 | **public** |
-| miniflux | miniflux | 8070 | tailscale |
-| adguard | adguard.home | 3000 | tailscaleAndLocal |
-| seaweedfs | s3 | 8333 | tailscale |
-| journal-remote | journal | dynamic† | tailscale |
-
-†`journal-remote` auto-activates when `services.journald.remote.enable = true`. It has no
-`keystone.server.services.*` option; its port is read directly from
-`services.journald.remote.port` (NixOS default: 19532).
-
-## Adding a New Service
-
-1. Create `modules/server/services/<name>.nix` using `mkServiceOptions`
-2. Register in `_enabledServices` when enabled
-3. Import in `modules/server/default.nix`
-
-## DNS Pipeline
-
-```
-service enabled
-  → registers in keystone.server._enabledServices
-  → dns.nix generates records to keystone.server.generatedDNSRecords
-  → headscale host imports via keystone.headscale.dnsRecords
-  → headscale distributes to all tailnet clients via MagicDNS
-```
-
-## Domain Architecture
-
-`keystone.domain` is the shared TLD for server services:
-
-```nix
-keystone.domain = "example.com";
-keystone.server.services.immich.enable = true;  # → photos.example.com
-```
-
-Each service has a `subdomain` option (defaults to service name, can be overridden).
-
-## Important Patterns
-
-**Port conflict detection**: An assertion fails automatically if two enabled services
-share a port — no manual check needed.
-
-**Warning vs assertion**: Server modules emit `warnings` (not `assertions`) for missing
-recommended config (e.g., `keystone.domain == null`). Evaluation always succeeds;
-only deploy warns.
-
-**Legacy modules**: `vpn`, `headscale` use the old
-pattern (configure service only; consumer handles nginx/TLS/access). Migration to
-`services.*` pattern is pending.
+Keep both Headscale files as plain path exports. A consumer imports them next
+to `nixosModules.server`, and only same-path imports are deduplicated.

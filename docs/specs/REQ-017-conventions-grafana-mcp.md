@@ -97,8 +97,7 @@ enabling system inspection and diagnostics.
 - If tool-native instruction files do not exist at runtime (e.g.,
   older home-manager generation), each tool degrades gracefully
   and `agentctl` continues with notes-dir AGENTS.md.
-- If the Grafana service is not deployed (host doesn't run
-  `keystone.server.services.grafana`), enabling `grafana.mcp` on an
+- If Grafana is not deployed in the cluster, enabling `grafana.mcp` on an
   agent SHOULD still build successfully — the MCP server will fail
   to connect at runtime but the build is valid.
 - If the `grafana-mcp-api-key` agenix secret is not provisioned,

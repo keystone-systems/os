@@ -216,7 +216,6 @@ keystone.tpmEnrollment = {
     keystone.nixosModules.tpmEnrollment
   ];
 
-  keystone.server.enable = true;
   keystone.disko.enable = true;
   keystone.secureBoot.enable = true;
   keystone.tpmEnrollment.enable = true;

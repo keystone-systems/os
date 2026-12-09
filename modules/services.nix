@@ -28,7 +28,7 @@ let
   # Used for tag ownership in generated ACL rules.
   primaryUser = head (attrNames config.keystone.os.users);
 
-  # Immich ML port — upstream default, used for ACL and firewall rules
+  # Immich ML port — upstream default, used for ACL rules
   immichMLPort = 3003;
 
   # Resolve a worker hostname to its ACL destination identity.
@@ -102,13 +102,21 @@ in
     immich.host = mkOption {
       type = types.nullOr types.str;
       default = null;
-      description = "The networking.hostName of the primary Immich server.";
+      description = ''
+        The networking.hostName of the primary Immich server.
+        Registry metadata only. Immich runs in Kubernetes; no NixOS service
+        is enabled from this option. It still drives the generated Headscale
+        ACL rules and tag owners.
+      '';
     };
 
     immich.workers = mkOption {
       type = types.listOf types.str;
       default = [ ];
-      description = "List of hostnames acting as GPU/ML workers.";
+      description = ''
+        List of hostnames acting as GPU/ML workers. Registry metadata only;
+        it feeds the generated Headscale ACL rules and tag owners.
+      '';
     };
 
     vaultwarden.host = mkOption {
@@ -116,10 +124,11 @@ in
       default = null;
       example = "ocean";
       description = ''
-        The networking.hostName of the Vaultwarden server.
-        Auto-enables keystone.server.services.vaultwarden on that host
-        and defaults keystone.terminal.secrets (rbw) on for users with
-        terminal enabled across the fleet.
+        The networking.hostName of the host that fronts Vaultwarden.
+        Registry metadata only. Vaultwarden runs in Kubernetes; no NixOS
+        service is enabled from this option. When set, it defaults
+        keystone.terminal.secrets (rbw) on for users with terminal enabled
+        across the fleet.
       '';
     };
 

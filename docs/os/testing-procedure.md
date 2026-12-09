@@ -197,7 +197,7 @@ ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@192.168.100
 
 ### Enabled Modules
 
-- `modules/server` - Base server configuration
+- `modules/server` - Server host role (thin module, Headscale imports)
 - `modules/disko-single-disk-root` - ZFS + LUKS encryption
 - `modules/secure-boot` - Secure Boot with lanzaboote
 - `modules/initrd-ssh-unlock` - Remote disk unlock

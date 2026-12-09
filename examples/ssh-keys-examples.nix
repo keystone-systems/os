@@ -219,7 +219,6 @@
       enable = true;
       device = "/dev/vda"; # Adjust for your environment
     };
-    server.enable = true;
   };
 
   time.timeZone = "UTC";
