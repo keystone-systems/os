@@ -164,6 +164,237 @@
           ks-demo-luks.install = { };
         };
       };
+
+      # Every test in the repository, keyed by name. `checks` takes the fast
+      # ones; the name lists below send the rest to `buildTests` and `vmTests`.
+      tests =
+        let
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          lib = pkgs.lib;
+          ksPkgs = import nixpkgs {
+            system = "x86_64-linux";
+            overlays = [ self.overlays.default ];
+          };
+          ks = ksPkgs.keystone.ks;
+          approveExecScript = import ./tests/module/approve-exec-script.nix {
+            pkgs = ksPkgs;
+            lib = ksPkgs.lib;
+          };
+          polkitKeystoneApproveCache = import ./tests/module/polkit-keystone-approve-cache.nix {
+            inherit pkgs lib;
+            self = self;
+          };
+          polkitUpdateSessionInhibit = import ./tests/module/polkit-update-session-inhibit.nix {
+            inherit pkgs lib;
+            self = self;
+          };
+          ksHardwareKeyRegister = import ./tests/module/ks-hardware-key-register.nix {
+            pkgs = ksPkgs;
+          };
+          ksDotfiles = import ./tests/module/ks-dotfiles.nix { pkgs = ksPkgs; };
+          ksAgeIdentity = import ./tests/module/ks-age-identity.nix {
+            pkgs = ksPkgs;
+          };
+          osEvaluation = import ./tests/module/os-evaluation.nix {
+            inherit pkgs lib;
+            self = self;
+          };
+          powerEventDebug = import ./tests/module/power-event-debug.nix {
+            inherit pkgs lib;
+            self = self;
+          };
+          powerWakeFallback = import ./tests/module/power-wake-fallback.nix {
+            inherit pkgs lib;
+            self = self;
+          };
+          espPermissionsEvaluation = import ./tests/module/esp-permissions-evaluation.nix {
+            inherit pkgs lib;
+            self = self;
+          };
+          zfsDatasetRegistry = import ./tests/module/zfs-dataset-registry.nix {
+            inherit pkgs lib;
+            self = self;
+          };
+          zvolStorageEvaluation = import ./tests/module/zvol-storage-evaluation.nix {
+            inherit pkgs lib;
+            self = self;
+          };
+          virtualMachineUnit = import ./tests/unit/virtual-machine.nix { inherit pkgs; };
+          ollamaZfsDataset = import ./tests/module/ollama-zfs-dataset.nix {
+            inherit pkgs lib;
+            self = self;
+          };
+          zfsDatasetMigration = import ./tests/integration/zfs-dataset-migration.nix {
+            inherit pkgs;
+            self = self;
+          };
+          zreplBackupEvaluation = import ./tests/module/zrepl-backup-evaluation.nix {
+            inherit pkgs lib;
+            self = self;
+          };
+          deviceBackupsEvaluation = import ./tests/module/device-backups-evaluation.nix {
+            inherit pkgs lib;
+            self = self;
+          };
+          cachedUserShareEvaluation = import ./tests/module/cached-user-share-evaluation.nix {
+            inherit pkgs lib;
+            self = self;
+          };
+          templateEvaluation = import ./tests/module/template-evaluation.nix {
+            inherit
+              pkgs
+              lib
+              nixpkgs
+              home-manager
+              ;
+            self = self;
+          };
+          notesEvaluation = import ./tests/module/notes-evaluation.nix {
+            inherit
+              pkgs
+              home-manager
+              ;
+            self = self;
+          };
+          templateUpdateChannel = import ./tests/module/template-update-channel.nix {
+            inherit pkgs lib;
+            self = self;
+          };
+          templateSpecialArgs = import ./tests/module/template-special-args.nix {
+            inherit pkgs lib;
+            self = self;
+          };
+          serverEvaluation = import ./tests/module/server-evaluation.nix {
+            inherit pkgs nixpkgs;
+            self = self;
+          };
+          # Menu shell scripts moved to ks.systems/desktop; these wiring tests
+          # exercise the desktop input's copy against keystone's ks CLI and
+          # shared modules (cross-repo coupling stays covered here).
+          keystoneSecretsMenu = import ./tests/module/keystone-secrets-menu.nix {
+            inherit pkgs lib;
+            desktopSrc = desktop;
+          };
+          keystoneFingerprintMenu = import ./tests/module/keystone-fingerprint-menu.nix {
+            inherit pkgs lib;
+            desktopSrc = desktop;
+          };
+          keystoneUpdateApproveFlow = import ./tests/module/keystone-update-approve-flow.nix {
+            pkgs = ksPkgs;
+            inherit lib ks;
+          };
+          binaryCacheMerge = import ./tests/module/binary-cache-merge.nix {
+            inherit pkgs lib self;
+          };
+
+          alloyGracefulShutdown = import ./tests/module/alloy-graceful-shutdown.nix {
+            inherit pkgs lib self;
+          };
+          themeHookTransaction = import ./tests/module/theme-hook-transaction.nix {
+            inherit
+              pkgs
+              lib
+              terminal
+              home-manager
+              ;
+          };
+        in
+        {
+          os-evaluation = osEvaluation;
+          power-event-debug = powerEventDebug;
+          power-wake-fallback = powerWakeFallback;
+          esp-permissions-evaluation = espPermissionsEvaluation;
+          zfs-dataset-registry = zfsDatasetRegistry;
+          zvol-storage-evaluation = zvolStorageEvaluation;
+          virtual-machine-unit = virtualMachineUnit;
+          ollama-zfs-dataset = ollamaZfsDataset;
+          zfs-dataset-migration = zfsDatasetMigration;
+          zrepl-backup-evaluation = zreplBackupEvaluation;
+          device-backups-evaluation = deviceBackupsEvaluation;
+          cached-user-share-evaluation = cachedUserShareEvaluation;
+          template-evaluation = templateEvaluation;
+          notes-evaluation = notesEvaluation;
+          template-update-channel = templateUpdateChannel;
+          template-special-args = templateSpecialArgs;
+          server-evaluation = serverEvaluation;
+          keystone-secrets-menu = keystoneSecretsMenu;
+          keystone-fingerprint-menu = keystoneFingerprintMenu;
+          keystone-update-approve-flow = keystoneUpdateApproveFlow;
+          installer-script =
+            pkgs.runCommand "installer-script-tests"
+              {
+                nativeBuildInputs = [
+                  pkgs.python3
+                  pkgs.openssh
+                  pkgs.openssl
+                  pkgs.tzdata
+                ];
+              }
+              ''
+                export TZDIR=${pkgs.tzdata}/share/zoneinfo
+                export OVMF_REAL_BASELINE=${./tests/fixtures/ovmf/edk2-202408-setup-eventlog.bin}
+                python3 ${./tests/module/test-installer.py} ${./modules/os/scripts/installer.py}
+                python3 ${./tests/module/test-installer-boot.py} ${./modules/os/scripts/installer-boot.py}
+                python3 ${./tests/module/test-boot-security.py} ${./modules/os/scripts/boot-security.py}
+                python3 ${./tests/module/test-ovmf-pcr7.py} ${./modules/os/scripts/ovmf-pcr7.py}
+                python3 ${./tests/module/test-secure-install-boot.py} ${./modules/os/scripts/secure-install-boot.py}
+                touch "$out"
+              '';
+          installer-manifest =
+            pkgs.runCommand "installer-manifest-tests" { nativeBuildInputs = [ pkgs.python3 ]; }
+              ''
+                python3 ${./scripts/test-onboarding-manifest.py} ${./scripts/publish-onboarding-manifest.py}
+                touch "$out"
+              '';
+          remote-admin-script =
+            pkgs.runCommand "remote-admin-script-tests"
+              {
+                nativeBuildInputs = [
+                  pkgs.python3
+                  pkgs.openssh
+                ];
+              }
+              ''
+                python3 ${./tests/module/test-remote-admin.py} ${./modules/os/scripts/remote-admin.py}
+                python3 ${./tests/module/test-device-enrollment.py} ${./modules/os/scripts/remote-admin.py}
+                touch $out
+              '';
+          boot-observer-runtime = import ./tests/module/boot-observer-runtime.nix {
+            inherit nixpkgs pkgs;
+            module = self.nixosModules.sshInstaller;
+          };
+          unified-installer = import ./tests/unified-installer.nix { inherit pkgs; };
+          remote-administration = import ./tests/remote-administration.nix { inherit pkgs; };
+          approve-exec-script = approveExecScript;
+          polkit-keystone-approve-cache = polkitKeystoneApproveCache;
+          polkit-update-session-inhibit = polkitUpdateSessionInhibit;
+          alloy-graceful-shutdown = alloyGracefulShutdown;
+          theme-hook-transaction = themeHookTransaction;
+          ks-hardware-key-register = ksHardwareKeyRegister;
+          ks-age-identity = ksAgeIdentity;
+          ks-dotfiles = ksDotfiles;
+          binary-cache-merge = binaryCacheMerge;
+        }
+        // {
+          hardware-keys = import ./tests/hardware-keys.nix {
+            inherit nixpkgs;
+            pkgs = fleetPkgs;
+          };
+          hardware-key-audit = import ./tests/hardware-key-audit.nix {
+            pkgs = fleetPkgs;
+          };
+        };
+      # Slow to evaluate or build; too slow for `nix flake check`.
+      buildTestNames = [
+        "cached-user-share-evaluation"
+      ];
+      # NixOS VM tests, which need KVM.
+      vmTestNames = [
+        "remote-administration"
+        "theme-hook-transaction"
+        "unified-installer"
+        "zfs-dataset-migration"
+      ];
     in
     {
       formatter.x86_64-linux = nixpkgs.legacyPackages.x86_64-linux.nixfmt;
@@ -376,288 +607,35 @@
         };
       };
 
-      # Focused flake checks — run via `nix flake check` and CI.
-      # Repo-wide nixfmt and shellcheck live in pre-commit and dedicated CI jobs.
-      #
-      # CI runs check-* groups as parallel matrix jobs with per-group path
-      # filtering. Individual checks remain available for local use:
-      #   nix build .#checks.x86_64-linux.os-evaluation
-      checks.x86_64-linux =
-        let
-          pkgs = nixpkgs.legacyPackages.x86_64-linux;
-          lib = pkgs.lib;
-          ksPkgs = import nixpkgs {
-            system = "x86_64-linux";
-            overlays = [ self.overlays.default ];
-          };
-          ks = ksPkgs.keystone.ks;
-          approveExecScript = import ./tests/module/approve-exec-script.nix {
-            pkgs = ksPkgs;
-            lib = ksPkgs.lib;
-          };
-          polkitKeystoneApproveCache = import ./tests/module/polkit-keystone-approve-cache.nix {
-            inherit pkgs lib;
-            self = self;
-          };
-          polkitUpdateSessionInhibit = import ./tests/module/polkit-update-session-inhibit.nix {
-            inherit pkgs lib;
-            self = self;
-          };
-          ksHardwareKeyRegister = import ./tests/module/ks-hardware-key-register.nix {
-            pkgs = ksPkgs;
-          };
-          ksDotfiles = import ./tests/module/ks-dotfiles.nix { pkgs = ksPkgs; };
-          ksAgeIdentity = import ./tests/module/ks-age-identity.nix {
-            pkgs = ksPkgs;
-          };
-          # --- Individual checks (available for local builds) ---
+      # `nix flake check` is the fast lint tier: it builds only these.
+      # ShellCheck runs as its own CI job and in the pre-commit hook.
+      checks.x86_64-linux = removeAttrs tests (buildTestNames ++ vmTestNames) // {
+        # Also rejects any tracked .nix file that does not parse.
+        formatting =
+          fleetPkgs.runCommand "formatting" { nativeBuildInputs = [ self.formatter.x86_64-linux ]; }
+            ''
+              find ${self} -name '*.nix' -exec nixfmt --check {} +
+              touch $out
+            '';
+      };
 
-          osEvaluation = import ./tests/module/os-evaluation.nix {
-            inherit pkgs lib;
-            self = self;
-          };
-          powerEventDebug = import ./tests/module/power-event-debug.nix {
-            inherit pkgs lib;
-            self = self;
-          };
-          powerWakeFallback = import ./tests/module/power-wake-fallback.nix {
-            inherit pkgs lib;
-            self = self;
-          };
-          espPermissionsEvaluation = import ./tests/module/esp-permissions-evaluation.nix {
-            inherit pkgs lib;
-            self = self;
-          };
-          zfsDatasetRegistry = import ./tests/module/zfs-dataset-registry.nix {
-            inherit pkgs lib;
-            self = self;
-          };
-          zvolStorageEvaluation = import ./tests/module/zvol-storage-evaluation.nix {
-            inherit pkgs lib;
-            self = self;
-          };
-          virtualMachineUnit = import ./tests/unit/virtual-machine.nix { inherit pkgs; };
-          ollamaZfsDataset = import ./tests/module/ollama-zfs-dataset.nix {
-            inherit pkgs lib;
-            self = self;
-          };
-          zfsDatasetMigration = import ./tests/integration/zfs-dataset-migration.nix {
-            inherit pkgs;
-            self = self;
-          };
-          zreplBackupEvaluation = import ./tests/module/zrepl-backup-evaluation.nix {
-            inherit pkgs lib;
-            self = self;
-          };
-          deviceBackupsEvaluation = import ./tests/module/device-backups-evaluation.nix {
-            inherit pkgs lib;
-            self = self;
-          };
-          cachedUserShareEvaluation = import ./tests/module/cached-user-share-evaluation.nix {
-            inherit pkgs lib;
-            self = self;
-          };
-          templateEvaluation = import ./tests/module/template-evaluation.nix {
-            inherit
-              pkgs
-              lib
-              nixpkgs
-              home-manager
-              ;
-            self = self;
-          };
-          notesEvaluation = import ./tests/module/notes-evaluation.nix {
-            inherit
-              pkgs
-              home-manager
-              ;
-            self = self;
-          };
-          templateUpdateChannel = import ./tests/module/template-update-channel.nix {
-            inherit pkgs lib;
-            self = self;
-          };
-          templateSpecialArgs = import ./tests/module/template-special-args.nix {
-            inherit pkgs lib;
-            self = self;
-          };
-          serverEvaluation = import ./tests/module/server-evaluation.nix {
-            inherit pkgs nixpkgs;
-            self = self;
-          };
-          # Menu shell scripts moved to ks.systems/desktop; these wiring tests
-          # exercise the desktop input's copy against keystone's ks CLI and
-          # shared modules (cross-repo coupling stays covered here).
-          keystoneSecretsMenu = import ./tests/module/keystone-secrets-menu.nix {
-            inherit pkgs lib;
-            desktopSrc = desktop;
-          };
-          keystoneFingerprintMenu = import ./tests/module/keystone-fingerprint-menu.nix {
-            inherit pkgs lib;
-            desktopSrc = desktop;
-          };
-          keystoneUpdateApproveFlow = import ./tests/module/keystone-update-approve-flow.nix {
-            pkgs = ksPkgs;
-            inherit lib ks;
-          };
-          binaryCacheMerge = import ./tests/module/binary-cache-merge.nix {
-            inherit pkgs lib self;
-          };
-          terminalSandboxBinaryCaches = import ./tests/module/terminal-sandbox-binary-caches.nix {
-            inherit
-              pkgs
-              self
-              home-manager
-              ;
-          };
-          alloyGracefulShutdown = import ./tests/module/alloy-graceful-shutdown.nix {
-            inherit pkgs lib self;
-          };
-          themeHookTransaction = import ./tests/module/theme-hook-transaction.nix {
-            inherit
-              pkgs
-              lib
-              terminal
-              home-manager
-              ;
-          };
+      # Tests `nix flake check` never builds; run one by name, for example
+      # `nix build .#vmTests.unified-installer`, or a whole tier with `.all`.
+      legacyPackages.x86_64-linux =
+        let
+          tier =
+            name: names:
+            let
+              selected = nixpkgs.lib.getAttrs names tests;
+            in
+            selected // { all = fleetPkgs.linkFarm name selected; };
         in
         {
-          # Individual checks — for local debugging (nix build .#checks.x86_64-linux.<name>)
-          os-evaluation = osEvaluation;
-          power-event-debug = powerEventDebug;
-          power-wake-fallback = powerWakeFallback;
-          esp-permissions-evaluation = espPermissionsEvaluation;
-          zfs-dataset-registry = zfsDatasetRegistry;
-          zvol-storage-evaluation = zvolStorageEvaluation;
-          virtual-machine-unit = virtualMachineUnit;
-          ollama-zfs-dataset = ollamaZfsDataset;
-          zfs-dataset-migration = zfsDatasetMigration;
-          zrepl-backup-evaluation = zreplBackupEvaluation;
-          device-backups-evaluation = deviceBackupsEvaluation;
-          cached-user-share-evaluation = cachedUserShareEvaluation;
-          template-evaluation = templateEvaluation;
-          notes-evaluation = notesEvaluation;
-          template-update-channel = templateUpdateChannel;
-          template-special-args = templateSpecialArgs;
-          server-evaluation = serverEvaluation;
-          keystone-secrets-menu = keystoneSecretsMenu;
-          keystone-fingerprint-menu = keystoneFingerprintMenu;
-          keystone-update-approve-flow = keystoneUpdateApproveFlow;
-          installer-script =
-            pkgs.runCommand "installer-script-tests"
-              {
-                nativeBuildInputs = [
-                  pkgs.python3
-                  pkgs.openssh
-                  pkgs.openssl
-                  pkgs.tzdata
-                ];
-              }
-              ''
-                export TZDIR=${pkgs.tzdata}/share/zoneinfo
-                export OVMF_REAL_BASELINE=${./tests/fixtures/ovmf/edk2-202408-setup-eventlog.bin}
-                python3 ${./tests/module/test-installer.py} ${./modules/os/scripts/installer.py}
-                python3 ${./tests/module/test-installer-boot.py} ${./modules/os/scripts/installer-boot.py}
-                python3 ${./tests/module/test-boot-security.py} ${./modules/os/scripts/boot-security.py}
-                python3 ${./tests/module/test-ovmf-pcr7.py} ${./modules/os/scripts/ovmf-pcr7.py}
-                python3 ${./tests/module/test-secure-install-boot.py} ${./modules/os/scripts/secure-install-boot.py}
-                touch "$out"
-              '';
-          installer-manifest =
-            pkgs.runCommand "installer-manifest-tests" { nativeBuildInputs = [ pkgs.python3 ]; }
-              ''
-                python3 ${./scripts/test-onboarding-manifest.py} ${./scripts/publish-onboarding-manifest.py}
-                touch "$out"
-              '';
-          remote-admin-script =
-            pkgs.runCommand "remote-admin-script-tests"
-              {
-                nativeBuildInputs = [
-                  pkgs.python3
-                  pkgs.openssh
-                ];
-              }
-              ''
-                python3 ${./tests/module/test-remote-admin.py} ${./modules/os/scripts/remote-admin.py}
-                python3 ${./tests/module/test-device-enrollment.py} ${./modules/os/scripts/remote-admin.py}
-                touch $out
-              '';
-          boot-observer-runtime = import ./tests/module/boot-observer-runtime.nix {
-            inherit nixpkgs pkgs;
-            module = self.nixosModules.sshInstaller;
-          };
-          unified-installer = import ./tests/unified-installer.nix { inherit pkgs; };
-          remote-administration = import ./tests/remote-administration.nix { inherit pkgs; };
-          approve-exec-script = approveExecScript;
-          polkit-keystone-approve-cache = polkitKeystoneApproveCache;
-          polkit-update-session-inhibit = polkitUpdateSessionInhibit;
-          alloy-graceful-shutdown = alloyGracefulShutdown;
-          theme-hook-transaction = themeHookTransaction;
-          ks-hardware-key-register = ksHardwareKeyRegister;
-          ks-age-identity = ksAgeIdentity;
-          ks-dotfiles = ksDotfiles;
-
-          # --- CI groups — parallel matrix jobs via nix-github-actions ---
-
-          # Heavy NixOS module evaluation (single-threaded eval dominates wall time)
-          check-eval = pkgs.runCommand "check-eval" { } ''
-            mkdir -p "$out"
-            ln -s ${osEvaluation} "$out/os-evaluation"
-            ln -s ${espPermissionsEvaluation} "$out/esp-permissions-evaluation"
-            ln -s ${zvolStorageEvaluation} "$out/zvol-storage-evaluation"
-            ln -s ${zfsDatasetRegistry} "$out/zfs-dataset-registry"
-            ln -s ${deviceBackupsEvaluation} "$out/device-backups-evaluation"
-            ln -s ${ollamaZfsDataset} "$out/ollama-zfs-dataset"
-            ln -s ${cachedUserShareEvaluation} "$out/cached-user-share-evaluation"
-            ln -s ${templateEvaluation} "$out/template-evaluation"
-            ln -s ${notesEvaluation} "$out/notes-evaluation"
-            ln -s ${templateUpdateChannel} "$out/template-update-channel"
-            ln -s ${templateSpecialArgs} "$out/template-special-args"
-            ln -s ${serverEvaluation} "$out/server-evaluation"
-            ln -s ${alloyGracefulShutdown} "$out/alloy-graceful-shutdown"
-          '';
-
-          # ks CLI and the privileged-approval path it drives. The CLI itself
-          # is a shell script now, so building `ks` runs shellcheck over it.
-          check-ks = pkgs.runCommand "check-ks" { } ''
-            mkdir -p "$out"
-            ln -s ${ks} "$out/ks"
-            ln -s ${ksHardwareKeyRegister} "$out/ks-hardware-key-register"
-            ln -s ${ksAgeIdentity} "$out/ks-age-identity"
-            ln -s ${ksDotfiles} "$out/ks-dotfiles"
-            ln -s ${approveExecScript} "$out/approve-exec-script"
-            ln -s ${polkitKeystoneApproveCache} "$out/polkit-keystone-approve-cache"
-            ln -s ${polkitUpdateSessionInhibit} "$out/polkit-update-session-inhibit"
-          '';
-
-          # Lightweight shell script tests (runCommand, no heavy deps)
-          check-scripts = pkgs.runCommand "check-scripts" { } ''
-            mkdir -p "$out"
-            ln -s ${self.checks.x86_64-linux.installer-manifest} "$out/installer-manifest"
-            ln -s ${self.checks.x86_64-linux.installer-script} "$out/installer-script"
-            ln -s ${self.checks.x86_64-linux.remote-admin-script} "$out/remote-admin-script"
-            ln -s ${keystoneSecretsMenu} "$out/keystone-secrets-menu"
-            ln -s ${keystoneFingerprintMenu} "$out/keystone-fingerprint-menu"
-            ln -s ${keystoneUpdateApproveFlow} "$out/keystone-update-approve-flow"
-            ln -s ${virtualMachineUnit} "$out/virtual-machine-unit"
-            ln -s ${powerEventDebug} "$out/power-event-debug"
-            ln -s ${powerWakeFallback} "$out/power-wake-fallback"
-          '';
-
-        }
-        // {
-          hardware-keys = import ./tests/hardware-keys.nix {
-            inherit nixpkgs;
-            pkgs = fleetPkgs;
-          };
-          hardware-key-audit = import ./tests/hardware-key-audit.nix {
-            pkgs = fleetPkgs;
-          };
+          buildTests = tier "build-tests" buildTestNames;
+          vmTests = tier "vm-tests" vmTestNames;
         };
 
       # Packages exported for consumption — sourced from the overlay (single source of truth)
-      # Note: Integration/VM tests are in ./tests/flake.nix (separate flake to avoid IFD issues)
       packages.x86_64-linux =
         let
           pkgs = import nixpkgs {

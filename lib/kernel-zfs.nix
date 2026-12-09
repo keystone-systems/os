@@ -1,7 +1,9 @@
 # One release pair for the fleet and its digital twins. Keep nixpkgs pinned.
+# linux_latest is only the base for the override: nixpkgs removes numbered
+# kernel attributes at end of life, while the version and source are set here.
 { pkgs }:
 let
-  kernel = pkgs.linux_7_1.override {
+  kernel = pkgs.linux_latest.override {
     argsOverride = {
       version = "7.2.8";
       modDirVersion = "7.2.8";

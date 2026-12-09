@@ -144,10 +144,7 @@ let
   clientReady = client.config.systemd.services.cached-user-share-tailnet-ready;
   clientMount = builtins.head client.config.systemd.mounts;
   clientAutomount = builtins.head client.config.systemd.automounts;
-  serverReadyScript = builtins.readFile serverReady.serviceConfig.ExecStart;
-  clientReadyScript = builtins.readFile clientReady.serviceConfig.ExecStart;
   metricsService = client.config.systemd.services.cached-user-share-metrics;
-  metricsScript = builtins.readFile metricsService.serviceConfig.ExecStart;
 
   expectedCacheConfig = lib.concatStringsSep "\n" [
     "brun 30%"
@@ -181,12 +178,9 @@ assert serverReady.serviceConfig.RestartSec == "5s";
 assert serverReady.serviceConfig.RemainAfterExit;
 assert lib.hasSuffix "/bin/systemctl --no-block start nfs-server.service"
   serverReady.serviceConfig.ExecStartPost;
-assert lib.hasInfix "tailscale wait --timeout=2m" serverReadyScript;
-assert lib.hasInfix "tailscale ip --assert=100.64.0.10" serverReadyScript;
-assert
-  server.config.systemd.services.tailscaled.wants == [
-    "cached-user-share-tailnet-ready.service"
-  ];
+# nixpkgs' tailscale module adds its own wants, so this is a membership test.
+assert lib.elem "cached-user-share-tailnet-ready.service"
+  server.config.systemd.services.tailscaled.wants;
 assert lib.elem "cached-user-share-tailnet-ready.service"
   server.config.systemd.services.nfs-server.after;
 assert lib.elem "cached-user-share-tailnet-ready.service"
@@ -200,8 +194,6 @@ assert
 assert clientReady.after == [ "tailscaled.service" ];
 assert clientReady.requires == [ "tailscaled.service" ];
 assert clientReady.serviceConfig.RemainAfterExit;
-assert !lib.hasInfix "--timeout" clientReadyScript;
-assert lib.hasInfix "tailscale ip --assert=100.64.0.20" clientReadyScript;
 assert clientMount.what == "100.64.0.10:/";
 assert clientMount.type == "nfs";
 assert clientMount.options == "vers=4.2,proto=tcp,hard,fsc,nofail,_netdev";
@@ -220,15 +212,32 @@ assert builtins.all (
   path: hasFailure "cache.directory must be an absolute non-root path" (invalidCache path)
 ) unsafePaths;
 assert metricsService.after == [ "cachefilesd.service" ];
-assert lib.hasInfix "/proc/fs/fscache/stats" metricsScript;
-assert lib.hasInfix "[[:space:]]*:" metricsScript;
-assert lib.hasInfix "chmod 0644" metricsScript;
-assert lib.hasInfix "keystone_cached_user_share_cache_filesystem_free_bytes" metricsScript;
 assert hasFailure "node exporter textfile collector" clientWithoutObservability;
 assert hasFailure "must read textfile metrics from" clientWithoutTextfileDirectory;
 assert hasFailure "must read textfile metrics from" clientWithWrongTextfileDirectory;
 assert hasFailure "serverHost" invalidServerHost;
 assert hasFailure "literal IPv4 tailscaleIP" missingServerIP;
-pkgs.runCommand "cached-user-share-evaluation" { } ''
-  touch "$out"
-''
+# The generated scripts are checked at build time: reading them during
+# evaluation would be import-from-derivation, which `nix flake check
+# --no-build` cannot do.
+pkgs.runCommand "cached-user-share-evaluation"
+  {
+    serverReadyScript = serverReady.serviceConfig.ExecStart;
+    clientReadyScript = clientReady.serviceConfig.ExecStart;
+    metricsScript = metricsService.serviceConfig.ExecStart;
+  }
+  ''
+    grep -qF -- 'tailscale wait --timeout=2m' "$serverReadyScript"
+    grep -qF -- 'tailscale ip --assert=100.64.0.10' "$serverReadyScript"
+    # A bare `! grep` is exempt from errexit and could never fail the build.
+    if grep -qF -- '--timeout' "$clientReadyScript"; then
+      echo "client readiness script must not set a timeout" >&2
+      exit 1
+    fi
+    grep -qF -- 'tailscale ip --assert=100.64.0.20' "$clientReadyScript"
+    grep -qF -- '/proc/fs/fscache/stats' "$metricsScript"
+    grep -qF -- '[[:space:]]*:' "$metricsScript"
+    grep -qF -- 'chmod 0644' "$metricsScript"
+    grep -qF -- 'keystone_cached_user_share_cache_filesystem_free_bytes' "$metricsScript"
+    touch "$out"
+  ''

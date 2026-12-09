@@ -1,4 +1,4 @@
-name: OS native checks
+name: Validate
 
 on:
   pull_request:
@@ -11,8 +11,23 @@ on:
 permissions:
   contents: read
 
+# Each job skips pull requests from forks: runner-latest shares one Nix daemon.
 jobs:
-  verify:
+  # The fast tier only: evaluation, formatting and sandboxed script tests.
+  # VM tests and slow evaluations are not flake checks; see CONTRIBUTOR.md.
+  flake-check:
+    if: forgejo.event_name != 'pull_request' || forgejo.event.pull_request.head.repo.full_name == forgejo.repository
+    runs-on: runner-latest
+    timeout-minutes: 30
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          github-server-url: https://git.ncrmro.com
+          persist-credentials: false
+      - name: Run flake checks
+        run: nix flake check --no-update-lock-file --keep-going -L
+
+  shellcheck:
     if: forgejo.event_name != 'pull_request' || forgejo.event.pull_request.head.repo.full_name == forgejo.repository
     runs-on: runner-latest
     timeout-minutes: 5
@@ -21,8 +36,10 @@ jobs:
         with:
           github-server-url: https://git.ncrmro.com
           persist-credentials: false
-      - name: Run OS userspace tests
-        run: time bin/check-native.sh
+      - name: Lint shell scripts
+        # --severity=error matches bin/pre-commit. --shell=bash: some scripts
+        # are script bodies with no shebang.
+        run: git ls-files -z -- '*.sh' '*.bash' | xargs -0 nix shell --inputs-from . nixpkgs#shellcheck --command shellcheck --shell=bash --severity=error
 
   weekly-release-policy:
     if: forgejo.event_name != 'pull_request' || forgejo.event.pull_request.head.repo.full_name == forgejo.repository

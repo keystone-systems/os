@@ -2,7 +2,7 @@
   pkgs,
   ...
 }:
-# Wired into check-ks so the selection logic cannot regress unnoticed. The
+# Wired into the flake checks so the selection logic cannot regress unnoticed. The
 # shell script beside it holds the cases; this only gives them a sandbox and
 # the handful of tools they need. Unwired, the test would fail open.
 pkgs.runCommand "test-ks-age-identity"

@@ -70,7 +70,7 @@ The current VM profile uses a separate fixture host manifest; connecting publish
 
 ## Independent adoption
 
-The native CI workflow runs TypeScript, release-policy and updater unit checks on
+The `Validate` CI workflow runs TypeScript, release-policy and updater unit checks on
 PRs, main pushes and Mondays at 08:00 UTC. It uses the locked development shell
 and publishes no releases, customer PRs, or host changes. VM/Flux scenarios remain
 explicit local tests until a dedicated NVMe/KVM runner and cleanup policy exist.

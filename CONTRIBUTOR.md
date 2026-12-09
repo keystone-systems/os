@@ -83,8 +83,8 @@ GitHub.
 1. Push the branch and open a pull request against `main` on Forgejo, with a
    Conventional Commit title (`type(scope): subject`).
 2. Wait for the required checks to go green. The Forgejo workflow
-   `.forgejo/workflows/native.yml` runs the `verify` and
-   `weekly-release-policy` jobs on pull requests.
+   `.forgejo/workflows/validate.yaml` runs the `flake-check`, `shellcheck`
+   and `weekly-release-policy` jobs in parallel on pull requests.
 3. Get at least one review and address the comments on follow-up commits.
 4. Squash-merge to `main` and delete the branch.
 5. Verify `main` is green on Forgejo, then push that exact `main` ref to the
@@ -132,9 +132,23 @@ Before merging, validate your branch passes CI locally:
 
 ```bash
 nix flake check --no-build  # Fast probe: evaluate outputs without building
-nix flake check             # Full: repo-native checks and CI parity
+nix flake check             # CI parity: the `flake-check` job runs exactly this
 ks build                    # Home-manager profiles when host integration matters
 ```
+
+`nix flake check` is the fast tier, close to a lint: module evaluation,
+`nixfmt --check` and sandboxed script tests. Tests that boot a NixOS VM or take
+long to evaluate are not flake checks and CI does not run them. Build one by
+name, or a whole tier with `.all`:
+
+```bash
+nix build .#vmTests.unified-installer               # NixOS VM tests, need KVM
+nix build .#buildTests.cached-user-share-evaluation  # slow evaluation
+nix eval .#vmTests --apply builtins.attrNames        # list a tier
+```
+
+A new test goes in the `tests` set in `flake.nix`. Add its name to
+`vmTestNames` or `buildTestNames` there to keep it out of `nix flake check`.
 
 Contributors MUST run `ks build` when a change affects host integration, generated
 assets, or behavior that isolated flake checks cannot validate.

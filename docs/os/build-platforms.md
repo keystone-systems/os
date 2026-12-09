@@ -53,12 +53,8 @@ wsl
 
 ## GitHub Actions
 
-Keystone CI can pull from the public `ks-systems` cache without secrets. To let only
-release jobs push new build results back to that cache, create a GitHub Actions
-environment named `release`, store `CACHIX_AUTH_TOKEN` as an environment secret
-there, and attach that environment only to the publishing job.
-
-Add to `.github/workflows/build-iso.yml`:
+Keystone itself builds on Forgejo; the GitHub repository is a mirror and has no
+workflows. To build an ISO in your own GitHub fork, add to `.github/workflows/build-iso.yml`:
 
 ```yaml
 name: Build ISO

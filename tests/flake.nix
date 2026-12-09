@@ -155,12 +155,6 @@
           self = keystone;
         };
 
-        test-agent-isolation = import ./module/agent-isolation.nix {
-          inherit pkgs lib;
-          self = keystone;
-          inherit home-manager;
-        };
-
         # Evaluation Tests
         test-os-evaluation = import ./module/os-evaluation.nix {
           inherit pkgs lib;
@@ -183,11 +177,6 @@
         };
 
         test-cached-user-share-evaluation = import ./module/cached-user-share-evaluation.nix {
-          inherit pkgs lib;
-          self = keystone;
-        };
-
-        test-agent-evaluation = import ./module/agent-evaluation.nix {
           inherit pkgs lib;
           self = keystone;
         };

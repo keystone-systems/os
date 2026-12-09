@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Forgejo native CI runs OS userspace tests via `bin/check-native.sh` on same-repository pull requests and pushes to main. It covers installer and boot security, remote administration, device enrollment, runner state, VM command logic, onboarding manifests and CLI dotfiles and identity handling. Nix module evaluation and booted VM tests remain separate.
+- Forgejo CI runs one `Validate` workflow on same-repository pull requests and pushes to main: `nix flake check`, ShellCheck and the weekly release policy checks, as parallel jobs. `nix flake check` covers module evaluation, formatting and the sandboxed script tests. NixOS VM tests and slow evaluations are exposed as `vmTests` and `buildTests` and are not run by CI.
 
 ### Changed
 

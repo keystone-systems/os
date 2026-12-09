@@ -40,7 +40,7 @@ password credentials to the target. Private keys and disk unlock material do not
 enter Nix expressions/store or audit logs. The installed module disables disk planning
 and installation, and completion requires a matching marker and healthy K3s.
 
-Validation: checks.x86_64-linux.unified-installer is an isolated ephemeral QEMU test,
+Validation: vmTests.unified-installer (`nix build .#vmTests.unified-installer`) is an isolated ephemeral QEMU test,
 not a deployment to an existing host. checks.x86_64-linux.installer-script covers
 plan, recovery, key replacement, software-debug gating, and expiry/boot-ID guards.
 The ordinary remote-administration tests remain. Full destructive installation/reboot
