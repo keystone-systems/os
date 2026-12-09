@@ -131,7 +131,6 @@ in
                 keystone.terminal = {
                   enable = true;
                   ai.enable = false;
-                  sandbox.enable = false;
                   git = {
                     userName = "Keystone Installer";
                     userEmail = "installer@keystone.local";
