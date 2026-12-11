@@ -8,9 +8,6 @@ on:
   schedule:
     - cron: "0 8 * * 1"
 
-permissions:
-  contents: read
-
 # Each job skips pull requests from forks: runner-latest shares one Nix daemon.
 jobs:
   # The fast tier only: evaluation, formatting and sandboxed script tests.
