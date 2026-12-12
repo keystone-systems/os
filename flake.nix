@@ -264,6 +264,10 @@
             inherit pkgs lib;
             self = self;
           };
+          k3sEvaluation = import ./tests/module/k3s-evaluation.nix {
+            inherit pkgs lib;
+            self = self;
+          };
           serverEvaluation = import ./tests/module/server-evaluation.nix {
             inherit pkgs nixpkgs;
             self = self;
@@ -317,6 +321,7 @@
           template-update-channel = templateUpdateChannel;
           template-special-args = templateSpecialArgs;
           server-evaluation = serverEvaluation;
+          k3s-evaluation = k3sEvaluation;
           keystone-secrets-menu = keystoneSecretsMenu;
           keystone-fingerprint-menu = keystoneFingerprintMenu;
           keystone-update-approve-flow = keystoneUpdateApproveFlow;
@@ -365,6 +370,10 @@
           };
           unified-installer = import ./tests/unified-installer.nix { inherit pkgs; };
           remote-administration = import ./tests/remote-administration.nix { inherit pkgs; };
+          standard-fleet = import ./tests/twins/standard-fleet.nix {
+            inherit pkgs lib;
+            self = self;
+          };
           approve-exec-script = approveExecScript;
           polkit-keystone-approve-cache = polkitKeystoneApproveCache;
           polkit-update-session-inhibit = polkitUpdateSessionInhibit;
@@ -391,6 +400,7 @@
       # NixOS VM tests, which need KVM.
       vmTestNames = [
         "remote-administration"
+        "standard-fleet"
         "theme-hook-transaction"
         "unified-installer"
         "zfs-dataset-migration"

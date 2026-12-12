@@ -253,6 +253,7 @@ in
     ./ollama.nix
     ./tailscale.nix
     ./containers.nix
+    ./k3s.nix
     ./alloy.nix
     ./observability.nix
     ./zfs-backup.nix

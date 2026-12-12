@@ -32,6 +32,9 @@ in
       zfs_2_4 = mkZfs {
         kernel = final.kernel;
         configFile = "kernel";
+        # Carries the module signing rule. Without it the modules have no
+        # certificates and the kernel module tree does not build.
+        inherit (final) kernelModuleMakeFlags;
       };
     }
   );

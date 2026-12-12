@@ -27,7 +27,7 @@ list to deploy multiple: `ks update --lock ocean,mercury`.
 
 ## Modules
 
-- `modules/os/` — Core OS: storage, Secure Boot, TPM, users, SSH, containers, Tailscale
+- `modules/os/` — Core OS: storage, Secure Boot, TPM, users, SSH, containers, K3s node, Tailscale
 - `ks.systems/terminal` input — Home Manager terminal product for headless, desktop, Linux, and macOS users
 - `modules/desktop/` — keystone glue only (`keystone-glue.nix`); the desktop implementation lives in the ks.systems/desktop flake (the `desktop` input)
 - `modules/server/` — Server host role: thin module plus the Headscale DNS and ACL imports

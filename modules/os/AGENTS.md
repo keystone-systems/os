@@ -45,6 +45,31 @@ keystone.os.users.alice = {
 Users with `terminal.enable` get the full home-manager terminal environment.
 Users with `desktop.enable` additionally get Hyprland.
 
+## K3s (`k3s.nix`)
+
+The host layer of a cluster node. Applications are scheduled by Kubernetes and
+are not declared here.
+
+```nix
+keystone.os.k3s = {
+  enable = true;
+  role = "agent";            # or "server"
+  serverHost = "ocean";      # hostname in keystone.hosts; agents only
+  tokenFile = config.keystone.secrets.provided.k3s-agent-token.path;
+  containerd = "embedded";   # "external" runs the host's containerd
+};
+```
+
+The node address and the server address come from
+`keystone.hosts`, looked up by `hostname`. Cluster ports open on `interface`
+(default `tailscale0`) only. A server also opens the API port on `cni0`, so
+pods can reach it.
+
+Every K3s node with a ZFS root uses containerd's ZFS snapshotter, whether or
+not it sets `keystone.os.k3s`. The module declares the snapshotter's dataset:
+`rpool/crypt/k3s-snapshots` for embedded containerd, `rpool/crypt/containerd`
+for external.
+
 ## Hypervisor (`hypervisor.nix`)
 
 ```nix

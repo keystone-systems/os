@@ -549,6 +549,9 @@ let
 in
 rec {
   mkHost = mkLinuxHost;
+  # The host module `mkHost` hands to `nixosSystem`, for callers that need the
+  # module itself — a NixOS VM test node cannot take an evaluated system.
+  inherit mkHostModule;
   mkSharedLinuxHost = mkSharedLinuxHostHelper;
   mkSharedMacosHome = mkSharedMacosHomeHelper;
   inherit mkInstallerIsoForFlake;
