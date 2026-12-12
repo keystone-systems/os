@@ -1,0 +1,32 @@
+name: Agent
+# Triggers forwarded to the shared agent, which decides whether work is needed:
+# - issues: an issue is opened, reopened, labeled, or assigned.
+# - pull_request_target: a PR is opened, reopened, updated with commits
+#   (synchronize), or edited; uses the base-side workflow, not PR-head YAML.
+# - pull_request_review: a review is submitted (approval, changes, or comment).
+# - status: a commit status changes, allowing the agent to react to CI results.
+# - workflow_dispatch: a human or API starts a task with the request input.
+# No cron runs here. Scheduled agent workflows call
+# ncrmro/agents/.forgejo/workflows/agent.yaml@main directly via jobs.<job>.uses.
+on:
+  issues:
+    types: [opened, reopened, labeled, unlabeled, assigned]
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited]
+  pull_request_review:
+    types: [submitted]
+  status:
+  workflow_dispatch:
+    inputs:
+      request:
+        description: Task for the shared agent
+        type: string
+
+jobs:
+  agent:
+    # Naming the runner here keeps the shared job inside this one, so the Forgejo ID
+    # token enabled below is the one it presents to the AI gateway.
+    runs-on: ${{ vars.AGENT_RUNNER || 'ubuntu-slim-spark' }}
+    enable-openid-connect: true
+    uses: ncrmro/agents/.forgejo/workflows/agent.yaml@main
+    secrets: inherit
