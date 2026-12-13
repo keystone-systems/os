@@ -24,6 +24,19 @@ properties. It MUST NOT destroy a dataset or mount over a non-empty path.
 `cache`, `ephemeral`, and the current `log` policy MUST NOT be snapshotted or
 replicated. `key-escrow` MUST be handled only by its dedicated credstore stream.
 
+Amendment (2026-12-13):
+- Notwithstanding the default above, durable NVMe source pools that replicate
+  hourly to a receiver retaining the REQ-033.12 default MAY shorten local NVMe
+  retention to `24x1h | 7x1d`.
+- Managed datasets SHOULD default to `atime=off`, using `zstd` for durable
+  OS, database, and raw-archive datasets and `lz4` for pre-compressed blobs,
+  caches, and object stores.
+- Kubernetes nodes using OpenEBS ZFS-LocalPV MUST separate durable and
+  non-snapshotted PVCs by parent dataset (`<pool>/crypt/kube-pv` vs.
+  `<pool>/crypt/kube-pv-nosnap`, `cache` class) with thin provisioning, and
+  MUST isolate `/var/lib/kubelet` into a `cache` dataset so caches and
+  ephemeral pod data are excluded without per-PVC allowlists.
+
 ## Topology
 
 **REQ-033.5** The existing `zfs.backups.<pool>.targets = [ "<host>:<pool>" ]`
