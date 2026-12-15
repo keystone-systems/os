@@ -26,7 +26,7 @@ jobs:
   agent:
     # Naming the runner here keeps the shared job inside this one, so the Forgejo ID
     # token enabled below is the one it presents to the AI gateway.
-    runs-on: ${{ vars.AGENT_RUNNER || 'ubuntu-slim-spark' }}
+    runs-on: ${{ vars.AGENT_RUNNER || 'ubuntu-slim' }}
     enable-openid-connect: true
     uses: ncrmro/agents/.forgejo/workflows/agent.yaml@main
     secrets: inherit
