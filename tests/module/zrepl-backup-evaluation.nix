@@ -180,6 +180,18 @@ let
     }
   ) "source" { };
   missingReceiverPool = eval "target" { };
+  outsideCryptDurable = eval "source" {
+    keystone.os.storage.zfs.datasets = {
+      "rpool/services/db" = {
+        class = "state";
+        managed = false;
+      };
+      "rpool/credstore" = {
+        class = "key-escrow";
+        managed = false;
+      };
+    };
+  };
 in
 pkgs.runCommand "zrepl-backup-evaluation"
   {
@@ -217,10 +229,6 @@ pkgs.runCommand "zrepl-backup-evaluation"
       echo "credstore source does not freebind its exact tailnet listener and client allowlist" >&2
       exit 1
     }
-    ${lib.optionalString (dataSource == null || dataSource.filesystems ? "rpool/crypt/cache") ''
-      echo "data source did not preserve registry exclusions" >&2
-      exit 1
-    ''}
     ${lib.optionalString (dataSource == null || !(dataSource.send.encrypted or false)) ''
       echo "data source is not encrypted-send only" >&2
       exit 1
@@ -229,6 +237,28 @@ pkgs.runCommand "zrepl-backup-evaluation"
       echo "data and credstore streams are not strict and non-overlapping" >&2
       exit 1
     ''}
+    check_fs() {
+      local config_file="$1"
+      local job_name="$2"
+      local dataset="$3"
+      local expected="$4"
+      local verdict
+      verdict="$(zrepl --config "$config_file" test filesystems --job "$job_name" --input "$dataset" 2>&1 || true)"
+      if ! grep -Fq "$expected" <<< "$verdict"; then
+        echo "unexpected zrepl filter verdict for $job_name $dataset (expected $expected): $verdict" >&2
+        exit 1
+      fi
+    }
+    check_fs ${sourceConfig} source-target-lake-rpool-data rpool/crypt REJECT
+    check_fs ${sourceConfig} source-target-lake-rpool-data rpool/crypt/home REJECT
+    check_fs ${sourceConfig} source-target-lake-rpool-data rpool/crypt/home/test ACCEPT
+    check_fs ${sourceConfig} source-target-lake-rpool-data rpool/crypt/home/test/sub ACCEPT
+    check_fs ${sourceConfig} source-target-lake-rpool-data rpool/crypt/kube-pv/pvc-dynamic-uuid ACCEPT
+    check_fs ${sourceConfig} source-target-lake-rpool-data rpool/crypt/cache REJECT
+    check_fs ${sourceConfig} source-target-lake-rpool-data rpool/crypt/cache/pvc-disposable-uuid REJECT
+    check_fs ${sourceConfig} source-target-lake-rpool-data rpool/credstore REJECT
+    check_fs ${sourceCredstoreConfig} source-target-lake-rpool-credstore rpool/credstore ACCEPT
+    check_fs ${sourceCredstoreConfig} source-target-lake-rpool-credstore rpool/crypt/home/test REJECT
     grep -F -- 'rpool/credstore: true' ${sourceCredstoreConfig} >/dev/null || {
       echo "credstore daemon does not select rpool/credstore" >&2
       exit 1
@@ -322,6 +352,14 @@ pkgs.runCommand "zrepl-backup-evaluation"
     ''}
     ${lib.optionalString (!hasFailure "positive second, minute, or hour" invalidSchedule) ''
       echo "invalid schedule did not fail closed" >&2
+      exit 1
+    ''}
+    ${lib.optionalString (hasFailure "native-encrypted children" source) ''
+      echo "valid source fixture unexpectedly failed crypt assertion" >&2
+      exit 1
+    ''}
+    ${lib.optionalString (!hasFailure "native-encrypted children" outsideCryptDurable) ''
+      echo "durable dataset outside crypt did not fail closed" >&2
       exit 1
     ''}
     ${lib.optionalString

@@ -31,8 +31,16 @@ let
     "state"
     "critical-state"
   ];
+  nonDurableClasses = [
+    "log"
+    "cache"
+    "ephemeral"
+  ];
   dataDatasets = attrNames (
     lib.filterAttrs (_: dataset: builtins.elem dataset.class durableClasses) registry
+  );
+  excludedDatasets = attrNames (
+    lib.filterAttrs (_: dataset: builtins.elem dataset.class nonDurableClasses) registry
   );
   credstoreDatasets = attrNames (
     lib.filterAttrs (_: dataset: dataset.class == "key-escrow") registry
@@ -143,11 +151,45 @@ let
   listener = entry: "${slug entry.sourceHost.hostname}-${slug entry.sourcePool}-${slug entry.pool}";
   streamPort = entry: stream: entry.policy.port + (if stream == "credstore" then 1 else 0);
   datasetsForPool = pool: datasets: filter (dataset: hasPrefix "${pool}/" dataset) datasets;
+  encryptedDatasetsForPool =
+    pool: datasets: filter (dataset: hasPrefix "${pool}/crypt/" dataset) datasets;
+  ancestorsBelowCrypt =
+    pool: dataset:
+    let
+      rel = lib.removePrefix "${pool}/crypt/" dataset;
+      parts = splitString "/" rel;
+      count = builtins.length parts;
+    in
+    if count <= 1 then
+      [ ]
+    else
+      map (n: "${pool}/crypt/${lib.concatStringsSep "/" (lib.take n parts)}") (lib.range 1 (count - 1));
+  unregisteredAncestors =
+    pool:
+    unique (
+      filter (ancestor: !(builtins.hasAttr ancestor registry)) (
+        concatMap (ancestorsBelowCrypt pool) (encryptedDatasetsForPool pool (attrNames registry))
+      )
+    );
   filesystems =
     pool: stream:
-    lib.genAttrs (datasetsForPool pool (if stream == "data" then dataDatasets else credstoreDatasets)) (
-      _: true
-    );
+    if stream == "credstore" then
+      lib.genAttrs (datasetsForPool pool credstoreDatasets) (_: true)
+    else
+      # Snapshots and replication are opt-out below `<pool>/crypt`: every
+      # native-encrypted child dataset (including dynamically provisioned PVCs
+      # and VM zvols) is protected by default unless excluded by a non-durable
+      # class. Exclude `<pool>/crypt` and any unregistered intermediate parent
+      # datasets by exact name so existing receivers retain their unencrypted
+      # structural placeholders.
+      {
+        "${pool}/crypt<" = true;
+        "${pool}/crypt" = false;
+      }
+      // lib.genAttrs (unregisteredAncestors pool) (_: false)
+      // lib.genAttrs (map (dataset: "${dataset}<") (encryptedDatasetsForPool pool excludedDatasets)) (
+        _: false
+      );
   retentionGrid =
     policy:
     "1x1h(keep=all) | ${toString policy.retention.hourly}x1h | ${toString policy.retention.daily}x1d | ${toString policy.retention.monthly}x30d";

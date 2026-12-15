@@ -60,11 +60,20 @@ registry and MUST use the `zrepl_` prefix.
 MUST use separate jobs and separate zrepl daemon instances so their send
 policies can differ while both preserve the same receiver hierarchy.
 
-**REQ-033.9** The data job MUST select only registry-derived encrypted durable
-filesystems and set `send.encrypted = true`. The credstore job MUST select
-exactly `rpool/credstore`, set `send.raw = true`, and set `encrypted = false`.
-A receiver MUST remain unable to read the native-encrypted data stream; the
-credstore remains protected by its inner LUKS container.
+**REQ-033.9** The data job MUST select native-encrypted descendants below
+`<pool>/crypt` on an opt-out basis (`<pool>/crypt< = true`, `<pool>/crypt = false`),
+emitting exact exclusions (`false`) for unregistered intermediate parent datasets
+below `<pool>/crypt` (so existing receivers retain their unencrypted structural
+placeholders) and recursive `<` exclusions (`false`) for `cache`, `ephemeral`,
+and `log` registry classes, and MUST set `send.encrypted = true`. Dynamically provisioned encrypted child
+datasets (such as CSI PVCs or VM zvols) therefore inherit snapshot and
+replication coverage unless placed under an excluded parent dataset. Evaluation
+MUST reject registered durable datasets on a replicated pool outside
+`<pool>/crypt`, so no durable dataset can be silently omitted from encrypted
+streams or central snapshots. The credstore job MUST select exactly
+`rpool/credstore`, set `send.raw = true`, and set `encrypted = false`. A receiver MUST remain unable to
+read the native-encrypted data stream; the credstore remains protected by its
+inner LUKS container.
 
 **REQ-033.10** Receivers MUST own pull jobs. A same-host source and receiver
 MUST use local transport; remote receivers MUST use authenticated TCP over the
