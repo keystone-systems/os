@@ -240,6 +240,9 @@
             inherit pkgs lib;
             self = self;
           };
+          tailscaleTpmEvaluation = import ./tests/module/tailscale-tpm-evaluation.nix {
+            inherit pkgs lib self;
+          };
           templateEvaluation = import ./tests/module/template-evaluation.nix {
             inherit
               pkgs
@@ -316,6 +319,7 @@
           zrepl-backup-evaluation = zreplBackupEvaluation;
           device-backups-evaluation = deviceBackupsEvaluation;
           cached-user-share-evaluation = cachedUserShareEvaluation;
+          tailscale-tpm-evaluation = tailscaleTpmEvaluation;
           template-evaluation = templateEvaluation;
           notes-evaluation = notesEvaluation;
           template-update-channel = templateUpdateChannel;

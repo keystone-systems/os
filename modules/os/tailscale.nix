@@ -46,6 +46,18 @@ in
       default = "client";
       description = "Routing features to enable";
     };
+
+    encryptState = mkOption {
+      type = types.bool;
+      default = config.keystone.os.tpm.enable;
+      defaultText = literalExpression "config.keystone.os.tpm.enable";
+      description = ''
+        Encrypt Tailscale daemon state (`tailscaled.state`) with the host's
+        TPM 2.0 via `tailscaled --encrypt-state`. Defaults to
+        `keystone.os.tpm.enable`; set to `false` on hosts without a working
+        `/dev/tpmrm0`.
+      '';
+    };
   };
 
   config = mkIf cfg.enable {
@@ -59,6 +71,9 @@ in
     services.tailscale = {
       enable = true;
       useRoutingFeatures = cfg.useRoutingFeatures;
+      extraDaemonFlags = optionals cfg.encryptState [
+        "--encrypt-state"
+      ];
 
       extraUpFlags =
         let
