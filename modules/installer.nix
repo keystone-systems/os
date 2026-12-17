@@ -29,16 +29,7 @@ let
   keysCfg = config.keystone.keys;
   installerCfg = osCfg.installer;
   keystoneInputs = installerCfg._keystoneInputs;
-
-  # Resolve "username/keyname" hardware key references to SSH public keys
-  resolveHwKeyRef =
-    ref:
-    let
-      parts = splitString "/" ref;
-      username = elemAt parts 0;
-      keyname = elemAt parts 1;
-    in
-    keysCfg.${username}.hardwareKeys.${keyname}.publicKey;
+  hwKeyRef = import ../lib/hardware-key-ref.nix { inherit lib; };
 
   # Collect keys from wheel users via keystone.keys
   wheelUserKeys = concatLists (
@@ -52,7 +43,7 @@ let
 
   # Collect SSH public keys from hardware root keys
   rootHwKeys = optionals (hwKeyCfg.enable && hwKeyCfg.rootKeys != [ ]) (
-    map resolveHwKeyRef hwKeyCfg.rootKeys
+    map (hwKeyRef.resolvePublicKey keysCfg) hwKeyCfg.rootKeys
   );
 
   # All auto-collected keys, deduplicated

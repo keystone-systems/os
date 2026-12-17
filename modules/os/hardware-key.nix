@@ -9,9 +9,6 @@
 # keystone.keys.<user>.hardwareKeys — this module only handles
 # hardware enablement (pcscd, udev, GPG agent) and rootKeys wiring.
 #
-# TODO: Physical touch for sudo authentication (PAM U2F)
-# TODO: LUKS disk encryption enrollment (slot configuration)
-#
 {
   lib,
   config,
@@ -22,16 +19,7 @@ with lib;
 let
   cfg = config.keystone.hardwareKey;
   keysCfg = config.keystone.keys;
-
-  # Resolve "username/keyname" references to SSH public keys
-  resolveRootKey =
-    ref:
-    let
-      parts = splitString "/" ref;
-      username = elemAt parts 0;
-      keyname = elemAt parts 1;
-    in
-    keysCfg.${username}.hardwareKeys.${keyname}.publicKey;
+  hwKeyRef = import ../../lib/hardware-key-ref.nix { inherit lib; };
 in
 {
   options.keystone.hardwareKey = {
@@ -51,16 +39,6 @@ in
       ];
     };
 
-    # TODO: LUKS support
-    # luksSlot = mkOption {
-    #   type = types.int;
-    #   default = 2;
-    #   description = "LUKS keyslot to use for hardware key enrollment";
-    # };
-
-    # TODO: Sudo touch authentication
-    # sudoTouchAuth = mkEnableOption "Require physical touch on hardware key for sudo";
-
     gpgAgent = {
       enable = mkOption {
         type = types.bool;
@@ -78,31 +56,16 @@ in
 
   config = mkIf cfg.enable {
     # Validate rootKeys references resolve in keystone.keys
-    assertions = map (
-      ref:
-      let
-        parts = splitString "/" ref;
-        username = elemAt parts 0;
-        keyname = elemAt parts 1;
-      in
-      {
-        assertion =
-          length parts == 2 && keysCfg ? ${username} && keysCfg.${username}.hardwareKeys ? ${keyname};
-        message = "keystone.hardwareKey.rootKeys references '${ref}' but no such key exists in keystone.keys.${username}.hardwareKeys.${keyname}";
-      }
-    ) cfg.rootKeys;
+    assertions = map (hwKeyRef.validateRef keysCfg) cfg.rootKeys;
 
     # Wire hardware key SSH keys into root's authorized_keys
-    users.users.root.openssh.authorizedKeys.keys = map resolveRootKey cfg.rootKeys;
+    users.users.root.openssh.authorizedKeys.keys = map (hwKeyRef.resolvePublicKey keysCfg) cfg.rootKeys;
 
     # Enable smart card daemon for hardware key communication
     services.pcscd.enable = true;
 
     # Enable udev rules for YubiKey
     hardware.gpgSmartcards.enable = true;
-
-    # TODO: PAM U2F authentication for sudo
-    # security.pam.services.sudo.u2fAuth = cfg.sudoTouchAuth;
 
     # Required packages for hardware key management
     environment.systemPackages = with pkgs; [
