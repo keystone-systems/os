@@ -12,7 +12,7 @@ on:
   issues:
     types: [opened, reopened, labeled, unlabeled, assigned]
   pull_request_target:
-    types: [opened, reopened, synchronize, edited]
+    types: [opened, reopened, synchronize, edited, assigned]
   pull_request_review:
     types: [submitted]
   status:
@@ -21,12 +21,41 @@ on:
       request:
         description: Task for the shared agent
         type: string
+      source_repo:
+        description: Internal verified supervisor source repository
+        type: string
+        required: false
+      source_run:
+        description: Internal verified source run ID (supervisor recovery)
+        type: string
+        required: false
+      kind:
+        description: Structured supervisor recovery kind
+        type: string
+        required: false
+      target_number:
+        description: Target issue or PR number for concurrency serialization
+        type: string
+        required: false
+      sha:
+        description: Expected PR head SHA for supervisor recovery
+        type: string
+        required: false
+      recovery_id:
+        description: Unique supervisor recovery correlation ID
+        type: string
+        required: false
 
 jobs:
   agent:
     # Naming the runner here keeps the shared job inside this one, so the Forgejo ID
-    # token enabled below is the one it presents to the AI gateway.
+    # token enabled below is the one it presents to the AI gateway. Matches the central
+    # action default and inherits the owner/repo AGENT_RUNNER Actions variable.
     runs-on: ${{ vars.AGENT_RUNNER || 'ubuntu-slim' }}
     enable-openid-connect: true
+    # Security allowance: consumers intentionally track ncrmro/agents @main rather than
+    # pinning a commit SHA. Protection lives on ncrmro/agents main (human-merge-only,
+    # required review, CODEOWNERS) and inside the action's runtime verification rather
+    # than per-repo SHA pins; external third-party actions remain SHA-pinned.
     uses: ncrmro/agents/.forgejo/workflows/agent.yaml@main
     secrets: inherit
