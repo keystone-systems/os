@@ -67,6 +67,154 @@ let
       pkgs.cni-plugin-flannel
     ];
   };
+
+  selfTaintScript = ./scripts/k3s-self-taint.py;
+  enabledSelfTaints = lib.filterAttrs (_: entry: entry.enable) cfg.selfTaint;
+
+  selfTaintSubmodule = types.submodule (
+    { name, ... }:
+    {
+      options = {
+        enable = mkOption {
+          type = types.bool;
+          default = true;
+          description = "Whether to enable this K3s node self-taint reconciler.";
+        };
+
+        taintKey = mkOption {
+          type = types.str;
+          default = "ks.systems/${name}";
+          description = "Kubernetes taint key managed on the node.";
+        };
+
+        taintValue = mkOption {
+          type = types.str;
+          default = "true";
+          description = "Kubernetes taint value applied with `taintKey`.";
+        };
+
+        taintEffect = mkOption {
+          type = types.enum [
+            "NoSchedule"
+            "PreferNoSchedule"
+            "NoExecute"
+          ];
+          default = "NoSchedule";
+          description = "Kubernetes taint effect (`NoSchedule`, `PreferNoSchedule`, or `NoExecute`).";
+        };
+
+        nodeName = mkOption {
+          type = types.str;
+          default = config.networking.hostName;
+          defaultText = lib.literalExpression "config.networking.hostName";
+          description = "Kubernetes node name to taint/untaint.";
+        };
+
+        kubeconfigFile = mkOption {
+          type = types.str;
+          description = "Path to the node-scoped ServiceAccount kubeconfig file used by kubectl.";
+        };
+
+        checkCommand = mkOption {
+          type = types.str;
+          description = ''
+            Shell command that exits 0 when the taint SHOULD be present on the
+            node and non-zero when the taint SHOULD be absent.
+          '';
+        };
+
+        pollIntervalSeconds = mkOption {
+          type = types.ints.positive;
+          default = 5;
+          description = "Seconds between evaluations of `checkCommand`.";
+        };
+
+        removeDebounceSeconds = mkOption {
+          type = types.ints.unsigned;
+          default = 15;
+          description = ''
+            Consecutive seconds `checkCommand` must return non-zero before
+            removing the taint (prevents flapping, e.g. screen lock/unlock).
+          '';
+        };
+
+        applyDebounceSeconds = mkOption {
+          type = types.ints.unsigned;
+          default = 0;
+          description = ''
+            Consecutive seconds `checkCommand` must return 0 before applying
+            the taint.
+          '';
+        };
+      };
+    }
+  );
+
+  mkSelfTaintService =
+    name: entry:
+    let
+      checkFile = pkgs.writeText "keystone-k3s-self-taint-${name}-check.sh" entry.checkCommand;
+    in
+    {
+      description = "Reconcile K3s node self-taint ${entry.taintKey}=${entry.taintValue}:${entry.taintEffect} on ${entry.nodeName}";
+      wantedBy = [ "multi-user.target" ];
+      after = [
+        "k3s.service"
+        "network-online.target"
+      ];
+      wants = [ "network-online.target" ];
+      environment.KUBECONFIG = entry.kubeconfigFile;
+      serviceConfig = {
+        Type = "simple";
+        ExecStart = lib.concatStringsSep " " [
+          "${pkgs.python3}/bin/python3"
+          "${selfTaintScript}"
+          "--node-name"
+          (lib.escapeShellArg entry.nodeName)
+          "--taint-key"
+          (lib.escapeShellArg entry.taintKey)
+          "--taint-value"
+          (lib.escapeShellArg entry.taintValue)
+          "--taint-effect"
+          (lib.escapeShellArg entry.taintEffect)
+          "--kubeconfig"
+          (lib.escapeShellArg entry.kubeconfigFile)
+          "--check-command-file"
+          "${checkFile}"
+          "--poll-interval"
+          (toString entry.pollIntervalSeconds)
+          "--remove-debounce"
+          (toString entry.removeDebounceSeconds)
+          "--apply-debounce"
+          (toString entry.applyDebounceSeconds)
+          "--kubectl-bin"
+          "${pkgs.kubectl}/bin/kubectl"
+          "--shell-bin"
+          "${pkgs.runtimeShell}"
+        ];
+        Restart = "always";
+        RestartSec = "5s";
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        ProtectHome = "read-only";
+        PrivateTmp = true;
+        ProtectKernelModules = true;
+        ProtectKernelLogs = true;
+        ProtectKernelTunables = true;
+        ProtectControlGroups = true;
+        RestrictNamespaces = true;
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
+        LockPersonality = true;
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_UNIX"
+          "AF_NETLINK"
+        ];
+        SystemCallArchitectures = "native";
+      };
+    };
 in
 {
   options.keystone.os.k3s = {
@@ -118,6 +266,17 @@ in
         `embedded` uses the containerd K3s ships. `external` runs the host's
         containerd and points K3s at it, so the runtime outlives a K3s
         restart.
+      '';
+    };
+
+    selfTaint = mkOption {
+      type = types.attrsOf selfTaintSubmodule;
+      default = { };
+      description = ''
+        Declarative Kubernetes node self-taint reconcilers. Each enabled entry
+        runs a hardened systemd service `keystone-k3s-self-taint-<name>.service`
+        that evaluates `checkCommand` and idempotently applies or removes the
+        configured taint on `nodeName` using `kubeconfigFile`.
       '';
     };
   };
@@ -249,5 +408,11 @@ in
         };
       })
     ]))
+
+    (mkIf (config.keystone.os.enable && enabledSelfTaints != { }) {
+      systemd.services = lib.mapAttrs' (
+        name: entry: lib.nameValuePair "keystone-k3s-self-taint-${name}" (mkSelfTaintService name entry)
+      ) enabledSelfTaints;
+    })
   ];
 }
