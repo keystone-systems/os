@@ -29,17 +29,43 @@ let
   # itself produces (`credstore` on ZFS and `cryptroot` on managed LVM), then
   # a host's single self-declared device.
   luksDevices = config.boot.initrd.luks.devices;
-  credstoreDevice =
-    if cfg.credstoreDevice != null then
-      cfg.credstoreDevice
-    else if luksDevices ? credstore then
-      luksDevices.credstore.device
-    else if luksDevices ? cryptroot then
-      luksDevices.cryptroot.device
-    else if length (attrNames luksDevices) == 1 then
-      (head (attrValues luksDevices)).device
+  primaryVolume =
+    let
+      raw =
+        if cfg.credstoreDevice != null then
+          {
+            name = baseNameOf cfg.credstoreDevice;
+            device = cfg.credstoreDevice;
+          }
+        else if luksDevices ? credstore then
+          {
+            name = "credstore";
+            device = luksDevices.credstore.device;
+          }
+        else if luksDevices ? cryptroot then
+          {
+            name = "cryptroot";
+            device = luksDevices.cryptroot.device;
+          }
+        else if length (attrNames luksDevices) == 1 then
+          let
+            k = head (attrNames luksDevices);
+          in
+          {
+            name = k;
+            device = luksDevices.${k}.device;
+          }
+        else
+          null;
+    in
+    if raw == null then
+      null
     else
-      null;
+      raw
+      // {
+        name = if hasPrefix "/dev/zvol/" raw.device then removePrefix "/dev/zvol/" raw.device else raw.name;
+      };
+  credstoreDevice = if primaryVolume != null then primaryVolume.device else null;
 
   # Helper to create executable substituted scripts
   makeExecutableScript =
@@ -83,45 +109,39 @@ let
     credstoreDevice = credstoreDevice;
   };
 
-  refreshDiskUnlockStatusScript = pkgs.writeShellScript "refresh-disk-unlock-status.sh" ''
-        set -euo pipefail
+  textfileDir = toString config.keystone.os.observability.nodeExporter.textfileDirectory;
+  enabledEncryptedPools = filterAttrs (
+    _: pool: pool.enable
+  ) config.keystone.os.storage.encryptedPools;
 
-        STATUS_FILE="/var/lib/keystone/disk-unlock-status.json"
-        MARKER_FILE="/var/lib/keystone/tpm-enrollment-complete"
-        DEVICE="${credstoreDevice}"
-        TOKENS="$(${pkgs.cryptsetup}/bin/cryptsetup luksDump "$DEVICE" 2>/dev/null || true)"
-        TPM_ENROLLED=false
-        FIDO2_ENROLLED=false
-
-        if printf "%s\n" "$TOKENS" | grep -q "systemd-tpm2"; then
-          TPM_ENROLLED=true
-        fi
-
-        if printf "%s\n" "$TOKENS" | grep -q "systemd-fido2"; then
-          FIDO2_ENROLLED=true
-        fi
-
-        mkdir -p /var/lib/keystone
-
-        if [ "$TPM_ENROLLED" = true ]; then
-          cat > "$MARKER_FILE" <<MARKER
-    TPM enrollment verified: $(date -Iseconds)
-    Device: ${credstoreDevice}
-    MARKER
-        else
-          rm -f "$MARKER_FILE"
-        fi
-
-        cat > "$STATUS_FILE" <<EOF
-    {
-      "checked_at": "$(date -Iseconds)",
-      "device": "${credstoreDevice}",
-      "tpm_enrolled": $TPM_ENROLLED,
-      "fido2_enrolled": $FIDO2_ENROLLED
+  collectorVolumes =
+    optional (primaryVolume != null) {
+      inherit (primaryVolume) name device;
+      primary = true;
+      optional = false;
     }
-    EOF
-        chmod 0644 "$STATUS_FILE"
-  '';
+    ++ mapAttrsToList (_: pool: {
+      name = pool.credstoreDataset;
+      device = "/dev/zvol/${pool.credstoreDataset}";
+      primary = false;
+      optional = pool.optional;
+    }) enabledEncryptedPools;
+
+  collectorVolumesFile = pkgs.writeText "keystone-trust-volumes.json" (
+    builtins.toJSON collectorVolumes
+  );
+
+  trustCollectorScript = ./scripts/keystone-trust-collector.py;
+
+  mkEnroll =
+    name: script:
+    pkgs.writeShellScriptBin name ''
+      set -euo pipefail
+      ${script} "$@"
+      if [ "$(id -u)" -eq 0 ] && [ -d /run/systemd/system ]; then
+        ${pkgs.systemd}/bin/systemctl start --no-block keystone-trust-collector.service 2>/dev/null || true
+      fi
+    '';
 in
 {
   config = mkIf (osCfg.enable && cfg.enable) {
@@ -145,25 +165,85 @@ in
       }
     ];
 
-    # Create state directory for tracking
+    # Create state, Prometheus textfile, and cryptsetup metadata lock directories.
     systemd.tmpfiles.rules = [
       "d /var/lib/keystone 0755 root root -"
+      "d ${textfileDir} 0755 root root -"
+      "d /run/cryptsetup 0700 root root -"
     ];
 
-    # Boot-time check: inspect LUKS header as root and maintain marker file.
-    # Regular users cannot read block devices, so this must run as a systemd
-    # service rather than in interactiveShellInit.
+    # Re-run the sandboxed trust collector on NixOS activation (restartTriggers
+    # on a non-RemainAfterExit oneshot is a no-op during switch-to-configuration).
+    system.activationScripts.keystone-trust-collector = {
+      deps = [ "specialfs" ];
+      text = ''
+        if [ -d /run/systemd/system ]; then
+          ${pkgs.systemd}/bin/systemctl start --no-block keystone-trust-collector.service 2>/dev/null || true
+        fi
+      '';
+    };
+
+    # Sandboxed host-agnostic trust posture collector: inspects TPM2, Secure Boot,
+    # LUKS2 credstore headers, and tailscaled --encrypt-state; writes 0644
+    # Prometheus textfile metrics atomically and emits change-only + weekly
+    # snapshot JSON audit events to journald (SyslogIdentifier=keystone-trust-audit).
+    systemd.services.keystone-trust-collector = {
+      description = "Collect host TPM2, Secure Boot, LUKS2, and Tailscale trust posture metrics";
+      wantedBy = [ "multi-user.target" ];
+      after = [
+        "local-fs.target"
+        "tailscaled.service"
+      ]
+      ++ map (p: "${p.serviceName}.service") (filter (p: !p.optional) (attrValues enabledEncryptedPools));
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${pkgs.python3}/bin/python3 ${trustCollectorScript} --volumes-file ${collectorVolumesFile} --output-prom ${escapeShellArg "${textfileDir}/keystone_trust.prom"} --state-dir /var/lib/keystone --cryptsetup-bin ${pkgs.cryptsetup}/bin/cryptsetup --systemctl-bin ${pkgs.systemd}/bin/systemctl --systemd-cat-bin ${pkgs.systemd}/bin/systemd-cat";
+        TimeoutStartSec = "60s";
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        PrivateNetwork = true;
+        NoNewPrivileges = true;
+        ProtectKernelModules = true;
+        ProtectKernelLogs = true;
+        ProtectControlGroups = true;
+        RestrictNamespaces = true;
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
+        LockPersonality = true;
+        RestrictAddressFamilies = [ "AF_UNIX" ];
+        SystemCallArchitectures = "native";
+        ReadWritePaths = [
+          "/var/lib/keystone"
+          textfileDir
+          "/run/cryptsetup"
+        ];
+      };
+    };
+
+    systemd.timers.keystone-trust-collector = {
+      description = "Periodic host trust posture collection (every 6h, persistent)";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = "00/6:00:00";
+        Persistent = true;
+        RandomizedDelaySec = "5m";
+      };
+    };
+
+    # Compatibility unit: delegates to keystone-trust-collector.service so
+    # callers ordering after keystone-tpm-check.service keep working without
+    # duplicating LUKS header inspection at boot.
     systemd.services.keystone-tpm-check = {
       description = "Check disk unlock enrollment status and update marker files";
       wantedBy = [ "multi-user.target" ];
+      wants = [ "keystone-trust-collector.service" ];
+      after = [ "keystone-trust-collector.service" ];
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
+        ExecStart = "${pkgs.coreutils}/bin/true";
       };
-      path = [ pkgs.cryptsetup ];
-      script = ''
-        exec ${refreshDiskUnlockStatusScript}
-      '';
     };
 
     # Register TPM enrollment notification via the keystone notification system.
@@ -207,29 +287,14 @@ in
     # systemd-cryptsetup to attempt TPM unlock, but when no TPM token is enrolled
     # in the LUKS header, it falls back to password (fallbackToPassword = true).
     environment.systemPackages = [
-      # Recovery key enrollment
-      (pkgs.writeShellScriptBin "keystone-enroll-recovery" ''
-        exec ${enrollRecoveryScript} "$@"
-      '')
+      (mkEnroll "keystone-enroll-recovery" enrollRecoveryScript)
+      (mkEnroll "keystone-enroll-password" enrollPasswordScript)
+      (mkEnroll "keystone-enroll-tpm" enrollTpmScript)
+      (mkEnroll "keystone-enroll-fido2" enrollFido2Script)
 
-      # Custom password enrollment
-      (pkgs.writeShellScriptBin "keystone-enroll-password" ''
-        exec ${enrollPasswordScript} "$@"
-      '')
-
-      # TPM enrollment (standalone)
-      (pkgs.writeShellScriptBin "keystone-enroll-tpm" ''
-        exec ${enrollTpmScript} "$@"
-      '')
-
-      # FIDO2 hardware-key enrollment for disk unlock
-      (pkgs.writeShellScriptBin "keystone-enroll-fido2" ''
-        exec ${enrollFido2Script} "$@"
-      '')
-
-      # Root helper to refresh the world-readable disk unlock status file
+      # Trigger sandboxed trust posture collector and disk unlock status refresh
       (pkgs.writeShellScriptBin "keystone-refresh-disk-unlock-status" ''
-        exec ${refreshDiskUnlockStatusScript}
+        exec ${pkgs.systemd}/bin/systemctl start keystone-trust-collector.service
       '')
     ];
   };

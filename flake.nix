@@ -246,6 +246,9 @@
           encryptedPoolsEvaluation = import ./tests/module/encrypted-pools-evaluation.nix {
             inherit pkgs lib self;
           };
+          trustCollectorEvaluation = import ./tests/module/trust-collector-evaluation.nix {
+            inherit pkgs lib self;
+          };
           templateEvaluation = import ./tests/module/template-evaluation.nix {
             inherit
               pkgs
@@ -324,6 +327,7 @@
           cached-user-share-evaluation = cachedUserShareEvaluation;
           tailscale-tpm-evaluation = tailscaleTpmEvaluation;
           encrypted-pools-evaluation = encryptedPoolsEvaluation;
+          trust-collector-evaluation = trustCollectorEvaluation;
           template-evaluation = templateEvaluation;
           notes-evaluation = notesEvaluation;
           template-update-channel = templateUpdateChannel;
