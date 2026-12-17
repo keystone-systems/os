@@ -131,6 +131,7 @@ let
                 "passphrase": 1,
                 "other": 0,
             })
+            self.assertEqual(parsed["fido2_token_ids"], [0])
             self.assertEqual(parsed["tpm_pcr_mask"], 0)
             self.assertEqual(parsed["tpm_pin_required"], 0)
 
@@ -204,12 +205,18 @@ let
                 self.assertNotIn('keystone_trust_luks_slots{volume="lake/credstore"', prom_txt)
                 self.assertTrue((state_dir / "tpm-enrollment-complete").exists())
 
-                # Initial audit emitted; no secrets/UUIDs/PCR hashes leaked.
+                # Initial audit emitted; no secrets/UUIDs/PCR hashes leaked, but non-secret fido2_token_ids present.
                 self.assertEqual(len(emitted), 1)
                 self.assertNotIn(pcr15_hash, emitted[0])
                 self.assertNotIn("11111111-2222-3333-4444-555555555555", emitted[0])
                 self.assertNotIn("SENSITIVE_FIDO_ID", emitted[0])
-                self.assertEqual(json.loads(emitted[0])["event"], "initial")
+                audit_obj = json.loads(emitted[0])
+                self.assertEqual(audit_obj["event"], "initial")
+                self.assertEqual(audit_obj["posture"]["volumes"]["rpool/credstore"]["fido2_token_ids"], [1])
+                self.assertEqual(audit_obj["posture"]["volumes"]["lake/credstore"]["fido2_token_ids"], [])
+                state_path = state_dir / "trust-audit-state.json"
+                self.assertEqual(stat.S_IMODE(state_path.stat().st_mode), 0o644)
+                self.assertEqual(json.loads(state_path.read_text())["posture"]["volumes"]["rpool/credstore"]["fido2_token_ids"], [1])
 
                 # Identical posture 1h later emits nothing.
                 self.assertEqual(run(1700003600), 0)

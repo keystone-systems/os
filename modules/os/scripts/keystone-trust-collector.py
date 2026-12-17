@@ -39,6 +39,7 @@ def _empty_volume(present: int, probe_ok: int) -> dict[str, Any]:
         "present": present,
         "probe_ok": probe_ok,
         "slots": {slot_type: 0 for slot_type in SLOT_TYPES},
+        "fido2_token_ids": [],
         "tpm_pcr_mask": 0,
         "tpm_pin_required": 0,
     }
@@ -130,8 +131,9 @@ def parse_luks2_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
 
     slot_to_type: dict[str, str] = {}
     active_tpm_tokens: list[dict[str, Any]] = []
+    fido2_token_ids: set[int] = set()
 
-    for token in tokens.values():
+    for token_id, token in tokens.items():
         if not isinstance(token, dict):
             continue
         bound_slots = [str(s) for s in (token.get("keyslots") or []) if str(s) in active_keyslots]
@@ -146,6 +148,8 @@ def parse_luks2_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
 
         if raw_type == "systemd-tpm2":
             active_tpm_tokens.append(token)
+        elif raw_type == "systemd-fido2" and str(token_id).isdigit():
+            fido2_token_ids.add(int(token_id))
 
     counts = {slot_type: 0 for slot_type in SLOT_TYPES}
     for slot_id in active_keyslots:
@@ -174,6 +178,7 @@ def parse_luks2_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "slots": counts,
+        "fido2_token_ids": sorted(fido2_token_ids),
         "tpm_pcr_mask": tpm_pcr_mask,
         "tpm_pin_required": tpm_pin_required,
     }
@@ -339,7 +344,7 @@ def emit_audit_if_needed(
         "last_emitted_epoch": now,
         "posture": posture,
     }
-    atomic_write(state_file, json.dumps(new_state, indent=2, sort_keys=True) + "\n", mode=0o600)
+    atomic_write(state_file, json.dumps(new_state, indent=2, sort_keys=True) + "\n", mode=0o644)
     return event
 
 
@@ -373,6 +378,7 @@ def write_legacy_status_files(
         "device": primary_device,
         "tpm_enrolled": tpm_enrolled,
         "fido2_enrolled": fido2_enrolled,
+        "fido2_token_ids": primary_vol.get("fido2_token_ids", []),
     }
     atomic_write(status_file, json.dumps(payload, indent=2) + "\n", mode=0o644)
 
