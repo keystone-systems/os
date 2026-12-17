@@ -231,20 +231,12 @@ let
       exit 1
     fi
 
-    if [ -L "$dir" ]; then
-      echo "error: refusing to use symlink destination directory: $dir" >&2
-      exit 1
-    fi
     if [ ! -d "$dir" ]; then
       ${pkgs.coreutils}/bin/mkdir -m 0700 -p "$dir"
     fi
 
     tmp_cred="$(${pkgs.coreutils}/bin/mktemp -p "$dir" ".$name.cred.XXXXXX")"
-    cleanup_tmp() {
-      ${pkgs.coreutils}/bin/rm -f "$tmp_cred"
-    }
-    trap cleanup_tmp EXIT
-    ${pkgs.coreutils}/bin/chmod 0600 "$tmp_cred"
+    trap '${pkgs.coreutils}/bin/rm -f "$tmp_cred"' EXIT
 
     if [ -t 0 ]; then
       secret=""
@@ -258,17 +250,7 @@ let
       printf '%s' "$secret" | ${pkgs.systemd}/bin/systemd-creds encrypt --name="$name" --with-key=tpm2 --tpm2-pcrs="$pcrs" - "$tmp_cred"
       unset secret
     else
-      # Stream redirected stdin intact (supports multi-line secrets such as PEM/JSON).
-      tmp_in="$(${pkgs.coreutils}/bin/mktemp -p /dev/shm ".ks-seal-in.XXXXXX" 2>/dev/null || ${pkgs.coreutils}/bin/mktemp)"
-      trap '${pkgs.coreutils}/bin/rm -f "$tmp_cred" "$tmp_in"' EXIT
-      ${pkgs.coreutils}/bin/chmod 0600 "$tmp_in"
-      ${pkgs.coreutils}/bin/cat > "$tmp_in"
-      if [ ! -s "$tmp_in" ]; then
-        echo "error: empty secret" >&2
-        exit 1
-      fi
-      ${pkgs.systemd}/bin/systemd-creds encrypt --name="$name" --with-key=tpm2 --tpm2-pcrs="$pcrs" "$tmp_in" "$tmp_cred"
-      ${pkgs.coreutils}/bin/rm -f "$tmp_in"
+      ${pkgs.systemd}/bin/systemd-creds encrypt --name="$name" --with-key=tpm2 --tpm2-pcrs="$pcrs" - "$tmp_cred"
     fi
 
     ${pkgs.coreutils}/bin/chmod 0600 "$tmp_cred"

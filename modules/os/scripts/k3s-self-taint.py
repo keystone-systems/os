@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import signal
 import subprocess
 import sys
@@ -130,8 +129,8 @@ class SelfTaintReconciler:
             log_err(f"check command stderr (rc={proc.returncode}): {proc.stderr.strip()}")
         return proc.returncode == 0
 
-    def get_node_state(self) -> tuple[str, list[dict[str, Any]], bool] | None:
-        """Return (resource_version, taints_list, had_taints_field) or None on error."""
+    def get_node_state(self) -> tuple[str, list[dict[str, Any]]] | None:
+        """Return (resource_version, taints_list) or None on error."""
         proc = self._kubectl("get", "node", self.node_name, "-o", "json")
         if proc is None:
             return None
@@ -151,27 +150,24 @@ class SelfTaintReconciler:
             log_err("node JSON missing metadata.resourceVersion")
             return None
 
-        raw_taints = (data.get("spec") or {}).get("taints")
-        if raw_taints is None:
-            return rv, [], False
-        if not isinstance(raw_taints, list):
-            log_err("unexpected non-list spec.taints in node JSON")
-            return None
-        return rv, raw_taints, True
+        taints = (data.get("spec") or {}).get("taints") or []
+        return rv, taints
+
+    def _without_ours(self, taints: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            t
+            for t in taints
+            if not (t.get("key") == self.taint_key and t.get("effect") == self.taint_effect)
+        ]
 
     def patch_taints(
         self,
         resource_version: str,
         new_taints: list[dict[str, Any]],
-        had_taints_field: bool,
     ) -> bool:
         ops = [
             {"op": "test", "path": "/metadata/resourceVersion", "value": resource_version},
-            {
-                "op": "replace" if had_taints_field else "add",
-                "path": "/spec/taints",
-                "value": new_taints,
-            },
+            {"op": "add", "path": "/spec/taints", "value": new_taints},
         ]
         proc = self._kubectl(
             "patch",
@@ -213,69 +209,44 @@ class SelfTaintReconciler:
         if self.synced_state == want and not needs_resync:
             return "unchanged"
 
-        if not os.access(self.kubeconfig, os.R_OK):
-            log_err(f"kubeconfig not readable: {self.kubeconfig}")
-            self.synced_state = None
-            return "error"
-
         node_state = self.get_node_state()
         if node_state is None:
             self.synced_state = None
             return "error"
-        rv, taints, had_taints_field = node_state
+        rv, taints = node_state
 
+        present = has_taint(
+            taints,
+            self.taint_key,
+            self.taint_value,
+            self.taint_effect,
+            match_value=want,
+        )
+        taint_desc = (
+            f"{self.taint_key}={self.taint_value}:{self.taint_effect}"
+            if want
+            else f"{self.taint_key}:{self.taint_effect}"
+        )
+
+        if present == want:
+            if self.synced_state is not want:
+                log(f"taint already {'present' if want else 'absent'}: {self.node_name} {taint_desc}")
+            self.synced_state = want
+            self.last_sync_at = now
+            return "already-tainted" if want else "already-untainted"
+
+        new_taints = self._without_ours(taints)
         if want:
-            if has_taint(taints, self.taint_key, self.taint_value, self.taint_effect):
-                if self.synced_state is not True:
-                    log(
-                        f"taint already present: {self.node_name} "
-                        f"{self.taint_key}={self.taint_value}:{self.taint_effect}"
-                    )
-                self.synced_state = True
-                self.last_sync_at = now
-                return "already-tainted"
-
-            new_taints = [
-                t
-                for t in taints
-                if not (t.get("key") == self.taint_key and t.get("effect") == self.taint_effect)
-            ]
             entry: dict[str, str] = {"key": self.taint_key, "effect": self.taint_effect}
             if self.taint_value != "":
                 entry["value"] = self.taint_value
             new_taints.append(entry)
 
-            if self.patch_taints(rv, new_taints, had_taints_field):
-                log(f"taint applied: {self.node_name} {self.taint_key}={self.taint_value}:{self.taint_effect}")
-                self.synced_state = True
-                self.last_sync_at = now
-                return "applied"
-            self.synced_state = None
-            return "error"
-
-        if not has_taint(
-            taints,
-            self.taint_key,
-            self.taint_value,
-            self.taint_effect,
-            match_value=False,
-        ):
-            if self.synced_state is not False:
-                log(f"taint already absent: {self.node_name} {self.taint_key}:{self.taint_effect}")
-            self.synced_state = False
+        if self.patch_taints(rv, new_taints):
+            log(f"taint {'applied' if want else 'removed'}: {self.node_name} {taint_desc}")
+            self.synced_state = want
             self.last_sync_at = now
-            return "already-untainted"
-
-        new_taints = [
-            t
-            for t in taints
-            if not (t.get("key") == self.taint_key and t.get("effect") == self.taint_effect)
-        ]
-        if self.patch_taints(rv, new_taints, had_taints_field):
-            log(f"taint removed: {self.node_name} {self.taint_key}:{self.taint_effect}")
-            self.synced_state = False
-            self.last_sync_at = now
-            return "removed"
+            return "applied" if want else "removed"
         self.synced_state = None
         return "error"
 
@@ -287,23 +258,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--taint-value", default="true")
     parser.add_argument("--taint-effect", default="NoSchedule")
     parser.add_argument("--kubeconfig", required=True)
-    check_group = parser.add_mutually_exclusive_group(required=True)
-    check_group.add_argument("--check-command")
-    check_group.add_argument("--check-command-file")
+    parser.add_argument("--check-command-file", required=True)
     parser.add_argument("--poll-interval", type=int, default=5)
     parser.add_argument("--remove-debounce", type=int, default=15)
     parser.add_argument("--apply-debounce", type=int, default=0)
     parser.add_argument("--resync-interval", type=int, default=60)
     parser.add_argument("--kubectl-bin", default="kubectl")
     parser.add_argument("--shell-bin", default="/bin/sh")
-    parser.add_argument("--once", action="store_true")
     args = parser.parse_args(argv)
 
-    if args.check_command_file:
-        with open(args.check_command_file, encoding="utf-8") as fh:
-            check_command = fh.read()
-    else:
-        check_command = args.check_command
+    with open(args.check_command_file, encoding="utf-8") as fh:
+        check_command = fh.read()
 
     reconciler = SelfTaintReconciler(
         node_name=args.node_name,
@@ -319,10 +284,6 @@ def main(argv: list[str] | None = None) -> int:
         check_timeout=float(max(args.poll_interval, 10)),
         resync_interval=float(args.resync_interval),
     )
-
-    if args.once:
-        result = reconciler.step()
-        return 1 if result in ("error", "check-error") else 0
 
     stop = threading.Event()
 

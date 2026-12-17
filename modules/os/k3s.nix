@@ -163,7 +163,6 @@ let
         "network-online.target"
       ];
       wants = [ "network-online.target" ];
-      environment.KUBECONFIG = entry.kubeconfigFile;
       serviceConfig = {
         Type = "simple";
         ExecStart = lib.concatStringsSep " " [

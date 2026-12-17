@@ -56,10 +56,7 @@ def atomic_write(path: Path, content: str, mode: int = 0o644) -> None:
         os.chmod(tmp_name, mode)
         os.replace(tmp_name, path)
     except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
+        Path(tmp_name).unlink(missing_ok=True)
         raise
 
 
@@ -125,7 +122,7 @@ def parse_luks2_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     active_keyslots = {
         str(slot_id)
         for slot_id, slot in raw_keyslots.items()
-        if isinstance(slot, dict) and slot.get("type", "luks2") == "luks2"
+        if slot.get("type", "luks2") == "luks2"
     }
     tokens = metadata.get("tokens") or {}
 
@@ -134,8 +131,6 @@ def parse_luks2_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     fido2_token_ids: set[int] = set()
 
     for token_id, token in tokens.items():
-        if not isinstance(token, dict):
-            continue
         bound_slots = [str(s) for s in (token.get("keyslots") or []) if str(s) in active_keyslots]
         if not bound_slots:
             continue
@@ -354,7 +349,7 @@ def write_enrollment_status(
     state_dir: Path,
     now_iso: str,
 ) -> None:
-    if primary_device is None or primary_vol is None or primary_vol.get("probe_ok") != 1:
+    if primary_device is None or primary_vol is None or primary_vol["probe_ok"] != 1:
         return
     tpm_enrolled = primary_vol["slots"]["tpm2"] > 0
     fido2_enrolled = primary_vol["slots"]["fido2"] > 0
@@ -367,17 +362,14 @@ def write_enrollment_status(
             f"TPM enrollment verified: {now_iso}\nDevice: {primary_device}\n",
         )
     else:
-        try:
-            marker_file.unlink()
-        except FileNotFoundError:
-            pass
+        marker_file.unlink(missing_ok=True)
 
     payload = {
         "checked_at": now_iso,
         "device": primary_device,
         "tpm_enrolled": tpm_enrolled,
         "fido2_enrolled": fido2_enrolled,
-        "fido2_token_ids": primary_vol.get("fido2_token_ids", []),
+        "fido2_token_ids": primary_vol["fido2_token_ids"],
     }
     atomic_write(status_file, json.dumps(payload, indent=2) + "\n")
 
