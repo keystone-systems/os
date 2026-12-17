@@ -12,10 +12,12 @@
 with lib;
 let
   osCfg = config.keystone.os;
+  sshCfg = osCfg.ssh;
   bootstrapCfg = osCfg.releaseBootstrap;
+  hasTrustedUserCaKeys = sshCfg.trustedUserCaKeys != [ ];
 in
 {
-  config = mkIf (osCfg.enable && osCfg.ssh.enable) {
+  config = mkIf (osCfg.enable && sshCfg.enable) {
     # Enable SSH server with secure defaults
     services.openssh = {
       enable = true;
@@ -28,6 +30,10 @@ in
         # Additional security settings
         KbdInteractiveAuthentication = false;
         X11Forwarding = false;
+
+        TrustedUserCAKeys = mkIf hasTrustedUserCaKeys "${pkgs.writeText "trusted-user-ca-keys.pub" (
+          concatStringsSep "\n" sshCfg.trustedUserCaKeys + "\n"
+        )}";
       };
     };
 
@@ -39,8 +45,6 @@ in
     networking.firewall.allowedTCPPorts = [ 22 ];
 
     # Add SSH to system packages for client utilities
-    environment.systemPackages = with pkgs; [
-      openssh
-    ];
+    environment.systemPackages = [ pkgs.openssh ];
   };
 }

@@ -543,6 +543,21 @@ in
         default = true;
         description = "Enable SSH server for remote administration";
       };
+
+      trustedUserCaKeys = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [
+          "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleCaPublicKey openbao-ssh-ca"
+        ];
+        description = ''
+          SSH Certificate Authority (CA) public keys trusted to sign short-lived
+          user certificates (for example, from OpenBao's SSH secrets engine).
+          When non-empty, configures OpenSSH `TrustedUserCAKeys` with a generated
+          CA public keys file. Existing static `keystone.hardwareKey.rootKeys`
+          remain untouched as an offline break-glass fallback.
+        '';
+      };
     };
 
     # System services (moved from server module)
