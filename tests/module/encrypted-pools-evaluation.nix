@@ -85,5 +85,7 @@ assert lib.assertMsg (
   && lib.hasInfix ''ENV{SYSTEMD_WANTS}+="lake-crypt-load-key.service"'' optionalPool.config.services.udev.extraRules
 ) "Optional secondary encrypted pool must run via non-blocking timer and udev hot-plug rule";
 pkgs.runCommand "encrypted-pools-evaluation" { } ''
+  test -d ${staged.config.systemd.units."ocean-crypt-load-key.service".unit}
+  test -d ${optionalPool.config.systemd.units."lake-crypt-load-key.service".unit}
   touch "$out"
 ''

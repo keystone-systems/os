@@ -45,13 +45,13 @@ in
     };
     slidev = final.callPackage slidev-src { };
   }
-  // final.lib.optionalAttrs final.stdenv.isLinux {
+  // final.lib.optionalAttrs final.stdenv.hostPlatform.isLinux {
     # ghostty only has .default for Linux systems
     ghostty = ghostty-flake.packages.${system}.default;
   };
   # Top-level overrides so programs.ghostty/yazi use flake versions
   yazi = yazi-flake.packages.${system}.default;
 }
-// prev.lib.optionalAttrs prev.stdenv.isLinux {
+// prev.lib.optionalAttrs prev.stdenv.hostPlatform.isLinux {
   ghostty = ghostty-flake.packages.${prev.stdenv.hostPlatform.system}.default;
 }

@@ -54,7 +54,6 @@ let
       enableStrictShellChecks = true;
       script = ''
         set -euo pipefail
-        pool_name=${escapeShellArg name}
         dataset=${escapeShellArg pool.encryptedDataset}
         credstore_ds=${escapeShellArg pool.credstoreDataset}
         credstore_dev="/dev/zvol/$credstore_ds"
@@ -63,6 +62,7 @@ let
         key_file="$mount_dir/${pool.keyFile}"
 
         ${optionalString (pool.importPool && pool.importService == null) ''
+          pool_name=${escapeShellArg name}
           if ! zpool list "$pool_name" >/dev/null 2>&1; then
             zpool import -N -d /dev/disk/by-id "$pool_name"
           fi
