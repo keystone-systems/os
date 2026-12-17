@@ -78,6 +78,13 @@ let
   };
 
   caKeysFile = enabledEval.config.services.openssh.settings.TrustedUserCAKeys;
+
+  sshDisabledWithCaEval = evalSsh {
+    sshConfig = {
+      enable = false;
+      trustedUserCaKeys = [ caKey1 ];
+    };
+  };
 in
 assert lib.assertMsg (
   !(defaultEval.config.services.openssh.settings ? TrustedUserCAKeys)
@@ -86,6 +93,10 @@ assert lib.assertMsg (
   enabledEval.config.services.openssh.settings ? TrustedUserCAKeys
   && builtins.elem hardwareRootKey enabledEval.config.users.users.root.openssh.authorizedKeys.keys
 ) "Enabled SSH CA must configure TrustedUserCAKeys and preserve static hardwareKey.rootKeys";
+assert lib.assertMsg (
+  !sshDisabledWithCaEval.config.services.openssh.enable
+  && sshDisabledWithCaEval.config.services.openssh.settings ? TrustedUserCAKeys
+) "TrustedUserCAKeys must still be configured when keystone.os.ssh.enable = false";
 pkgs.runCommand "ssh-ca-evaluation" { } ''
   test -f ${caKeysFile}
   grep -Fxq ${lib.escapeShellArg caKey1} ${caKeysFile}

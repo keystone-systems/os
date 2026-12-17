@@ -7,7 +7,6 @@ set -euo pipefail
 # Configuration (substituted by NixOS module)
 CREDSTORE_DEVICE="@credstoreDevice@"
 TPM_PCRS="@tpmPCRs@"
-MARKER_FILE="/var/lib/keystone/tpm-enrollment-complete"
 
 # Parse arguments
 AUTO_MODE=false
@@ -104,9 +103,6 @@ cat <<EOF
 
       Firmware/kernel updates: No re-enrollment (signed by same keys)
 
-  [3] Create enrollment marker:
-      $ cat > /var/lib/keystone/tpm-enrollment-complete
-
 EOF
 
 # If not auto mode, exit with instructions
@@ -126,7 +122,7 @@ echo "[Auto-Execution Mode]"
 echo ""
 
 # Execute commands with progress output
-echo "[Step 1/4] Generating recovery key..."
+echo "[Step 1/2] Generating recovery key..."
 echo "$ systemd-cryptenroll --recovery-key --unlock-key-file=<(echo -n \"keystone\")"
 
 TEMP_RECOVERY=$(mktemp)
@@ -180,7 +176,7 @@ else
   sleep 2  # Give user time to see the key
 fi
 
-echo "[Step 2/3] Enrolling TPM and removing default password..."
+echo "[Step 2/2] Enrolling TPM and removing default password..."
 echo ""
 echo "[!] VERIFICATION REQUIRED"
 echo ""
@@ -243,18 +239,6 @@ else
 fi
 echo ""
 echo "[OK] TPM enrolled and default password removed"
-echo ""
-
-echo "[Step 3/3] Creating enrollment marker..."
-mkdir -p "$(dirname "$MARKER_FILE")"
-cat > "$MARKER_FILE" <<EOF
-Enrollment completed: $(date -Iseconds)
-Method: recovery-key
-SecureBoot: enabled
-TPM PCRs: $TPM_PCRS
-Recovery key: $RECOVERY_KEY (first 4 chars: ${RECOVERY_KEY:0:4})
-EOF
-echo "[OK] Enrollment marker created"
 echo ""
 
 cat <<'EOF'

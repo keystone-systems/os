@@ -7,7 +7,6 @@ set -euo pipefail
 # Configuration (substituted by NixOS module)
 CREDSTORE_DEVICE="@credstoreDevice@"
 TPM_PCRS="@tpmPCRs@"
-MARKER_FILE="/var/lib/keystone/tpm-enrollment-complete"
 
 # Parse arguments
 AUTO_MODE=false
@@ -91,9 +90,6 @@ cat <<EOF
   [2] Verify enrollment:
       $ cryptsetup luksDump $CREDSTORE_DEVICE | grep systemd-tpm2
 
-  [3] Create enrollment marker:
-      $ cat > /var/lib/keystone/tpm-enrollment-complete
-
 EOF
 
 # If not auto mode, exit with instructions
@@ -131,7 +127,7 @@ fi
 echo "[Auto-Execution Mode]"
 echo ""
 
-echo "[Step 1/3] Enrolling TPM with PCRs: $TPM_PCRS..."
+echo "[Step 1/2] Enrolling TPM with PCRs: $TPM_PCRS..."
 echo "$ systemd-cryptenroll --tpm2-device=auto --tpm2-pcrs=$TPM_PCRS --wipe-slot=empty"
 echo ""
 echo "Note: You will be prompted for your LUKS password (the one that replaced \"keystone\")"
@@ -149,7 +145,7 @@ fi
 echo "[OK] TPM enrolled successfully"
 echo ""
 
-echo "[Step 2/3] Verifying TPM enrollment..."
+echo "[Step 2/2] Verifying TPM enrollment..."
 
 if ! @cryptsetup@ luksDump "$CREDSTORE_DEVICE" | grep -q "systemd-tpm2"; then
   echo "[ERROR] TPM token not found in LUKS header after enrollment"
@@ -159,18 +155,6 @@ fi
 echo "TPM configuration:"
 @cryptsetup@ luksDump "$CREDSTORE_DEVICE" | grep -A 4 "systemd-tpm2" | sed 's/^/  /'
 echo "[OK] TPM enrollment verified"
-echo ""
-
-echo "[Step 3/3] Creating enrollment marker..."
-mkdir -p "$(dirname "$MARKER_FILE")"
-cat > "$MARKER_FILE" <<EOF
-Enrollment completed: $(date -Iseconds)
-Method: standalone-tpm
-SecureBoot: enabled
-TPM PCRs: $TPM_PCRS
-Note: Manual enrollment via keystone-enroll-tpm
-EOF
-echo "[OK] Enrollment marker created"
 echo ""
 
 cat <<'EOF'

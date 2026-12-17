@@ -7,7 +7,6 @@ set -euo pipefail
 # Configuration (substituted by NixOS module)
 CREDSTORE_DEVICE="@credstoreDevice@"
 TPM_PCRS="@tpmPCRs@"
-MARKER_FILE="/var/lib/keystone/tpm-enrollment-complete"
 
 # Password validation constants
 MIN_LENGTH=12
@@ -96,9 +95,6 @@ cat <<EOF
 
       Firmware/kernel updates: No re-enrollment (signed by same keys)
 
-  [3] Create enrollment marker:
-      $ cat > /var/lib/keystone/tpm-enrollment-complete
-
 EOF
 
 # If not auto mode, exit with instructions
@@ -151,7 +147,7 @@ validate_password() {
 }
 
 # Get and validate password
-echo "[Step 1/4] Setting up custom password..."
+echo "[Step 1/3] Setting up custom password..."
 echo ""
 echo "Password requirements:"
 echo "  * Minimum ${MIN_LENGTH} characters"
@@ -184,7 +180,7 @@ done
 NEW_PASSWORD="$password1"
 echo ""
 
-echo "[Step 2/4] Adding custom password to LUKS..."
+echo "[Step 2/3] Adding custom password to LUKS..."
 echo "$ echo -n \"<new-password>\" | cryptsetup luksAddKey --key-file <(echo -n \"keystone\")"
 
 if ! echo -n "$NEW_PASSWORD" | @cryptsetup@ luksAddKey \
@@ -233,18 +229,6 @@ if ! @systemd_cryptenroll@ \
   exit 5
 fi
 echo "[OK] TPM enrolled and default password removed"
-echo ""
-
-echo "Creating enrollment marker..."
-mkdir -p "$(dirname "$MARKER_FILE")"
-cat > "$MARKER_FILE" <<EOF
-Enrollment completed: $(date -Iseconds)
-Method: custom-password
-SecureBoot: enabled
-TPM PCRs: $TPM_PCRS
-Password length: ${#NEW_PASSWORD} characters
-EOF
-echo "[OK] Enrollment complete"
 echo ""
 
 cat <<'EOF'

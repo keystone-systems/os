@@ -17,10 +17,9 @@ let
   mkPoolService =
     name: pool:
     let
-      stageBeforeK3s = pool.stageBeforeK3s;
       stageUnits =
         optional (!pool.optional) "keystone-zfs-fleet-datasets.service"
-        ++ optional (stageBeforeK3s && !pool.optional) "k3s.service";
+        ++ optional (pool.stageBeforeK3s && !pool.optional) "k3s.service";
       importDeps = optional (pool.importService != null) pool.importService;
     in
     nameValuePair pool.serviceName {
@@ -49,7 +48,6 @@ let
       }
       // optionalAttrs pool.optional {
         TimeoutStartSec = "2min";
-        Restart = "no";
       };
       enableStrictShellChecks = true;
       script = ''
@@ -141,9 +139,7 @@ let
           done <<< "$datasets"
         ''}
 
-        if [ -d /run/systemd/system ]; then
-          systemctl start --no-block keystone-trust-collector.service 2>/dev/null || true
-        fi
+        systemctl start --no-block keystone-trust-collector.service 2>/dev/null || true
       '';
     };
 
@@ -268,6 +264,13 @@ in
   };
 
   config = mkIf (enabledPools != { }) {
+    keystone.os.trustCollector.volumes = mapAttrsToList (_: pool: {
+      name = pool.credstoreDataset;
+      device = "/dev/zvol/${pool.credstoreDataset}";
+      primary = false;
+      optional = pool.optional;
+      afterService = if pool.optional then null else "${pool.serviceName}.service";
+    }) enabledPools;
     systemd.services = mapAttrs' mkPoolService enabledPools;
     systemd.timers = mapAttrs' mkPoolTimer (filterAttrs (_: pool: pool.optional) enabledPools);
     services.udev.extraRules = mkIf (hotplugUdevRules != "") hotplugUdevRules;

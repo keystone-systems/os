@@ -33,6 +33,10 @@ in
   };
 
   config = lib.mkIf (config.keystone.os.enable && cfg.enable) {
+    systemd.tmpfiles.rules = lib.mkIf cfg.nodeExporter.enable [
+      "d ${cfg.nodeExporter.textfileDirectory} 0755 root root -"
+    ];
+
     services.prometheus.exporters.node = lib.mkIf cfg.nodeExporter.enable {
       enable = true;
       enabledCollectors = [

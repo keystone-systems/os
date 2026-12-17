@@ -109,37 +109,15 @@ let
     credstoreDevice = credstoreDevice;
   };
 
-  textfileDir = toString config.keystone.os.observability.nodeExporter.textfileDirectory;
-  enabledEncryptedPools = filterAttrs (
-    _: pool: pool.enable
-  ) config.keystone.os.storage.encryptedPools;
-
-  collectorVolumes =
-    optional (primaryVolume != null) {
-      inherit (primaryVolume) name device;
-      primary = true;
-      optional = false;
-    }
-    ++ mapAttrsToList (_: pool: {
-      name = pool.credstoreDataset;
-      device = "/dev/zvol/${pool.credstoreDataset}";
-      primary = false;
-      optional = pool.optional;
-    }) enabledEncryptedPools;
-
-  collectorVolumesFile = pkgs.writeText "keystone-trust-volumes.json" (
-    builtins.toJSON collectorVolumes
-  );
-
-  trustCollectorScript = ./scripts/keystone-trust-collector.py;
-
   mkEnroll =
     name: script:
     pkgs.writeShellScriptBin name ''
       set -euo pipefail
       ${script} "$@"
       if [ "$(id -u)" -eq 0 ] && [ -d /run/systemd/system ]; then
-        ${pkgs.systemd}/bin/systemctl start --no-block keystone-trust-collector.service 2>/dev/null || true
+        if ! ${pkgs.systemd}/bin/systemctl restart keystone-trust-collector.service; then
+          echo "warning: enrollment succeeded, but keystone-trust-collector.service failed to refresh status" >&2
+        fi
       fi
     '';
 in
@@ -165,90 +143,16 @@ in
       }
     ];
 
-    # Create state, Prometheus textfile, and cryptsetup metadata lock directories.
-    systemd.tmpfiles.rules = [
-      "d /var/lib/keystone 0755 root root -"
-      "d ${textfileDir} 0755 root root -"
-      "d /run/cryptsetup 0700 root root -"
-    ];
-
-    # Re-run the sandboxed trust collector on NixOS activation (restartTriggers
-    # on a non-RemainAfterExit oneshot is a no-op during switch-to-configuration).
-    system.activationScripts.keystone-trust-collector = {
-      deps = [ "specialfs" ];
-      text = ''
-        if [ -d /run/systemd/system ]; then
-          ${pkgs.systemd}/bin/systemctl start --no-block keystone-trust-collector.service 2>/dev/null || true
-        fi
-      '';
-    };
-
-    # Sandboxed host-agnostic trust posture collector: inspects TPM2, Secure Boot,
-    # LUKS2 credstore headers, and tailscaled --encrypt-state; writes 0644
-    # Prometheus textfile metrics atomically and emits change-only + weekly
-    # snapshot JSON audit events to journald (SyslogIdentifier=keystone-trust-audit).
-    systemd.services.keystone-trust-collector = {
-      description = "Collect host TPM2, Secure Boot, LUKS2, and Tailscale trust posture metrics";
-      wantedBy = [ "multi-user.target" ];
-      after = [
-        "local-fs.target"
-        "tailscaled.service"
-      ]
-      ++ map (p: "${p.serviceName}.service") (filter (p: !p.optional) (attrValues enabledEncryptedPools));
-      serviceConfig = {
-        Type = "oneshot";
-        ExecStart = "${pkgs.python3}/bin/python3 ${trustCollectorScript} --volumes-file ${collectorVolumesFile} --output-prom ${escapeShellArg "${textfileDir}/keystone_trust.prom"} --state-dir /var/lib/keystone --cryptsetup-bin ${pkgs.cryptsetup}/bin/cryptsetup --systemctl-bin ${pkgs.systemd}/bin/systemctl --systemd-cat-bin ${pkgs.systemd}/bin/systemd-cat";
-        TimeoutStartSec = "60s";
-        ProtectSystem = "strict";
-        ProtectHome = true;
-        PrivateTmp = true;
-        PrivateNetwork = true;
-        NoNewPrivileges = true;
-        ProtectKernelModules = true;
-        ProtectKernelLogs = true;
-        ProtectControlGroups = true;
-        RestrictNamespaces = true;
-        RestrictRealtime = true;
-        RestrictSUIDSGID = true;
-        LockPersonality = true;
-        RestrictAddressFamilies = [ "AF_UNIX" ];
-        SystemCallArchitectures = "native";
-        ReadWritePaths = [
-          "/var/lib/keystone"
-          textfileDir
-          "/run/cryptsetup"
-        ];
-      };
-    };
-
-    systemd.timers.keystone-trust-collector = {
-      description = "Periodic host trust posture collection (every 6h, persistent)";
-      wantedBy = [ "timers.target" ];
-      timerConfig = {
-        OnCalendar = "00/6:00:00";
-        Persistent = true;
-        RandomizedDelaySec = "5m";
-      };
-    };
-
-    # Compatibility unit: delegates to keystone-trust-collector.service so
-    # callers ordering after keystone-tpm-check.service keep working without
-    # duplicating LUKS header inspection at boot.
-    systemd.services.keystone-tpm-check = {
-      description = "Check disk unlock enrollment status and update marker files";
-      wantedBy = [ "multi-user.target" ];
-      wants = [ "keystone-trust-collector.service" ];
-      after = [ "keystone-trust-collector.service" ];
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-        ExecStart = "${pkgs.coreutils}/bin/true";
-      };
+    keystone.os.trustCollector.volumes = optional (primaryVolume != null) {
+      inherit (primaryVolume) name device;
+      primary = true;
+      optional = false;
     };
 
     # Register TPM enrollment notification via the keystone notification system.
-    # The keystone-tpm-check service writes the marker file when TPM is enrolled;
-    # the notification is suppressed automatically once enrollment is complete.
+    # The keystone-trust-collector service writes the marker file when TPM is
+    # enrolled; the notification is suppressed automatically once enrollment is
+    # complete.
     keystone.os.notifications.items = [
       {
         id = "tpm-enrollment";
@@ -291,11 +195,6 @@ in
       (mkEnroll "keystone-enroll-password" enrollPasswordScript)
       (mkEnroll "keystone-enroll-tpm" enrollTpmScript)
       (mkEnroll "keystone-enroll-fido2" enrollFido2Script)
-
-      # Trigger sandboxed trust posture collector and disk unlock status refresh
-      (pkgs.writeShellScriptBin "keystone-refresh-disk-unlock-status" ''
-        exec ${pkgs.systemd}/bin/systemctl start keystone-trust-collector.service
-      '')
     ];
   };
 }

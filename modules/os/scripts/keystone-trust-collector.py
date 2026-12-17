@@ -160,7 +160,7 @@ def parse_luks2_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     tpm_pcr_mask = 0
     tpm_pin_required = 0
     if active_tpm_tokens:
-        token_masks: list[int] = []
+        tpm_pcr_mask = (1 << 24) - 1
         for token in active_tpm_tokens:
             mask = 0
             for pcr in token.get("tpm2-pcrs") or []:
@@ -170,9 +170,6 @@ def parse_luks2_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
                     continue
                 if 0 <= pcr_int <= 23:
                     mask |= 1 << pcr_int
-            token_masks.append(mask)
-        tpm_pcr_mask = token_masks[0]
-        for mask in token_masks[1:]:
             tpm_pcr_mask &= mask
         tpm_pin_required = 1 if all(t.get("tpm2-pin") is True for t in active_tpm_tokens) else 0
 
@@ -184,9 +181,9 @@ def parse_luks2_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def inspect_luks_volume(device: str, cryptsetup_bin: str) -> tuple[dict[str, Any], bool]:
+def inspect_luks_volume(device: str, cryptsetup_bin: str) -> dict[str, Any]:
     if not Path(device).exists():
-        return _empty_volume(present=0, probe_ok=0), True
+        return _empty_volume(present=0, probe_ok=0)
 
     try:
         res = subprocess.run(
@@ -197,19 +194,29 @@ def inspect_luks_volume(device: str, cryptsetup_bin: str) -> tuple[dict[str, Any
             check=False,
         )
         if res.returncode != 0:
-            return _empty_volume(present=1, probe_ok=0), False
+            return _empty_volume(present=1, probe_ok=0)
         metadata = json.loads(res.stdout)
     except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
-        return _empty_volume(present=1, probe_ok=0), False
+        return _empty_volume(present=1, probe_ok=0)
 
     parsed = parse_luks2_metadata(metadata)
     parsed["present"] = 1
     parsed["probe_ok"] = 1
-    return parsed, True
+    return parsed
 
 
 def render_prometheus(posture: dict[str, Any], success: int, timestamp: int) -> str:
-    scalars = [
+    lines: list[str] = []
+
+    def gauge(metric: str, help_text: str, samples: list[tuple[str, int]]) -> None:
+        if not samples:
+            return
+        lines.extend([f"# HELP {metric} {help_text}", f"# TYPE {metric} gauge"])
+        for labels, value in samples:
+            suffix = f"{{{labels}}}" if labels else ""
+            lines.append(f"{metric}{suffix} {value}")
+
+    for metric, help_text, value in (
         ("keystone_trust_collector_success", "Whether the last keystone-trust-collector run succeeded (1=ok, 0=error).", success),
         ("keystone_trust_collector_timestamp_seconds", "Unix timestamp of the last keystone-trust-collector run.", timestamp),
         ("keystone_trust_tpm2_present", "Whether a TPM 2.0 device is present on the host (1=yes, 0=no).", posture["tpm2_present"]),
@@ -217,49 +224,42 @@ def render_prometheus(posture: dict[str, Any], success: int, timestamp: int) -> 
         ("keystone_trust_secure_boot_enabled", "Whether UEFI Secure Boot is enabled (1=yes, 0=no).", posture["secure_boot_enabled"]),
         ("keystone_trust_setup_mode", "Whether UEFI firmware is in Setup Mode (1=yes, 0=no).", posture["setup_mode"]),
         ("keystone_trust_tailscale_encrypt_state_observed", "Whether running tailscaled has --encrypt-state enabled (1=yes, 0=no).", posture["tailscale_encrypt_state"]),
-    ]
-
-    lines: list[str] = []
-    for metric, help_text, value in scalars:
-        lines.extend([f"# HELP {metric} {help_text}", f"# TYPE {metric} gauge", f"{metric} {value}"])
+    ):
+        gauge(metric, help_text, [("", value)])
 
     volumes = sorted(posture["volumes"].items())
     present_vols = [(n, d) for n, d in volumes if d["present"] == 1]
     probed_vols = [(n, d) for n, d in present_vols if d["probe_ok"] == 1]
 
-    if volumes:
-        lines.extend([
-            "# HELP keystone_trust_luks_volume_present Whether the declared LUKS2 credstore volume is currently attached (1=yes, 0=no).",
-            "# TYPE keystone_trust_luks_volume_present gauge",
-        ])
-        for name, data in volumes:
-            lines.append(f'keystone_trust_luks_volume_present{{volume="{_prom_escape(name)}"}} {data["present"]}')
-
-    if present_vols:
-        lines.extend([
-            "# HELP keystone_trust_luks_probe_ok Whether cryptsetup luksDump succeeded on the attached LUKS2 volume (1=ok, 0=error).",
-            "# TYPE keystone_trust_luks_probe_ok gauge",
-        ])
-        for name, data in present_vols:
-            lines.append(f'keystone_trust_luks_probe_ok{{volume="{_prom_escape(name)}"}} {data["probe_ok"]}')
-
-    if probed_vols:
-        lines.extend([
-            "# HELP keystone_trust_luks_slots Observed LUKS2 active keyslot count by token/slot classification.",
-            "# TYPE keystone_trust_luks_slots gauge",
-        ])
-        for name, data in probed_vols:
-            v = _prom_escape(name)
-            for slot_type in SLOT_TYPES:
-                lines.append(f'keystone_trust_luks_slots{{volume="{v}",type="{slot_type}"}} {data["slots"][slot_type]}')
-
-        for metric, help_text, field in (
-            ("keystone_trust_luks_tpm_pcr_mask", "Weakest common PCR bitmask across active systemd-tpm2 tokens on the LUKS2 volume.", "tpm_pcr_mask"),
-            ("keystone_trust_luks_tpm_pin_required", "Whether all active systemd-tpm2 tokens on the LUKS2 volume require a PIN (1=yes, 0=no).", "tpm_pin_required"),
-        ):
-            lines.extend([f"# HELP {metric} {help_text}", f"# TYPE {metric} gauge"])
-            for name, data in probed_vols:
-                lines.append(f'{metric}{{volume="{_prom_escape(name)}"}} {data[field]}')
+    gauge(
+        "keystone_trust_luks_volume_present",
+        "Whether the declared LUKS2 credstore volume is currently attached (1=yes, 0=no).",
+        [(f'volume="{_prom_escape(n)}"', d["present"]) for n, d in volumes],
+    )
+    gauge(
+        "keystone_trust_luks_probe_ok",
+        "Whether cryptsetup luksDump succeeded on the attached LUKS2 volume (1=ok, 0=error).",
+        [(f'volume="{_prom_escape(n)}"', d["probe_ok"]) for n, d in present_vols],
+    )
+    gauge(
+        "keystone_trust_luks_slots",
+        "Observed LUKS2 active keyslot count by token/slot classification.",
+        [
+            (f'volume="{_prom_escape(n)}",type="{slot_type}"', d["slots"][slot_type])
+            for n, d in probed_vols
+            for slot_type in SLOT_TYPES
+        ],
+    )
+    gauge(
+        "keystone_trust_luks_tpm_pcr_mask",
+        "Weakest common PCR bitmask across active systemd-tpm2 tokens on the LUKS2 volume.",
+        [(f'volume="{_prom_escape(n)}"', d["tpm_pcr_mask"]) for n, d in probed_vols],
+    )
+    gauge(
+        "keystone_trust_luks_tpm_pin_required",
+        "Whether all active systemd-tpm2 tokens on the LUKS2 volume require a PIN (1=yes, 0=no).",
+        [(f'volume="{_prom_escape(n)}"', d["tpm_pin_required"]) for n, d in probed_vols],
+    )
 
     return "\n".join(lines) + "\n"
 
@@ -344,11 +344,11 @@ def emit_audit_if_needed(
         "last_emitted_epoch": now,
         "posture": posture,
     }
-    atomic_write(state_file, json.dumps(new_state, indent=2, sort_keys=True) + "\n", mode=0o644)
+    atomic_write(state_file, json.dumps(new_state, indent=2, sort_keys=True) + "\n")
     return event
 
 
-def write_legacy_status_files(
+def write_enrollment_status(
     primary_device: str | None,
     primary_vol: dict[str, Any] | None,
     state_dir: Path,
@@ -365,7 +365,6 @@ def write_legacy_status_files(
         atomic_write(
             marker_file,
             f"TPM enrollment verified: {now_iso}\nDevice: {primary_device}\n",
-            mode=0o644,
         )
     else:
         try:
@@ -380,7 +379,7 @@ def write_legacy_status_files(
         "fido2_enrolled": fido2_enrolled,
         "fido2_token_ids": primary_vol.get("fido2_token_ids", []),
     }
-    atomic_write(status_file, json.dumps(payload, indent=2) + "\n", mode=0o644)
+    atomic_write(status_file, json.dumps(payload, indent=2) + "\n")
 
 
 def run_collector(
@@ -411,9 +410,9 @@ def run_collector(
         is_primary = bool(vol.get("primary", False))
         optional = bool(vol.get("optional", False))
 
-        data, ok = inspect_luks_volume(device, cryptsetup_bin=cryptsetup_bin)
+        data = inspect_luks_volume(device, cryptsetup_bin=cryptsetup_bin)
         vol_results[name] = data
-        if not ok or (not optional and data["present"] == 0):
+        if (data["present"] == 1 and data["probe_ok"] == 0) or (not optional and data["present"] == 0):
             overall_ok = False
         if is_primary:
             primary_device = device
@@ -428,11 +427,11 @@ def run_collector(
         "volumes": vol_results,
     }
 
+    write_enrollment_status(primary_device, primary_vol, state_dir, now_iso)
+
     success_flag = 1 if overall_ok else 0
     prom_text = render_prometheus(posture, success=success_flag, timestamp=ts)
-    atomic_write(output_prom, prom_text, mode=0o644)
-
-    write_legacy_status_files(primary_device, primary_vol, state_dir, now_iso)
+    atomic_write(output_prom, prom_text)
     if overall_ok:
         emit_audit_if_needed(
             posture=posture,

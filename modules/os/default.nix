@@ -235,6 +235,7 @@ in
     ./device-backups.nix
     ./secure-boot.nix
     ./tpm.nix
+    ./trust-collector.nix
     ./zram.nix
     ./power-wake-fallback.nix
     ./power-debug.nix

@@ -4,7 +4,6 @@
 set -euo pipefail
 
 CREDSTORE_DEVICE="@credstoreDevice@"
-STATUS_FILE="/var/lib/keystone/disk-unlock-status.json"
 
 AUTO_MODE=false
 for arg in "$@"; do
@@ -95,17 +94,6 @@ if ! @cryptsetup@ luksDump "$CREDSTORE_DEVICE" | grep -q "systemd-fido2"; then
   exit 6
 fi
 echo "[OK] FIDO2 token detected in LUKS header"
-
-mkdir -p "$(dirname "$STATUS_FILE")"
-cat > "$STATUS_FILE" <<EOF
-{
-  "checked_at": "$(date -Iseconds)",
-  "device": "$CREDSTORE_DEVICE",
-  "tpm_enrolled": $(if @cryptsetup@ luksDump "$CREDSTORE_DEVICE" | grep -q "systemd-tpm2"; then echo true; else echo false; fi),
-  "fido2_enrolled": true
-}
-EOF
-chmod 0644 "$STATUS_FILE"
 
 echo ""
 cat <<'EOF'
