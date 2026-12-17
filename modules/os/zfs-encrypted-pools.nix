@@ -43,7 +43,7 @@ let
       ];
       serviceConfig = {
         Type = "oneshot";
-        RemainAfterExit = true;
+        RemainAfterExit = !pool.optional;
         RuntimeDirectory = "${name}-credstore";
         RuntimeDirectoryMode = "0700";
       }
@@ -140,6 +140,10 @@ let
             fi
           done <<< "$datasets"
         ''}
+
+        if [ -d /run/systemd/system ]; then
+          systemctl start --no-block keystone-trust-collector.service 2>/dev/null || true
+        fi
       '';
     };
 
@@ -152,6 +156,19 @@ let
         AccuracySec = "1s";
       };
     };
+
+  mkHotplugUdevRules =
+    pool:
+    concatMapStringsSep "\n" (
+      devPath:
+      ''ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVLINKS}=="*${devPath}*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="${pool.serviceName}.service"''
+    ) pool.conditionPathExists;
+
+  hotplugUdevRules = concatStringsSep "\n" (
+    mapAttrsToList (_: mkHotplugUdevRules) (
+      filterAttrs (_: pool: pool.optional && pool.conditionPathExists != [ ]) enabledPools
+    )
+  );
 in
 {
   options.keystone.os.storage.encryptedPools = mkOption {
@@ -253,5 +270,6 @@ in
   config = mkIf (enabledPools != { }) {
     systemd.services = mapAttrs' mkPoolService enabledPools;
     systemd.timers = mapAttrs' mkPoolTimer (filterAttrs (_: pool: pool.optional) enabledPools);
+    services.udev.extraRules = mkIf (hotplugUdevRules != "") hotplugUdevRules;
   };
 }

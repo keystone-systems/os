@@ -78,9 +78,12 @@ assert lib.assertMsg (
 assert lib.assertMsg (
   lakeSvc.wantedBy == [ ]
   && lakeSvc.requiredBy == [ ]
+  && lakeSvc.serviceConfig.RemainAfterExit == false
   && builtins.elem "multi-user.target" lakeSvc.after
   && lakeTimer.timerConfig.OnBootSec == "30s"
-) "Optional secondary encrypted pool must run via non-blocking timer after multi-user.target";
+  && lib.hasInfix ''ENV{DEVLINKS}=="*/dev/disk/by-id/test-disk*"'' optionalPool.config.services.udev.extraRules
+  && lib.hasInfix ''ENV{SYSTEMD_WANTS}+="lake-crypt-load-key.service"'' optionalPool.config.services.udev.extraRules
+) "Optional secondary encrypted pool must run via non-blocking timer and udev hot-plug rule";
 pkgs.runCommand "encrypted-pools-evaluation" { } ''
   touch "$out"
 ''
