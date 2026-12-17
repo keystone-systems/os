@@ -243,6 +243,9 @@
           tailscaleTpmEvaluation = import ./tests/module/tailscale-tpm-evaluation.nix {
             inherit pkgs lib self;
           };
+          encryptedPoolsEvaluation = import ./tests/module/encrypted-pools-evaluation.nix {
+            inherit pkgs lib self;
+          };
           templateEvaluation = import ./tests/module/template-evaluation.nix {
             inherit
               pkgs
@@ -320,6 +323,7 @@
           device-backups-evaluation = deviceBackupsEvaluation;
           cached-user-share-evaluation = cachedUserShareEvaluation;
           tailscale-tpm-evaluation = tailscaleTpmEvaluation;
+          encrypted-pools-evaluation = encryptedPoolsEvaluation;
           template-evaluation = templateEvaluation;
           notes-evaluation = notesEvaluation;
           template-update-channel = templateUpdateChannel;

@@ -231,6 +231,7 @@ in
     ./notifications.nix
     ./storage.nix
     ./zfs-datasets.nix
+    ./zfs-encrypted-pools.nix
     ./device-backups.nix
     ./secure-boot.nix
     ./tpm.nix
