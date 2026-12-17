@@ -38,6 +38,84 @@ let
 
   afterServices = filter (s: s != null) (map (v: v.afterService) cfg.volumes);
   trustCollectorScript = ./scripts/keystone-trust-collector.py;
+
+  pow2 = n: foldl' (acc: _: acc * 2) 1 (genList (_: 0) n);
+  pcrListToMask = pcrs: foldl' (acc: p: acc + (pow2 p)) 0 (unique pcrs);
+  boolToInt = b: if b then "1" else "0";
+
+  declaredLuksPcrMask = pcrListToMask osCfg.tpm.pcrs;
+  declaredPcrProfileStringent = elem 0 osCfg.tpm.pcrs && elem 2 osCfg.tpm.pcrs;
+  declaredTailscaleEncryptState =
+    config.services.tailscale.enable
+    && (
+      elem "--encrypt-state" config.services.tailscale.extraDaemonFlags
+      || elem "--encrypt-state=true" config.services.tailscale.extraDaemonFlags
+    );
+  declaredTpmPinRequired = osCfg.tpm.requirePin;
+
+  sopsYubiKeyRecipients = unique (
+    filter (hasPrefix "age1yubikey1") (
+      concatMap (reg: reg.ageRecipients or [ ]) (attrValues config.keystone.hardwareKeyRegistrations)
+    )
+  );
+  sopsYubiKeyRecipientCount = length sopsYubiKeyRecipients;
+
+  initrdLuks = config.boot.initrd.luks.devices;
+  primaryCollectorVolume = findFirst (v: v.primary) null cfg.volumes;
+  canonicalVolumeName =
+    luksName:
+    let
+      dev = initrdLuks.${luksName}.device or "";
+    in
+    if hasPrefix "/dev/zvol/" dev then
+      removePrefix "/dev/zvol/" dev
+    else if luksName == "credstore" && primaryCollectorVolume != null then
+      primaryCollectorVolume.name
+    else
+      luksName;
+
+  hardwareKeyLuks = filterAttrs (
+    _: entry: entry.enrollments != { }
+  ) config.keystone.hardwareKeyState.luks;
+
+  declaredFido2Lines = mapAttrsToList (
+    luksName: entry:
+    let
+      vol = canonicalVolumeName luksName;
+      count = length (attrNames entry.enrollments);
+    in
+    ''keystone_trust_declared_luks_fido2_slots{volume="${vol}"} ${toString count}''
+  ) hardwareKeyLuks;
+
+  declaredPromFile = pkgs.writeText "keystone_trust_declared.prom" (
+    concatStringsSep "\n" (
+      [
+        "# HELP keystone_trust_declared_luks_pcr_mask Declared LUKS2 TPM2 PCR bitmask (from keystone.os.tpm.pcrs)."
+        "# TYPE keystone_trust_declared_luks_pcr_mask gauge"
+        "keystone_trust_declared_luks_pcr_mask ${toString declaredLuksPcrMask}"
+        "# HELP keystone_trust_declared_pcr_profile_stringent Whether the host declares stringent PCRs including PCR 0 and 2 (1=yes, 0=no)."
+        "# TYPE keystone_trust_declared_pcr_profile_stringent gauge"
+        "keystone_trust_declared_pcr_profile_stringent ${boolToInt declaredPcrProfileStringent}"
+        "# HELP keystone_trust_declared_tailscale_encrypt_state Whether tailscaled --encrypt-state is declared enabled (1=yes, 0=no)."
+        "# TYPE keystone_trust_declared_tailscale_encrypt_state gauge"
+        "keystone_trust_declared_tailscale_encrypt_state ${boolToInt declaredTailscaleEncryptState}"
+        "# HELP keystone_trust_declared_tpm_pin_required Whether the host declares a TPM2 PIN requirement (1=yes, 0=no)."
+        "# TYPE keystone_trust_declared_tpm_pin_required gauge"
+        "keystone_trust_declared_tpm_pin_required ${boolToInt declaredTpmPinRequired}"
+        "# HELP keystone_trust_declared_sops_yubikey_recipients Number of unique hardware YubiKey age recipients declared in keystone.hardwareKeyRegistrations."
+        "# TYPE keystone_trust_declared_sops_yubikey_recipients gauge"
+        "keystone_trust_declared_sops_yubikey_recipients ${toString sopsYubiKeyRecipientCount}"
+      ]
+      ++ optionals (declaredFido2Lines != [ ]) (
+        [
+          "# HELP keystone_trust_declared_luks_fido2_slots Number of declared FIDO2 YubiKey LUKS2 enrollments per volume from keystone.hardwareKeyState."
+          "# TYPE keystone_trust_declared_luks_fido2_slots gauge"
+        ]
+        ++ declaredFido2Lines
+      )
+    )
+    + "\n"
+  );
 in
 {
   options.keystone.os.trustCollector = {
@@ -85,6 +163,19 @@ in
       "d /run/cryptsetup 0700 root root -"
     ]
     ++ optional (!observabilityCreatesTextfileDir) "d ${textfileDir} 0755 root root -";
+
+    # Atomically write declared trust posture as a real 0644 file on every boot
+    # and nixos-rebuild switch (systemd-tmpfiles C+ does not overwrite existing
+    # regular files).
+    system.activationScripts.keystone-trust-declared-metrics = {
+      deps = [ "specialfs" ];
+      text = ''
+        ${pkgs.coreutils}/bin/mkdir -p ${escapeShellArg textfileDir}
+        tmp="$(${pkgs.coreutils}/bin/mktemp -p ${escapeShellArg textfileDir} .keystone_trust_declared.prom.XXXXXX)"
+        ${pkgs.coreutils}/bin/install -m 0644 -o root -g root ${declaredPromFile} "$tmp"
+        ${pkgs.coreutils}/bin/mv -Tf "$tmp" ${escapeShellArg "${textfileDir}/keystone_trust_declared.prom"}
+      '';
+    };
 
     # Re-run the sandboxed trust collector on NixOS activation (restartTriggers
     # on a non-RemainAfterExit oneshot is a no-op during switch-to-configuration).

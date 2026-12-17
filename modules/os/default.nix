@@ -491,6 +491,26 @@ in
         '';
       };
 
+      requirePin = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Whether this host declares a TPM2 PIN requirement on LUKS unlock.
+          Exported via `keystone_trust_declared_tpm_pin_required` so monitoring
+          and enrollment tooling can detect PIN drift.
+        '';
+      };
+
+      credentialPcrs = mkOption {
+        type = types.str;
+        default = "7+15";
+        description = ''
+          Default TPM2 PCR specification used by `keystone-seal-credential`
+          when sealing `systemd-creds` credentials (e.g. `"7+15"` or
+          `"0+1+2+7+15"`).
+        '';
+      };
+
       credstoreDevice = mkOption {
         type = types.nullOr types.str;
         default = null;

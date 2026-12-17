@@ -13,6 +13,7 @@ let
         (
           { lib, ... }:
           {
+            nixpkgs.overlays = [ self.overlays.default ];
             networking.hostName = "trust-test";
             system.stateVersion = "25.05";
             fileSystems."/" = {
@@ -47,6 +48,59 @@ let
   cfg = evalConfig { };
   svc = cfg.systemd.services.keystone-trust-collector;
   timer = cfg.systemd.timers.keystone-trust-collector;
+
+  # Custom declared trust posture: stringent PCRs, PIN required, custom credentialPcrs,
+  # Tailscale encryptState disabled, YubiKey SOPS recipients, and LUKS FIDO2 slots.
+  declaredCustom = evalConfig {
+    keystone.os.tpm = {
+      pcrs = [
+        0
+        1
+        2
+        7
+      ];
+      requirePin = true;
+      credentialPcrs = "0+1+2+7+15";
+    };
+    keystone.os.tailscale.encryptState = false;
+    keystone.hardwareKeyRegistrations = {
+      yubi-a = {
+        owner = "alice";
+        ageRecipients = [
+          "age1yubikey1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+          "age1nonhardware1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+        ];
+      };
+      yubi-b = {
+        owner = "alice";
+        ageRecipients = [
+          "age1yubikey1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+          "age1yubikey1rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+        ];
+      };
+    };
+    keystone.hardwareKeyState.luks.credstore.enrollments = {
+      yubi-a = {
+        token = 1;
+      };
+      yubi-b = {
+        token = 2;
+      };
+    };
+  };
+
+  hasPkg =
+    pkgName: systemPackages: builtins.any (p: (p.pname or p.name or "") == pkgName) systemPackages;
+
+  sealPkg = lib.findFirst (
+    p: (p.pname or p.name or "") == "keystone-seal-credential"
+  ) null cfg.environment.systemPackages;
+  sealPkgCustom = lib.findFirst (
+    p: (p.pname or p.name or "") == "keystone-seal-credential"
+  ) null declaredCustom.environment.systemPackages;
+
+  defaultDeclaredScript = cfg.system.activationScripts.keystone-trust-declared-metrics.text;
+  customDeclaredScript = declaredCustom.system.activationScripts.keystone-trust-declared-metrics.text;
 
   # Collector remains enabled when tpm.enable = false if encryptedPools or observability is enabled.
   noTpmWithPools = evalConfig {
@@ -84,6 +138,24 @@ let
     (assertEq "activation script defined" (
       cfg.system.activationScripts ? keystone-trust-collector
     ) true)
+    (assertEq "declared metrics activation script defined" (
+      cfg.system.activationScripts ? keystone-trust-declared-metrics
+    ) true)
+    (assertEq "declared metrics writes keystone_trust_declared.prom"
+      (lib.hasInfix "keystone_trust_declared.prom" defaultDeclaredScript)
+      true
+    )
+    (assertEq "tpm.requirePin defaults to false" cfg.keystone.os.tpm.requirePin false)
+    (assertEq "tpm.credentialPcrs defaults to 7+15" cfg.keystone.os.tpm.credentialPcrs "7+15")
+    (assertEq "tpm.requirePin custom true" declaredCustom.keystone.os.tpm.requirePin true)
+    (assertEq "tpm.credentialPcrs custom" declaredCustom.keystone.os.tpm.credentialPcrs "0+1+2+7+15")
+    (assertEq "keystone-seal-credential installed when tpm enabled"
+      (hasPkg "keystone-seal-credential" cfg.environment.systemPackages)
+      true
+    )
+    (assertEq "keystone-seal-credential omitted when tpm disabled" (
+      !(hasPkg "keystone-seal-credential" noTpmWithObs.environment.systemPackages)
+    ) true)
     (assertEq "legacy keystone-tpm-check retired" (!(cfg.systemd.services ? keystone-tpm-check)) true)
     (assertEq "after required encrypted pool" (builtins.elem "ocean-crypt-load-key.service" svc.after)
       true
@@ -113,5 +185,33 @@ pkgs.runCommand "trust-collector-evaluation"
   }
   ''
     python3 ${./test-trust-collector.py} ${../../modules/os/scripts/keystone-trust-collector.py}
+
+    default_prom="$(grep -oE '/nix/store/[^[:space:]]+-keystone_trust_declared\.prom' <<'EOF' | head -n1
+    ${defaultDeclaredScript}
+    EOF
+    )"
+    test -n "$default_prom"
+    grep -Fxq 'keystone_trust_declared_luks_pcr_mask 130' "$default_prom"
+    grep -Fxq 'keystone_trust_declared_tailscale_encrypt_state 1' "$default_prom"
+    grep -Fxq 'keystone_trust_declared_tpm_pin_required 0' "$default_prom"
+    grep -Fxq 'keystone_trust_declared_sops_yubikey_recipients 0' "$default_prom"
+    ! grep -q 'keystone_trust_declared_luks_fido2_slots' "$default_prom"
+
+    custom_prom="$(grep -oE '/nix/store/[^[:space:]]+-keystone_trust_declared\.prom' <<'EOF' | head -n1
+    ${customDeclaredScript}
+    EOF
+    )"
+    test -n "$custom_prom"
+    grep -Fxq 'keystone_trust_declared_luks_pcr_mask 135' "$custom_prom"
+    grep -Fxq 'keystone_trust_declared_tailscale_encrypt_state 0' "$custom_prom"
+    grep -Fxq 'keystone_trust_declared_tpm_pin_required 1' "$custom_prom"
+    grep -Fxq 'keystone_trust_declared_sops_yubikey_recipients 2' "$custom_prom"
+    grep -Fxq 'keystone_trust_declared_luks_fido2_slots{volume="rpool/credstore"} 2' "$custom_prom"
+
+    # Verify keystone-seal-credential dry-run and name validation
+    ${sealPkg}/bin/keystone-seal-credential example-secret | grep -q 'TPM2 PCRs:       7+15'
+    ${sealPkgCustom}/bin/keystone-seal-credential example-secret | grep -q 'TPM2 PCRs:       0+1+2+7+15'
+    ! ${sealPkg}/bin/keystone-seal-credential '../bad-name' 2>/dev/null
+
     touch $out
   ''

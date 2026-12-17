@@ -97,6 +97,7 @@ let
     cryptsetup = "${pkgs.cryptsetup}/bin/cryptsetup";
     systemd_cryptenroll = "${pkgs.systemd}/bin/systemd-cryptenroll";
     bootctl = "${pkgs.systemd}/bin/bootctl";
+    python3 = "${pkgs.python3}/bin/python3";
     credstoreDevice = credstoreDevice;
     tpmPCRs = tpmPCRString;
   };
@@ -120,6 +121,161 @@ let
         fi
       fi
     '';
+
+  sealCredentialPackage = pkgs.writeShellScriptBin "keystone-seal-credential" ''
+    set -euo pipefail
+
+    DEFAULT_PCRS=${escapeShellArg cfg.credentialPcrs}
+    DEFAULT_DIR="/etc/credstore.encrypted"
+
+    usage() {
+      cat <<EOF
+    Usage: keystone-seal-credential <name> [--pcrs <spec>] [--dir /etc/credstore.encrypted] [--apply]
+
+    Seal a secret from stdin into a TPM2-bound systemd-creds credential file.
+    Defaults to dry-run unless --apply is passed.
+
+    Arguments:
+      <name>         Credential name (must match ^[a-zA-Z0-9._-]+$; writes <dir>/<name>.cred)
+
+    Options:
+      --pcrs <spec>  TPM2 PCR specification (default: $DEFAULT_PCRS)
+      --dir <path>   Output directory (default: $DEFAULT_DIR)
+      --apply        Actually seal the credential (requires root)
+      -h, --help     Show this help message
+    EOF
+    }
+
+    name=""
+    pcrs="$DEFAULT_PCRS"
+    dir="$DEFAULT_DIR"
+    apply=0
+
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --pcrs)
+          shift
+          pcrs="''${1:?--pcrs requires a PCR specification}"
+          ;;
+        --pcrs=*)
+          pcrs="''${1#--pcrs=}"
+          ;;
+        --dir)
+          shift
+          dir="''${1:?--dir requires a directory path}"
+          ;;
+        --dir=*)
+          dir="''${1#--dir=}"
+          ;;
+        --apply)
+          apply=1
+          ;;
+        -h|--help)
+          usage
+          exit 0
+          ;;
+        -*)
+          echo "error: unknown option: $1" >&2
+          usage >&2
+          exit 2
+          ;;
+        *)
+          if [ -z "$name" ]; then
+            name="$1"
+          else
+            echo "error: unexpected positional argument: $1" >&2
+            usage >&2
+            exit 2
+          fi
+          ;;
+      esac
+      shift
+    done
+
+    if [ -z "$name" ]; then
+      echo "error: credential <name> is required" >&2
+      usage >&2
+      exit 2
+    fi
+
+    if [[ ! "$name" =~ ^[a-zA-Z0-9._-]+$ ]] || [ "$name" = "." ] || [ "$name" = ".." ]; then
+      echo "error: invalid credential name '$name' (must match ^[a-zA-Z0-9._-]+$)" >&2
+      exit 2
+    fi
+
+    if [ -z "$pcrs" ]; then
+      echo "error: --pcrs must not be empty" >&2
+      exit 2
+    fi
+
+    if [ -z "$dir" ]; then
+      echo "error: --dir must not be empty" >&2
+      exit 2
+    fi
+
+    cred_path="$dir/$name.cred"
+
+    if [ "$apply" -eq 0 ]; then
+      echo "=== keystone-seal-credential (DRY-RUN) ==="
+      echo "  Name:            $name"
+      echo "  TPM2 PCRs:       $pcrs"
+      echo "  Credential path: $cred_path"
+      echo ""
+      echo "  To seal interactively or from stdin, re-run as root with --apply:"
+      echo "    sudo keystone-seal-credential $name --pcrs $pcrs --dir $dir --apply"
+      exit 0
+    fi
+
+    if [ "$(${pkgs.coreutils}/bin/id -u)" -ne 0 ]; then
+      echo "error: --apply requires root (run with sudo)" >&2
+      exit 1
+    fi
+
+    if [ -L "$dir" ]; then
+      echo "error: refusing to use symlink destination directory: $dir" >&2
+      exit 1
+    fi
+    if [ ! -d "$dir" ]; then
+      ${pkgs.coreutils}/bin/mkdir -m 0700 -p "$dir"
+    fi
+
+    tmp_cred="$(${pkgs.coreutils}/bin/mktemp -p "$dir" ".$name.cred.XXXXXX")"
+    cleanup_tmp() {
+      ${pkgs.coreutils}/bin/rm -f "$tmp_cred"
+    }
+    trap cleanup_tmp EXIT
+    ${pkgs.coreutils}/bin/chmod 0600 "$tmp_cred"
+
+    if [ -t 0 ]; then
+      secret=""
+      printf 'Enter secret for %s (hidden): ' "$name" >&2
+      IFS= read -r -s secret
+      echo "" >&2
+      if [ -z "$secret" ]; then
+        echo "error: empty secret" >&2
+        exit 1
+      fi
+      printf '%s' "$secret" | ${pkgs.systemd}/bin/systemd-creds encrypt --name="$name" --with-key=tpm2 --tpm2-pcrs="$pcrs" - "$tmp_cred"
+      unset secret
+    else
+      # Stream redirected stdin intact (supports multi-line secrets such as PEM/JSON).
+      tmp_in="$(${pkgs.coreutils}/bin/mktemp -p /dev/shm ".ks-seal-in.XXXXXX" 2>/dev/null || ${pkgs.coreutils}/bin/mktemp)"
+      trap '${pkgs.coreutils}/bin/rm -f "$tmp_cred" "$tmp_in"' EXIT
+      ${pkgs.coreutils}/bin/chmod 0600 "$tmp_in"
+      ${pkgs.coreutils}/bin/cat > "$tmp_in"
+      if [ ! -s "$tmp_in" ]; then
+        echo "error: empty secret" >&2
+        exit 1
+      fi
+      ${pkgs.systemd}/bin/systemd-creds encrypt --name="$name" --with-key=tpm2 --tpm2-pcrs="$pcrs" "$tmp_in" "$tmp_cred"
+      ${pkgs.coreutils}/bin/rm -f "$tmp_in"
+    fi
+
+    ${pkgs.coreutils}/bin/chmod 0600 "$tmp_cred"
+    ${pkgs.coreutils}/bin/mv -Tf "$tmp_cred" "$cred_path"
+    trap - EXIT
+    echo "Sealed TPM2 credential to $cred_path (name: $name, PCRs: $pcrs)."
+  '';
 in
 {
   config = mkIf (osCfg.enable && cfg.enable) {
@@ -195,6 +351,7 @@ in
       (mkEnroll "keystone-enroll-password" enrollPasswordScript)
       (mkEnroll "keystone-enroll-tpm" enrollTpmScript)
       (mkEnroll "keystone-enroll-fido2" enrollFido2Script)
+      sealCredentialPackage
     ];
   };
 }
