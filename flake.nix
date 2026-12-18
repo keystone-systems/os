@@ -153,6 +153,7 @@
       fleetSystem = "x86_64-linux";
       fleetPkgs = nixpkgs.legacyPackages.${fleetSystem};
       mkFleet = import ./lib/mk-fleet.nix { inherit nixpkgs; };
+      mkTwin = import ./lib/mk-twin.nix { lib = nixpkgs.lib; };
       exampleFleet = mkFleet {
         hostsDir = ./examples/hosts;
         baseModules = [ disko.nixosModules.disko ];
@@ -185,6 +186,10 @@
             self = self;
           };
           polkitUpdateSessionInhibit = import ./tests/module/polkit-update-session-inhibit.nix {
+            inherit pkgs lib;
+            self = self;
+          };
+          twin = import ./tests/module/twin.nix {
             inherit pkgs lib;
             self = self;
           };
@@ -397,6 +402,7 @@
           approve-exec-script = approveExecScript;
           polkit-keystone-approve-cache = polkitKeystoneApproveCache;
           polkit-update-session-inhibit = polkitUpdateSessionInhibit;
+          twin = twin;
           alloy-graceful-shutdown = alloyGracefulShutdown;
           theme-hook-transaction = themeHookTransaction;
           ks-hardware-key-register = ksHardwareKeyRegister;
@@ -430,7 +436,7 @@
       formatter.x86_64-linux = nixpkgs.legacyPackages.x86_64-linux.nixfmt;
 
       lib = templateLib // {
-        inherit mkFleet;
+        inherit mkFleet mkTwin;
         mkInstalledSystem =
           {
             approved,
@@ -620,6 +626,9 @@
         # Headscale DNS and ACL import — feed records and rules to the headscale host
         headscale-dns = ./modules/server/headscale/dns-import.nix;
         headscale-acl = ./modules/server/headscale/acl-import.nix;
+
+        # Shared digital-twin override contract (used by lib.mkTwin)
+        twin = ./modules/os/twin.nix;
       };
 
       # Export home-manager modules (homeModules is the standard flake output name)

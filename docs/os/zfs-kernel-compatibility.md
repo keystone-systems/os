@@ -62,9 +62,9 @@ Keystone now owns Linux 7.1 plus the OpenZFS experimental-kernel build as its
 fleet-wide default. The consumer repository retains the workstation-shaped
 validation fixture and libvirt runner:
 
-[Linux 7.1/OpenZFS twin configuration](https://git.ncrmro.com/ncrmro/ks-config/src/branch/main/modules/os/twins/kernel-zfs-7-1.nix)
+[Linux 7.1/OpenZFS twin configuration](https://git.ncrmro.com/ncrmro/ks-config/src/branch/main/modules/os/twins/kernel-zfs.nix)
 and its
-[libvirt runner](https://git.ncrmro.com/ncrmro/ks-config/src/branch/main/bin/libvirt-twin-zfs-kernel-7-1).
+[libvirt runner](https://git.ncrmro.com/ncrmro/ks-config/src/branch/main/bin/libvirt-twin-zfs-kernel).
 The twin MUST consume Keystone's default kernel package set; it MUST NOT carry
 a second consumer-only kernel or ZFS override.
 
