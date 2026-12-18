@@ -37,6 +37,7 @@ in
   arcMax ? "1G",
   reservedSize ? "64M",
   kubeletSystemReserved ? "cpu=250m,memory=256Mi",
+  secretValues ? { },
   extraModules ? [ ],
 }:
 let
@@ -148,7 +149,10 @@ nixosConfiguration.extendModules {
       { lib, ... }:
       lib.mkMerge [
         {
-          keystone.os.twin.enable = true;
+          keystone.os.twin = {
+            enable = true;
+            inherit secretValues;
+          };
           disko.devices =
             lib.optionalAttrs (diskCount > 0) {
               disk = remappedDisks;

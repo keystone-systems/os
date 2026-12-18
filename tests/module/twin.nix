@@ -157,9 +157,21 @@ let
     nixosConfiguration = stringFlagsBase;
   };
 
-  # 4. Maia-shaped host: 1-disk rpool + 2-disk mirror secondary pool (`disk2`/`disk3`).
+  # 4. Maia-shaped host: 1-disk rpool + 2-disk mirror secondary pool (`disk2`/`disk3`),
+  #    plus SOPS-backed `keystone.secrets.provided` automatically materialized in twin mode.
   maiaBase = evalHost {
+    imports = [ self.nixosModules.server ];
     networking.hostName = "maia";
+    keystone.secrets = {
+      dir = ./.;
+      provided.k3s-agent-token.scope = "service:k3s-maia";
+      provided.custom-api-key = {
+        scope = "host";
+        mode = "0440";
+        owner = "nonexistent-metal-user";
+        group = "nonexistent-metal-group";
+      };
+    };
     keystone.os.storage.enable = false;
     boot.loader.systemd-boot.enable = true;
     fileSystems."/" = {
@@ -181,6 +193,7 @@ let
 
   maiaTwin = self.lib.mkTwin {
     nixosConfiguration = maiaBase;
+    secretValues.k3s-agent-token = "shared-twin-k3s-token";
   };
 
   oceanPoolMembers = builtins.filter (
@@ -246,11 +259,20 @@ let
     (builtins.elem "--kubelet-arg=system-reserved=cpu=250m,memory=256Mi" stringFlagsTwin.config.services.k3s.extraFlags)
     (builtins.elem "--disable=traefik" stringFlagsTwin.config.services.k3s.extraFlags)
 
-    # Maia: 2-disk mirror preserved (`disk2`/`disk3`).
+    # Maia: 2-disk mirror preserved (`disk2`/`disk3`), automatic twin secrets backend active,
+    # missing metal owner falls back to root, and tailscale encryptState is disabled.
     (maiaTwin.config.disko.devices.zpool.lake.mode == "mirror")
     (maiaTwin.config.disko.devices.disk.disk1.device == "/dev/vda")
     (maiaTwin.config.disko.devices.disk.disk2.device == "/dev/vdb")
     (maiaTwin.config.disko.devices.disk.disk3.device == "/dev/vdc")
+    (!maiaTwin.config.keystone.os.tailscale.encryptState)
+    (maiaTwin.config.sops.secrets == { })
+    (maiaTwin.config.keystone.secrets.provided.k3s-agent-token.path == "/run/secrets/k3s-agent-token")
+    (maiaTwin.config.keystone.secrets.provided.custom-api-key.path == "/run/secrets/custom-api-key")
+    (lib.hasInfix "-m 0400 -o root -g root" maiaTwin.config.system.activationScripts.twinSecrets.text)
+    (lib.hasInfix "/run/secrets/k3s-agent-token" maiaTwin.config.system.activationScripts.twinSecrets.text)
+    (lib.hasInfix "-m 0440 -o root -g root" maiaTwin.config.system.activationScripts.twinSecrets.text)
+    (lib.hasInfix "/run/secrets/custom-api-key" maiaTwin.config.system.activationScripts.twinSecrets.text)
   ];
 
   allPassed = builtins.all (x: x) checks;

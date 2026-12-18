@@ -27,6 +27,18 @@ in
 {
   options.keystone.os.twin = {
     enable = lib.mkEnableOption "Keystone digital-twin override contract";
+
+    secretValues = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      description = ''
+        Optional deterministic secret values for `keystone.secrets.provided.<name>`
+        when running in twin mode (e.g. sharing a single token value between
+        `k3s-server-token` and `k3s-agent-token`, or supplying valid YAML/JSON
+        for structured secrets like `livekit-key-file`). Undeclared names
+        automatically receive `"twin-secret-<name>"`.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -36,6 +48,8 @@ in
     # cannot decrypt without the metal host key. Fall back to systemd-boot.
     keystone.os.secureBoot.enable = lib.mkForce false;
     keystone.os.tpm.enable = lib.mkForce false;
+    # Without a TPM device (/dev/tpmrm0), `tailscaled --encrypt-state` crashes at boot.
+    keystone.os.tailscale.encryptState = lib.mkForce false;
     boot.loader.systemd-boot.enable = lib.mkDefault true;
 
     # Virtio disks expose no SMART telemetry; smartd exits 17 on Type=notify.

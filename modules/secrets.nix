@@ -22,12 +22,15 @@
 {
   config,
   lib,
+  pkgs,
   ...
 }:
 with lib;
 let
   cfg = config.keystone.secrets;
   topConfig = config;
+  isTwin = config.keystone.os.twin.enable or false;
+  twinSecretValues = config.keystone.os.twin.secretValues or { };
 
   scopeType =
     types.addCheck types.str (
@@ -156,7 +159,7 @@ in
   };
 
   config = mkMerge [
-    (mkIf (cfg.dir != null) {
+    (mkIf (cfg.dir != null && !isTwin) {
       sops.secrets = mapAttrs (name: decl: {
         sopsFile = sopsFileFor decl.scope;
         inherit (decl)
@@ -173,13 +176,42 @@ in
       # Explicit rather than relying on sops-nix's openssh-derived default.
       sops.age.sshKeyPaths = [ "/etc/ssh/ssh_host_ed25519_key" ];
     })
+    (mkIf (isTwin && cfg.provided != { }) {
+      # Automatic twin secrets backend: materialize deterministic disposable
+      # secrets at /run/secrets/<name> during system activation (matching
+      # sops-nix timing and refreshing on every switch), falling back to root
+      # if a metal-only owner/group (e.g. acme) was disabled in twin mode.
+      system.activationScripts.twinSecrets = {
+        deps = [
+          "users"
+          "groups"
+        ];
+        text =
+          let
+            installLines = mapAttrsToList (
+              name: decl:
+              let
+                val = twinSecretValues.${name} or "twin-secret-${name}";
+                src = pkgs.writeText "twin-secret-${name}" val;
+                owner = if topConfig.users.users ? ${decl.owner} then decl.owner else "root";
+                group = if topConfig.users.groups ? ${decl.group} then decl.group else "root";
+              in
+              "${pkgs.coreutils}/bin/install -m ${escapeShellArg decl.mode} -o ${escapeShellArg owner} -g ${escapeShellArg group} ${escapeShellArg "${src}"} ${escapeShellArg "/run/secrets/${name}"}"
+            ) cfg.provided;
+          in
+          ''
+            ${pkgs.coreutils}/bin/install -d -m 0755 -o root -g root /run/secrets
+            ${concatStringsSep "\n" installLines}
+          '';
+      };
+    })
     {
       warnings =
         optional (cfg.generated != { }) (
           "keystone.secrets.generated.${concatStringsSep ", " (attrNames cfg.generated)} declared "
           + "but the generated backend is not implemented yet; no secret will be materialized."
         )
-        ++ optional (cfg.provided != { } && cfg.dir == null) (
+        ++ optional (cfg.provided != { } && cfg.dir == null && !isTwin) (
           "keystone.secrets.provided.${concatStringsSep ", " (attrNames cfg.provided)} declared "
           + "but keystone.secrets.dir is null, so no secret will be materialized. "
           + "Set keystone.secrets.dir = ./secrets; (pointing at your repo's sops files)."
