@@ -1,0 +1,739 @@
+#!/usr/bin/env python3
+"""Keystone system-test runner and Mimir/Loki telemetry publisher.
+
+Runs NixOS VM test drivers *outside* the Nix sandbox so every invocation is
+uncached, isolates VM state in a private workdir, captures eval/build/driver
+timings and resource usage even on failure, and optionally pushes
+low-cardinality gauges to Prometheus Remote Write (Mimir) and structured run
+events to Loki.
+
+Zero external Python dependencies (stdlib only).
+Telemetry is a silent no-op unless KS_TEST_PROM_URL or KS_TEST_LOKI_URL is set
+(and disabled when KS_TELEMETRY=0 or --dry-run).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+# Strict low-cardinality Prometheus label allowlist.
+# High-cardinality identifiers (run_id, commit_sha, ref, pr_number, hostname)
+# belong in Loki event bodies, never Mimir labels.
+ALLOWED_METRIC_LABELS = frozenset(
+    {
+        "__name__",
+        "repo",
+        "scenario",
+        "fidelity",
+        "source",
+        "trigger",
+        "runner_class",
+        "phase",
+        "role",
+        "node",
+        "suite",
+        "stage",
+    }
+)
+
+
+def redact_url(url: str) -> str:
+    """Strip userinfo, query string, and fragment before logging a push URL."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parts.port}" if parts.port is not None else host
+    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib Snappy block encoder + Prometheus Remote Write protobuf encoder
+# ---------------------------------------------------------------------------
+
+
+def encode_varint(value: int) -> bytes:
+    """Encode a non-negative integer as an unsigned protobuf/snappy varint."""
+    if value < 0:
+        raise ValueError("varint must be non-negative")
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def snappy_compress_literals(data: bytes) -> bytes:
+    """Encode bytes into valid Snappy block format using literal chunks.
+
+    Prometheus Remote Write / Mimir requires Snappy block compression.
+    Literal-only chunks are 100% spec-compliant (Google Snappy format) and
+    avoid any C-extension dependency for small (~1-8 KB) telemetry payloads.
+    """
+    out = bytearray(encode_varint(len(data)))
+    offset = 0
+    total = len(data)
+    # Max literal chunk size with 2-byte length tag (61) is 65536 bytes.
+    while offset < total:
+        chunk = data[offset : offset + 65536]
+        n = len(chunk)
+        n_minus_1 = n - 1
+        if n <= 60:
+            out.append((n_minus_1 << 2) | 0x00)
+        elif n <= 256:
+            out.append((60 << 2) | 0x00)
+            out.append(n_minus_1)
+        else:
+            out.append((61 << 2) | 0x00)
+            out.extend(struct.pack("<H", n_minus_1))
+        out.extend(chunk)
+        offset += n
+    return bytes(out)
+
+
+def _pb_bytes(field_no: int, payload: bytes) -> bytes:
+    tag = (field_no << 3) | 2
+    return encode_varint(tag) + encode_varint(len(payload)) + payload
+
+
+def _pb_string(field_no: int, value: str) -> bytes:
+    return _pb_bytes(field_no, value.encode("utf-8"))
+
+
+def _pb_double(field_no: int, value: float) -> bytes:
+    tag = (field_no << 3) | 1
+    return encode_varint(tag) + struct.pack("<d", float(value))
+
+
+def _pb_int64(field_no: int, value: int) -> bytes:
+    tag = (field_no << 3) | 0
+    if value < 0:
+        value &= (1 << 64) - 1
+    return encode_varint(tag) + encode_varint(value)
+
+
+def encode_prom_write_request(samples: list[dict[str, Any]]) -> bytes:
+    """Encode a list of {name, labels, value, timestamp_ms} into WriteRequest."""
+    seen_series: set[tuple[tuple[str, str], ...]] = set()
+    ts_chunks = []
+    for item in samples:
+        name = item["name"]
+        labels = dict(item.get("labels") or {})
+        labels["__name__"] = name
+
+        for key in labels:
+            if key not in ALLOWED_METRIC_LABELS:
+                raise ValueError(f"disallowed Prometheus label: {key!r}")
+
+        sorted_pairs = tuple((k, str(labels[k])) for k in sorted(labels) if str(labels[k]) != "")
+        if sorted_pairs in seen_series:
+            raise ValueError(f"duplicate Prometheus time series in WriteRequest: {sorted_pairs!r}")
+        seen_series.add(sorted_pairs)
+
+        label_bytes = bytearray()
+        for k, v in sorted_pairs:
+            label_msg = _pb_string(1, k) + _pb_string(2, v)
+            label_bytes.extend(_pb_bytes(1, label_msg))
+
+        sample_msg = _pb_double(1, float(item["value"])) + _pb_int64(
+            2, int(item["timestamp_ms"])
+        )
+        ts_msg = bytes(label_bytes) + _pb_bytes(2, sample_msg)
+        ts_chunks.append(_pb_bytes(1, ts_msg))
+    return b"".join(ts_chunks)
+
+
+# ---------------------------------------------------------------------------
+# Telemetry mapping (RunSummary -> Mimir samples & Loki payloads)
+# ---------------------------------------------------------------------------
+
+
+def build_metric_samples(summary: dict[str, Any]) -> list[dict[str, Any]]:
+    """Build bounded-cardinality, deduplicated point-in-time gauges from a run summary."""
+    ts_ms = int(summary["timestamp_unix"] * 1000)
+    base = {
+        "repo": summary["repo"],
+        "scenario": summary["scenario"],
+        "fidelity": summary["fidelity"],
+        "source": summary["source"],
+        "trigger": summary["trigger"],
+        "runner_class": summary["runner_class"],
+    }
+
+    samples: list[dict[str, Any]] = [
+        {
+            "name": "keystone_systest_run_passed",
+            "labels": base,
+            "value": 1.0 if summary["passed"] else 0.0,
+            "timestamp_ms": ts_ms,
+        },
+        {
+            "name": "keystone_systest_run_timestamp_seconds",
+            "labels": base,
+            "value": float(summary["timestamp_unix"]),
+            "timestamp_ms": ts_ms,
+        },
+    ]
+
+    # Sum durations when a phase repeats with the same (phase, role, node) label set
+    # so Mimir never receives duplicate samples at the same timestamp.
+    phase_totals: dict[tuple[str, str, str], float] = {}
+    for phase in summary.get("phases", []):
+        p_name = str(phase["phase"])
+        p_role = str(phase.get("role") or "fleet")
+        p_node = str(phase.get("node") or "")
+        key = (p_name, p_role, p_node)
+        phase_totals[key] = phase_totals.get(key, 0.0) + float(phase["duration_seconds"])
+
+    for (p_name, p_role, p_node), total_s in sorted(phase_totals.items()):
+        labels = {**base, "phase": p_name, "role": p_role}
+        if p_node:
+            labels["node"] = p_node
+        samples.append(
+            {
+                "name": "keystone_systest_phase_duration_seconds",
+                "labels": labels,
+                "value": round(total_s, 4),
+                "timestamp_ms": ts_ms,
+            }
+        )
+
+    seen_suites: set[str] = set()
+    for suite in summary.get("suites", []):
+        suite_name = str(suite["suite"])
+        if suite_name in seen_suites:
+            raise ValueError(f"duplicate suite name in summary: {suite_name!r}")
+        seen_suites.add(suite_name)
+        samples.append(
+            {
+                "name": "keystone_systest_suite_passed",
+                "labels": {**base, "suite": suite_name},
+                "value": 1.0 if suite["passed"] else 0.0,
+                "timestamp_ms": ts_ms,
+            }
+        )
+        samples.append(
+            {
+                "name": "keystone_systest_suite_duration_seconds",
+                "labels": {**base, "suite": suite_name},
+                "value": float(suite["duration_seconds"]),
+                "timestamp_ms": ts_ms,
+            }
+        )
+
+    for node_name, boot in sorted(summary.get("guest_boot", {}).items()):
+        role = str(boot.get("role") or "unknown")
+        for stage, key in (
+            ("kernel", "kernel_seconds"),
+            ("initrd", "initrd_seconds"),
+            ("userspace", "userspace_seconds"),
+            ("total", "total_seconds"),
+        ):
+            if key in boot and boot[key] is not None:
+                samples.append(
+                    {
+                        "name": "keystone_systest_guest_boot_seconds",
+                        "labels": {**base, "role": role, "node": str(node_name), "stage": stage},
+                        "value": float(boot[key]),
+                        "timestamp_ms": ts_ms,
+                    }
+                )
+
+    resources = summary.get("resources") or {}
+    if resources.get("peak_rss_bytes") is not None:
+        samples.append(
+            {
+                "name": "keystone_systest_peak_memory_bytes",
+                "labels": {**base, "role": "driver"},
+                "value": float(resources["peak_rss_bytes"]),
+                "timestamp_ms": ts_ms,
+            }
+        )
+    if resources.get("cpu_seconds") is not None:
+        samples.append(
+            {
+                "name": "keystone_systest_cpu_seconds",
+                "labels": {**base, "role": "driver"},
+                "value": float(resources["cpu_seconds"]),
+                "timestamp_ms": ts_ms,
+            }
+        )
+    if resources.get("disk_used_bytes") is not None:
+        samples.append(
+            {
+                "name": "keystone_systest_disk_used_bytes",
+                "labels": {**base, "role": "fleet"},
+                "value": float(resources["disk_used_bytes"]),
+                "timestamp_ms": ts_ms,
+            }
+        )
+
+    for role, closure_bytes in sorted((resources.get("closure_bytes_by_role") or {}).items()):
+        samples.append(
+            {
+                "name": "keystone_systest_closure_bytes",
+                "labels": {
+                    "repo": summary["repo"],
+                    "scenario": summary["scenario"],
+                    "role": str(role),
+                },
+                "value": float(closure_bytes),
+                "timestamp_ms": ts_ms,
+            }
+        )
+
+    return samples
+
+
+def build_loki_push_payload(summary: dict[str, Any]) -> dict[str, Any]:
+    """Build a Loki /loki/api/v1/push JSON payload with low-cardinality stream labels."""
+    ts_ns = str(int(summary["timestamp_unix"] * 1_000_000_000))
+    stream = {
+        "app": "keystone-systest",
+        "repo": summary["repo"],
+        "scenario": summary["scenario"],
+        "fidelity": summary["fidelity"],
+        "source": summary["source"],
+        "trigger": summary["trigger"],
+        "status": "pass" if summary["passed"] else "fail",
+    }
+    line = json.dumps(summary, sort_keys=True, separators=(",", ":"))
+    return {"streams": [{"stream": stream, "values": [[ts_ns, line]]}]}
+
+
+def push_metrics(prom_url: str, summary: dict[str, Any], timeout: float = 15.0) -> None:
+    samples = build_metric_samples(summary)
+    pb = encode_prom_write_request(samples)
+    body = snappy_compress_literals(pb)
+    req = urllib.request.Request(
+        prom_url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/x-protobuf",
+            "Content-Encoding": "snappy",
+            "X-Prometheus-Remote-Write-Version": "0.1.0",
+            "User-Agent": "ks-systest/1",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout):
+            pass
+    except urllib.error.HTTPError as exc:
+        detail = exc.read(512).decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"Mimir HTTP {exc.code}: {detail}") from exc
+
+
+def push_logs(loki_url: str, summary: dict[str, Any], timeout: float = 15.0) -> None:
+    payload = build_loki_push_payload(summary)
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    req = urllib.request.Request(
+        loki_url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "ks-systest/1",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout):
+            pass
+    except urllib.error.HTTPError as exc:
+        detail = exc.read(512).decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"Loki HTTP {exc.code}: {detail}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Git / Nix / Driver execution
+# ---------------------------------------------------------------------------
+
+
+def _git_output(cwd: str, args: list[str]) -> str:
+    try:
+        res = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        return res.stdout.strip() if res.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _dir_allocated_bytes(path: Path) -> int:
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for fname in files:
+            try:
+                st = os.lstat(os.path.join(root, fname))
+                total += st.st_blocks * 512
+            except OSError:
+                pass
+    return total
+
+
+def _closure_bytes(store_path: str) -> int | None:
+    try:
+        res = subprocess.run(
+            ["nix", "path-info", "-S", "--json", store_path],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        if res.returncode != 0:
+            return None
+        parsed = json.loads(res.stdout)
+        if isinstance(parsed, dict):
+            entry = next(iter(parsed.values()), None)
+            if isinstance(entry, dict) and "closureSize" in entry:
+                return int(entry["closureSize"])
+        elif isinstance(parsed, list) and parsed:
+            if isinstance(parsed[0], dict) and "closureSize" in parsed[0]:
+                return int(parsed[0]["closureSize"])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def _detect_repo(flake_dir: str) -> str:
+    env_repo = os.environ.get("GITHUB_REPOSITORY") or os.environ.get("FORGEJO_REPOSITORY")
+    if env_repo:
+        return env_repo
+    remote = _git_output(flake_dir, ["remote", "get-url", "origin"])
+    if remote:
+        cleaned = remote.rstrip("/")
+        if cleaned.endswith(".git"):
+            cleaned = cleaned[:-4]
+        parts = cleaned.replace(":", "/").split("/")
+        if len(parts) >= 2:
+            return f"{parts[-2]}/{parts[-1]}"
+    return "ks.systems/os"
+
+
+def publish_telemetry(
+    summary: dict[str, Any],
+    prom_url: str | None,
+    loki_url: str | None,
+    strict: bool = False,
+) -> int:
+    if summary.get("dry_run"):
+        print(
+            "ks-systest: refusing to publish dry-run summary (no VMs were executed)",
+            file=sys.stderr,
+        )
+        return 0
+    if os.environ.get("KS_TELEMETRY", "1") == "0":
+        return 0
+    rc = 0
+    if prom_url:
+        try:
+            push_metrics(prom_url, summary)
+            print(f"ks-systest: pushed metrics to {redact_url(prom_url)}", file=sys.stderr)
+        except Exception as exc:
+            print(f"ks-systest warning: Mimir push failed: {exc}", file=sys.stderr)
+            if strict:
+                rc = 1
+    if loki_url:
+        try:
+            push_logs(loki_url, summary)
+            print(f"ks-systest: pushed structured log to {redact_url(loki_url)}", file=sys.stderr)
+        except Exception as exc:
+            print(f"ks-systest warning: Loki push failed: {exc}", file=sys.stderr)
+            if strict:
+                rc = 1
+    return rc
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    t_total_start = time.monotonic()
+    flake_ref = args.flake
+    scenario = args.scenario
+
+    flake_dir = os.path.abspath(flake_ref) if os.path.isdir(flake_ref) else os.getcwd()
+    repo = args.repo or _detect_repo(flake_dir)
+    commit_sha = _git_output(flake_dir, ["rev-parse", "--short=12", "HEAD"]) or "unknown"
+    git_ref = _git_output(flake_dir, ["rev-parse", "--abbrev-ref", "HEAD"]) or "unknown"
+
+    run_id = (
+        os.environ.get("FORGEJO_RUN_ID")
+        or os.environ.get("GITHUB_RUN_ID")
+        or f"local-{int(time.time())}-{os.getpid()}"
+    )
+
+    summary: dict[str, Any] = {
+        "schema_version": 1,
+        "run_id": run_id,
+        "timestamp_unix": time.time(),
+        "repo": repo,
+        "commit_sha": commit_sha,
+        "ref": git_ref,
+        "scenario": scenario,
+        "fidelity": args.fidelity or "fast",
+        "source": args.source,
+        "trigger": args.trigger,
+        "runner_class": args.runner_class,
+        "dry_run": bool(args.dry_run),
+        "passed": False,
+        "error": None,
+        "phases": [],
+        "suites": [],
+        "guest_boot": {},
+        "resources": {},
+    }
+
+    attr_prefix = f"vmTests.{scenario}"
+    exit_code = 1
+
+    # 1. Eval manifest (best-effort; legacy vmTests may not define `manifest`).
+    t_eval = time.monotonic()
+    eval_res = subprocess.run(
+        ["nix", "eval", "--json", f"{flake_ref}#{attr_prefix}.manifest"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    eval_dur = round(time.monotonic() - t_eval, 4)
+    if eval_res.returncode == 0:
+        try:
+            manifest = json.loads(eval_res.stdout)
+            if args.fidelity is None and manifest.get("fidelity"):
+                summary["fidelity"] = manifest["fidelity"]
+        except json.JSONDecodeError:
+            pass
+    summary["phases"].append(
+        {
+            "phase": "eval",
+            "role": "fleet",
+            "duration_seconds": eval_dur,
+            "status": "pass" if eval_res.returncode == 0 else "skip",
+        }
+    )
+
+    # 2. Build driver.
+    t_build = time.monotonic()
+    build_cmd = [
+        "nix",
+        "build",
+        "--no-link",
+        "--print-out-paths",
+        f"{flake_ref}#{attr_prefix}.driver",
+    ]
+    build_res = subprocess.run(build_cmd, capture_output=True, text=True, check=False)
+    build_dur = round(time.monotonic() - t_build, 4)
+    summary["phases"].append(
+        {
+            "phase": "build",
+            "role": "fleet",
+            "duration_seconds": build_dur,
+            "status": "pass" if build_res.returncode == 0 else "fail",
+        }
+    )
+
+    out_lines = [line for line in build_res.stdout.strip().splitlines() if line]
+    if build_res.returncode != 0 or not out_lines:
+        summary["error"] = f"driver_build_failed_rc_{build_res.returncode}"
+        sys.stderr.write(build_res.stderr)
+    else:
+        driver_path = out_lines[-1]
+        driver_closure = _closure_bytes(driver_path)
+        if driver_closure is not None:
+            summary["resources"]["closure_bytes_by_role"] = {"fleet": driver_closure}
+
+        if args.dry_run:
+            summary["passed"] = True
+            exit_code = 0
+        else:
+            # 3. Execute driver outside the Nix sandbox with isolated XDG_RUNTIME_DIR / TMPDIR
+            # (short prefix keeps QEMU/virtiofsd Unix socket paths well below 108 chars).
+            workdir = Path(tempfile.mkdtemp(prefix="ks-"))
+            telemetry_file = workdir / "driver-telemetry.json"
+            driver_bin = os.path.join(driver_path, "bin", "nixos-test-driver")
+            env = os.environ.copy()
+            env["KS_SYSTEST_TELEMETRY_OUT"] = str(telemetry_file)
+            env["XDG_RUNTIME_DIR"] = str(workdir)
+            env["TMPDIR"] = str(workdir)
+
+            t_driver = time.monotonic()
+            try:
+                proc = subprocess.Popen(
+                    [driver_bin, "--keep-machine-state"],
+                    cwd=str(workdir),
+                    env=env,
+                )
+                _pid, status, rusage = os.wait4(proc.pid, 0)
+                if os.WIFEXITED(status):
+                    exit_code = os.WEXITSTATUS(status)
+                elif os.WIFSIGNALED(status):
+                    exit_code = 128 + os.WTERMSIG(status)
+                else:
+                    exit_code = 1
+                summary["resources"]["cpu_seconds"] = round(
+                    rusage.ru_utime + rusage.ru_stime, 4
+                )
+                # Linux ru_maxrss is in KiB (driver process peak RSS).
+                summary["resources"]["peak_rss_bytes"] = int(rusage.ru_maxrss) * 1024
+            except OSError as exc:
+                exit_code = 1
+                summary["error"] = f"driver_launch_error:{type(exc).__name__}"
+            finally:
+                driver_dur = round(time.monotonic() - t_driver, 4)
+                try:
+                    summary["resources"]["disk_used_bytes"] = _dir_allocated_bytes(workdir)
+                    summary["phases"].append(
+                        {
+                            "phase": "driver",
+                            "role": "fleet",
+                            "duration_seconds": driver_dur,
+                            "status": "pass" if exit_code == 0 else "fail",
+                        }
+                    )
+                    if telemetry_file.is_file():
+                        inner = json.loads(telemetry_file.read_text(encoding="utf-8"))
+                        if isinstance(inner, dict):
+                            summary["phases"].extend(inner.get("phases") or [])
+                            summary["suites"] = inner.get("suites") or []
+                            summary["guest_boot"] = inner.get("guest_boot") or {}
+                            if inner.get("error"):
+                                summary["error"] = str(inner["error"])
+                except (OSError, json.JSONDecodeError, TypeError) as exc:
+                    if not summary["error"]:
+                        summary["error"] = f"telemetry_read_error:{type(exc).__name__}"
+                finally:
+                    if not args.keep_workdir:
+                        shutil.rmtree(workdir, ignore_errors=True)
+
+            summary["passed"] = exit_code == 0
+            if exit_code != 0 and not summary["error"]:
+                summary["error"] = f"driver_exit_{exit_code}"
+
+    total_dur = round(time.monotonic() - t_total_start, 4)
+    summary["total_duration_seconds"] = total_dur
+    summary["timestamp_unix"] = time.time()
+    summary["phases"].append(
+        {
+            "phase": "total",
+            "role": "fleet",
+            "duration_seconds": total_dur,
+            "status": "pass" if summary["passed"] else "fail",
+        }
+    )
+
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    status_str = "DRY-RUN" if args.dry_run and summary["passed"] else ("PASS" if summary["passed"] else "FAIL")
+    print(
+        f"\nks-systest [{status_str}] scenario={scenario} total={total_dur:.1f}s "
+        f"eval={eval_dur:.1f}s build={build_dur:.1f}s suites={len(summary['suites'])}",
+        file=sys.stderr,
+    )
+    for suite in summary["suites"]:
+        mark = "OK" if suite["passed"] else "FAIL"
+        print(
+            f"  suite {suite['suite']:<16} {mark:<4} {suite['duration_seconds']:.1f}s",
+            file=sys.stderr,
+        )
+
+    # Dry runs never publish to Mimir/Loki (they do not execute VMs).
+    if args.dry_run:
+        return exit_code
+
+    prom_url = args.prom_url if args.prom_url is not None else os.environ.get("KS_TEST_PROM_URL")
+    loki_url = args.loki_url if args.loki_url is not None else os.environ.get("KS_TEST_LOKI_URL")
+    pub_rc = publish_telemetry(summary, prom_url, loki_url, strict=args.strict_telemetry)
+    return exit_code if exit_code != 0 else pub_rc
+
+
+def cmd_push(args: argparse.Namespace) -> int:
+    summary = json.loads(Path(args.summary).read_text(encoding="utf-8"))
+    if summary.get("dry_run"):
+        print(
+            "ks-systest: refusing to push dry-run summary (no VMs were executed)",
+            file=sys.stderr,
+        )
+        return 1
+    prom_url = args.prom_url if args.prom_url is not None else os.environ.get("KS_TEST_PROM_URL")
+    loki_url = args.loki_url if args.loki_url is not None else os.environ.get("KS_TEST_LOKI_URL")
+    if not prom_url and not loki_url:
+        print(
+            "ks-systest: set KS_TEST_PROM_URL and/or KS_TEST_LOKI_URL (or pass --prom-url/--loki-url)",
+            file=sys.stderr,
+        )
+        return 1
+    return publish_telemetry(summary, prom_url, loki_url, strict=True)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ks-systest",
+        description="Run Keystone NixOS system tests outside the sandbox and publish telemetry.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run_p = sub.add_parser("run", help="Build and execute a vmTests.<scenario>.driver")
+    run_p.add_argument("scenario", help="Scenario name under vmTests.<scenario>")
+    run_p.add_argument("--flake", default=".", help="Flake path or URI (default: .)")
+    run_p.add_argument("--repo", default=None, help="Repository label (default: auto-detected)")
+    run_p.add_argument("--fidelity", default=None, help="Override fidelity label (default: from manifest or 'fast')")
+    run_p.add_argument(
+        "--source",
+        default="ci" if os.environ.get("CI") else "local",
+        choices=["ci", "local"],
+        help="Execution source label",
+    )
+    run_p.add_argument(
+        "--trigger",
+        default="manual",
+        choices=["pr", "main", "nightly", "manual"],
+        help="Trigger label",
+    )
+    run_p.add_argument("--runner-class", default="dev", help="Runner class label (e.g. workstation, ocean-kata)")
+    run_p.add_argument("--out", default=None, help="Write JSON run summary to this file")
+    run_p.add_argument("--prom-url", default=None, help="Override KS_TEST_PROM_URL")
+    run_p.add_argument("--loki-url", default=None, help="Override KS_TEST_LOKI_URL")
+    run_p.add_argument("--dry-run", action="store_true", help="Eval and build driver without booting VMs (skips telemetry push)")
+    run_p.add_argument("--keep-workdir", action="store_true", help="Keep temporary VM state directory")
+    run_p.add_argument("--strict-telemetry", action="store_true", help="Fail if telemetry push fails")
+    run_p.set_defaults(func=cmd_run)
+
+    push_p = sub.add_parser("push", help="Push a saved run-summary.json to Mimir/Loki")
+    push_p.add_argument("summary", help="Path to run-summary.json")
+    push_p.add_argument("--prom-url", default=None, help="Override KS_TEST_PROM_URL")
+    push_p.add_argument("--loki-url", default=None, help="Override KS_TEST_LOKI_URL")
+    push_p.set_defaults(func=cmd_push)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

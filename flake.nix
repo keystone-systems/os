@@ -154,6 +154,10 @@
       fleetPkgs = nixpkgs.legacyPackages.${fleetSystem};
       mkFleet = import ./lib/mk-fleet.nix { inherit nixpkgs; };
       mkTwin = import ./lib/mk-twin.nix { lib = nixpkgs.lib; };
+      mkFleetTwin = import ./lib/mk-fleet-twin.nix {
+        lib = nixpkgs.lib;
+        inherit mkTwin;
+      };
       exampleFleet = mkFleet {
         hostsDir = ./examples/hosts;
         baseModules = [ disko.nixosModules.disko ];
@@ -190,6 +194,10 @@
             self = self;
           };
           twin = import ./tests/module/twin.nix {
+            inherit pkgs lib;
+            self = self;
+          };
+          fleetTwin = import ./tests/module/fleet-twin.nix {
             inherit pkgs lib;
             self = self;
           };
@@ -403,6 +411,11 @@
           polkit-keystone-approve-cache = polkitKeystoneApproveCache;
           polkit-update-session-inhibit = polkitUpdateSessionInhibit;
           twin = twin;
+          fleet-twin = fleetTwin;
+          ks-systest = pkgs.runCommand "ks-systest-tests" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+            python3 ${./tests/module/test-ks-systest.py} ${./bin/ks-systest} ${./dashboards/keystone-dashboard-systest.yaml}
+            touch "$out"
+          '';
           alloy-graceful-shutdown = alloyGracefulShutdown;
           theme-hook-transaction = themeHookTransaction;
           ks-hardware-key-register = ksHardwareKeyRegister;
@@ -436,7 +449,7 @@
       formatter.x86_64-linux = nixpkgs.legacyPackages.x86_64-linux.nixfmt;
 
       lib = templateLib // {
-        inherit mkFleet mkTwin;
+        inherit mkFleet mkTwin mkFleetTwin;
         mkInstalledSystem =
           {
             approved,
@@ -799,6 +812,17 @@
               ;
             keystone-ha-tui-client = pkgs.callPackage ./packages/keystone-ha/tui { };
             hardware-key-audit = pkgs.callPackage ./packages/hardware-key-audit.nix { };
+            ks-systest = pkgs.writeShellApplication {
+              name = "ks-systest";
+              runtimeInputs = [
+                pkgs.python3
+                pkgs.git
+                pkgs.nix
+              ];
+              text = ''
+                exec python3 ${./bin/ks-systest} "$@"
+              '';
+            };
             ks-fleet = pkgs.writeShellApplication {
               name = "ks-fleet";
               runtimeInputs = [

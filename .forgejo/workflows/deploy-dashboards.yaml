@@ -1,0 +1,85 @@
+name: Deploy Grafana Dashboards
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "dashboards/**"
+      - ".forgejo/workflows/deploy-dashboards.yaml"
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    if: forgejo.ref == 'refs/heads/main'
+    enable-openid-connect: true
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-slim' }}
+    timeout-minutes: 5
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          github-server-url: https://git.ncrmro.com
+          persist-credentials: false
+
+      - name: Apply Keystone Grafana dashboard ConfigMaps via Forgejo OIDC
+        env:
+          K8S_API_SERVER: ${{ vars.K8S_API_SERVER }}
+          K8S_CA_CERT: ${{ vars.K8S_CA_CERT }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          if [ -z "${K8S_API_SERVER}" ] || [ -z "${K8S_CA_CERT}" ]; then
+            echo "K8S_API_SERVER or K8S_CA_CERT repository/org variable unset; skipping dashboard deploy."
+            exit 0
+          fi
+
+          : "${ACTIONS_ID_TOKEN_REQUEST_URL:?Forgejo Actions OIDC request URL is unavailable}"
+          : "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:?Forgejo Actions OIDC request token is unavailable}"
+
+          set +x
+          OIDC_TOKEN="$(
+            curl --fail --silent --show-error \
+              --header "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=kubernetes-ocean-grafana-dashboards" |
+              python3 -c 'import json, sys; v = json.load(sys.stdin)["value"]; assert isinstance(v, str) and v; sys.stdout.write(v)'
+          )"
+
+          WORKDIR="$(mktemp -d)"
+          trap 'rm -rf -- "${WORKDIR}"' EXIT
+
+          export OIDC_TOKEN
+          python3 - "${WORKDIR}/ca.crt" "${WORKDIR}/kubeconfig" <<'PY'
+          import json, os, sys
+          ca_path, kc_path = sys.argv[1], sys.argv[2]
+          with open(ca_path, "w", encoding="utf-8") as fh:
+              fh.write(os.environ["K8S_CA_CERT"].strip() + "\n")
+          kubeconfig = {
+              "apiVersion": "v1",
+              "kind": "Config",
+              "clusters": [{
+                  "name": "target",
+                  "cluster": {
+                      "server": os.environ["K8S_API_SERVER"],
+                      "certificate-authority": ca_path,
+                  },
+              }],
+              "users": [{
+                  "name": "oidc",
+                  "user": {"token": os.environ["OIDC_TOKEN"]},
+              }],
+              "contexts": [{
+                  "name": "target",
+                  "context": {"cluster": "target", "user": "oidc", "namespace": "monitoring"},
+              }],
+              "current-context": "target",
+          }
+          with open(kc_path, "w", encoding="utf-8") as fh:
+              json.dump(kubeconfig, fh)
+          PY
+
+          export KUBECONFIG="${WORKDIR}/kubeconfig"
+          if command -v kubectl >/dev/null 2>&1; then
+            kubectl apply -n monitoring -f dashboards/
+          else
+            nix shell --inputs-from . nixpkgs#kubectl --command kubectl apply -n monitoring -f dashboards/
+          fi

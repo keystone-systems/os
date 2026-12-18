@@ -1,0 +1,263 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: keystone-dashboard-systest
+  namespace: monitoring
+  labels:
+    grafana_dashboard: "1"
+  annotations:
+    grafana_folder: /tmp/dashboards/keystone/systest
+data:
+  keystone-dashboard-systest.json: |
+    {
+      "uid": "keystone-systest",
+      "title": "Keystone · System Tests",
+      "schemaVersion": 39,
+      "version": 1,
+      "tags": ["keystone", "systest", "digital-twin"],
+      "refresh": "1m",
+      "time": { "from": "now-30d", "to": "now" },
+      "templating": {
+        "list": [
+          {
+            "type": "query",
+            "name": "repo",
+            "label": "Repository",
+            "datasource": { "type": "prometheus", "uid": "prometheus" },
+            "query": "label_values(keystone_systest_run_passed, repo)",
+            "refresh": 1,
+            "includeAll": true,
+            "allValue": ".*",
+            "current": { "text": "All", "value": "$__all" }
+          },
+          {
+            "type": "query",
+            "name": "scenario",
+            "label": "Scenario",
+            "datasource": { "type": "prometheus", "uid": "prometheus" },
+            "query": "label_values(keystone_systest_run_passed{repo=~\"$repo\"}, scenario)",
+            "refresh": 1,
+            "includeAll": true,
+            "allValue": ".*",
+            "current": { "text": "All", "value": "$__all" }
+          },
+          {
+            "type": "query",
+            "name": "source",
+            "label": "Source",
+            "datasource": { "type": "prometheus", "uid": "prometheus" },
+            "query": "label_values(keystone_systest_run_passed{repo=~\"$repo\"}, source)",
+            "refresh": 1,
+            "includeAll": true,
+            "allValue": ".*",
+            "current": { "text": "All", "value": "$__all" }
+          }
+        ]
+      },
+      "panels": [
+        {
+          "id": 1,
+          "title": "7d Pass Rate by Scenario",
+          "type": "stat",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "x": 0, "y": 0, "w": 12, "h": 5 },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "min": 0,
+              "max": 1,
+              "noValue": "Unavailable",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "red", "value": null },
+                  { "color": "orange", "value": 0.85 },
+                  { "color": "green", "value": 0.95 }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "instant": true,
+              "expr": "sum by(scenario) (sum_over_time(keystone_systest_run_passed{repo=~\"$repo\",scenario=~\"$scenario\",source=~\"$source\"}[7d])) / sum by(scenario) (count_over_time(keystone_systest_run_passed{repo=~\"$repo\",scenario=~\"$scenario\",source=~\"$source\"}[7d]))",
+              "legendFormat": "{{scenario}}"
+            }
+          ],
+          "options": {
+            "colorMode": "value",
+            "graphMode": "none",
+            "reduceOptions": { "calcs": ["lastNotNull"] }
+          }
+        },
+        {
+          "id": 2,
+          "title": "Latest Total Duration by Scenario",
+          "type": "stat",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "x": 12, "y": 0, "w": 12, "h": 5 },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "noValue": "Unavailable",
+              "color": { "mode": "palette-classic" }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "instant": true,
+              "expr": "max by(scenario) (last_over_time(keystone_systest_phase_duration_seconds{repo=~\"$repo\",scenario=~\"$scenario\",source=~\"$source\",phase=\"total\"}[30d]))",
+              "legendFormat": "{{scenario}}"
+            }
+          ],
+          "options": {
+            "colorMode": "value",
+            "graphMode": "none",
+            "reduceOptions": { "calcs": ["lastNotNull"] }
+          }
+        },
+        {
+          "id": 3,
+          "title": "Total Run Duration Trend (s)",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "x": 0, "y": 5, "w": 12, "h": 8 },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "min": 0,
+              "noValue": "Unavailable",
+              "custom": { "drawStyle": "line", "showPoints": "always", "spanNulls": true }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "max by(scenario, runner_class) (last_over_time(keystone_systest_phase_duration_seconds{repo=~\"$repo\",scenario=~\"$scenario\",source=~\"$source\",phase=\"total\"}[$__interval]))",
+              "legendFormat": "{{scenario}} ({{runner_class}})"
+            }
+          ]
+        },
+        {
+          "id": 4,
+          "title": "Phase Latency Breakdown (s)",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "x": 12, "y": 5, "w": 12, "h": 8 },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "min": 0,
+              "noValue": "Unavailable",
+              "custom": {
+                "drawStyle": "bars",
+                "stacking": { "mode": "normal", "group": "A" },
+                "fillOpacity": 75
+              }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "max by(phase) (last_over_time(keystone_systest_phase_duration_seconds{repo=~\"$repo\",scenario=~\"$scenario\",source=~\"$source\",role=\"fleet\",phase!~\"total|driver\"}[$__interval]))",
+              "legendFormat": "{{phase}}"
+            }
+          ]
+        },
+        {
+          "id": 5,
+          "title": "Guest Boot Breakdown (systemd-analyze)",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "x": 0, "y": 13, "w": 12, "h": 7 },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "min": 0,
+              "noValue": "Unavailable",
+              "custom": { "drawStyle": "line", "showPoints": "always", "spanNulls": true }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "max by(role, stage) (last_over_time(keystone_systest_guest_boot_seconds{repo=~\"$repo\",scenario=~\"$scenario\",source=~\"$source\",stage!=\"total\"}[$__interval]))",
+              "legendFormat": "{{role}} · {{stage}}"
+            }
+          ]
+        },
+        {
+          "id": 6,
+          "title": "Closure Size & Driver Peak RSS",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "x": 12, "y": 13, "w": 12, "h": 7 },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "bytes",
+              "min": 0,
+              "noValue": "Unavailable",
+              "custom": { "drawStyle": "line", "showPoints": "always", "spanNulls": true }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "max by(role) (last_over_time(keystone_systest_closure_bytes{repo=~\"$repo\",scenario=~\"$scenario\"}[$__interval]))",
+              "legendFormat": "closure · {{role}}"
+            },
+            {
+              "refId": "B",
+              "expr": "max by(scenario) (last_over_time(keystone_systest_peak_memory_bytes{repo=~\"$repo\",scenario=~\"$scenario\",source=~\"$source\"}[$__interval]))",
+              "legendFormat": "driver RSS · {{scenario}}"
+            }
+          ]
+        },
+        {
+          "id": 7,
+          "title": "Suite Pass Rate (7d)",
+          "type": "table",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "x": 0, "y": 20, "w": 10, "h": 8 },
+          "fieldConfig": {
+            "defaults": { "unit": "percentunit", "noValue": "Unavailable" },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "format": "table",
+              "instant": true,
+              "expr": "sum by(scenario, suite) (sum_over_time(keystone_systest_suite_passed{repo=~\"$repo\",scenario=~\"$scenario\",source=~\"$source\"}[7d])) / sum by(scenario, suite) (count_over_time(keystone_systest_suite_passed{repo=~\"$repo\",scenario=~\"$scenario\",source=~\"$source\"}[7d]))"
+            }
+          ]
+        },
+        {
+          "id": 8,
+          "title": "Recent System Test Runs & Slow Units (Loki)",
+          "type": "logs",
+          "datasource": { "type": "loki", "uid": "loki" },
+          "gridPos": { "x": 10, "y": 20, "w": 14, "h": 8 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "{app=\"keystone-systest\",repo=~\"$repo\",scenario=~\"$scenario\",source=~\"$source\"}"
+            }
+          ],
+          "options": {
+            "showTime": true,
+            "prettifyLogMessage": true,
+            "enableLogDetails": true,
+            "sortOrder": "Descending"
+          }
+        }
+      ]
+    }
