@@ -30,13 +30,13 @@ with lib;
 let
   cfg = config.keystone.os;
   suspendThenHibernateActive = cfg.power.suspendThenHibernate.enable && cfg.hostKind == "laptop";
+  consoleSleepActive = cfg.power.consoleSleep.enable;
+  consoleBlankMinutes = min 60 (max 1 ((cfg.power.consoleSleep.blankSeconds + 59) / 60));
 
   kernelZfs = import ../../lib/kernel-zfs.nix { inherit pkgs; };
 
-  # Look up the current host in the registry to access per-host metadata (e.g. baremetal).
-  currentHost = findFirst (h: h.hostname == config.networking.hostName) null (
-    attrValues config.keystone.hosts
-  );
+  # Resolved registry metadata for this host (role, kind, baremetal, etc.).
+  currentHost = config.keystone.currentHost;
   isBaremetal = currentHost != null && currentHost.baremetal;
 
   binaryCache = import ../../lib/binary-caches.nix { inherit lib; };
@@ -307,8 +307,9 @@ in
         "workstation"
         "server"
       ];
-      default = "workstation";
-      description = "Host hardware class for OS power and hardware policies.";
+      default = if currentHost != null then currentHost.kind else "workstation";
+      defaultText = literalExpression ''if config.keystone.currentHost != null then config.keystone.currentHost.kind else "workstation"'';
+      description = "Host hardware class for OS power and hardware policies. Defaults from keystone.hosts.<this-host>.kind when registered.";
     };
 
     power.suspendThenHibernate = {
@@ -317,6 +318,25 @@ in
         type = types.str;
         default = "2h";
         description = "Time between suspend and hibernate.";
+      };
+    };
+
+    power.consoleSleep = {
+      enable = mkOption {
+        type = types.bool;
+        default = cfg.hostKind == "server";
+        defaultText = literalExpression ''config.keystone.os.hostKind == "server"'';
+        description = "Blank and DPMS-powerdown the Linux virtual console on idle so attached monitors and KVMs can sleep.";
+      };
+      blankSeconds = mkOption {
+        type = types.ints.positive;
+        default = 60;
+        description = "Seconds of VT inactivity before the kernel blanks the console (`consoleblank=`).";
+      };
+      powerdownMinutes = mkOption {
+        type = types.ints.between 1 60;
+        default = 1;
+        description = "Minutes after blanking before `setterm --powersave powerdown` drops DPMS sync on `/dev/tty1`.";
       };
     };
 
@@ -798,6 +818,32 @@ in
 
     environment.etc."keystone/suspend-then-hibernate" = mkIf suspendThenHibernateActive {
       text = "enabled\n";
+    };
+
+    boot.kernelParams = mkIf consoleSleepActive [
+      "consoleblank=${toString cfg.power.consoleSleep.blankSeconds}"
+    ];
+
+    # Keep routine kernel warnings in journald so printk does not repeatedly
+    # unblank tty1 and wake attached monitors on idle servers.
+    boot.consoleLogLevel = mkIf consoleSleepActive (mkDefault 3);
+
+    systemd.services.keystone-console-dpms-sleep = mkIf consoleSleepActive {
+      description = "Configure VT console DPMS powerdown so attached monitors sleep";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "getty@tty1.service" ];
+      unitConfig.ConditionPathExists = "/dev/tty1";
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        Environment = "TERM=linux";
+        StandardInput = "tty";
+        StandardOutput = "tty";
+        TTYPath = "/dev/tty1";
+        # Prefix with '-' so headless VMs/VPSes without KMS/DRM DPMS support
+        # do not enter a degraded state when setterm's powersave ioctl is unsupported.
+        ExecStart = "-${pkgs.util-linux}/bin/setterm --blank ${toString consoleBlankMinutes} --powersave powerdown --powerdown ${toString cfg.power.consoleSleep.powerdownMinutes}";
+      };
     };
 
     # Default home-manager to back up clobbered files instead of

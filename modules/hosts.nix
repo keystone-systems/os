@@ -74,6 +74,16 @@ in
               ];
               description = "Tailscale network role for this host (mandatory).";
             };
+            kind = mkOption {
+              type = types.enum [
+                "laptop"
+                "workstation"
+                "server"
+              ];
+              default = if config.role == "server" then "server" else "workstation";
+              defaultText = literalExpression ''if config.role == "server" then "server" else "workstation"'';
+              description = "Hardware class for OS power, watchdog, console sleep, and timezone policies.";
+            };
             baremetal = mkOption {
               type = types.bool;
               default = true;
@@ -157,6 +167,21 @@ in
       Host identity and connection metadata for all NixOS hosts. Keys MUST match
       nixosConfigurations names in flake.nix. Consumed by the `ks` CLI (ks build, ks update).
     '';
+  };
+
+  options.keystone.currentHost = mkOption {
+    type = types.nullOr (types.attrsOf types.anything);
+    readOnly = true;
+    internal = true;
+    default =
+      let
+        currentHostname = config.networking.hostName;
+      in
+      if currentHostname == "nixos" then
+        null
+      else
+        findFirst (h: h.hostname == currentHostname) null (attrValues config.keystone.hosts);
+    description = "Resolved keystone.hosts entry matching config.networking.hostName, or null when unset or unmatched.";
   };
 
   # Populate /etc/ssh/ssh_known_hosts from hostPublicKey so inter-host SSH

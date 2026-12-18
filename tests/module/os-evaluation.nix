@@ -268,6 +268,64 @@ let
       touch $out
     '';
 
+  assertConsoleSleepPolicy =
+    name: extraModule: expectEnabled: expectedHostKind:
+    let
+      result = nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          self.nixosModules.operating-system
+          {
+            system.stateVersion = "25.05";
+            boot.loader.systemd-boot.enable = true;
+            keystone.os = {
+              enable = true;
+              storage.enable = false;
+              users.testuser = {
+                fullName = "Test User";
+                initialPassword = "testpass";
+                admin = true;
+              };
+            };
+            fileSystems."/" = {
+              device = lib.mkForce "/dev/vda1";
+              fsType = lib.mkForce "ext4";
+            };
+          }
+          extraModule
+        ];
+      };
+      hasKernelParam = builtins.elem "consoleblank=60" result.config.boot.kernelParams;
+      hasService = result.config.systemd.services ? keystone-console-dpms-sleep;
+      svc = result.config.systemd.services.keystone-console-dpms-sleep or { };
+      serviceValid =
+        !expectEnabled
+        || (
+          hasService
+          && (svc.serviceConfig.Environment or "") == "TERM=linux"
+          && (svc.serviceConfig.TTYPath or "") == "/dev/tty1"
+          && (svc.unitConfig.ConditionPathExists or "") == "/dev/tty1"
+          && lib.hasInfix "--powersave powerdown" (svc.serviceConfig.ExecStart or "")
+        );
+      logLevelValid = !expectEnabled || result.config.boot.consoleLogLevel == 3;
+      hostKindValid = result.config.keystone.os.hostKind == expectedHostKind;
+      valid =
+        hostKindValid
+        && result.config.keystone.os.power.consoleSleep.enable == expectEnabled
+        && hasKernelParam == expectEnabled
+        && hasService == expectEnabled
+        && serviceValid
+        && logLevelValid;
+    in
+    pkgs.runCommand "console-sleep-${name}" { } ''
+      ${lib.optionalString (!valid) ''
+        echo 'FAIL: ${name}: unexpected consoleSleep policy (expectEnabled=${lib.boolToString expectEnabled}, actual=${lib.boolToString result.config.keystone.os.power.consoleSleep.enable}, hasKernelParam=${lib.boolToString hasKernelParam}, hasService=${lib.boolToString hasService})' >&2
+        exit 1
+      ''}
+      echo "OK: ${name}: consoleSleep=${if expectEnabled then "enabled" else "disabled"}"
+      touch $out
+    '';
+
   assertLvmHibernateLayout =
     let
       result = (import "${pkgs.path}/nixos/lib/eval-config.nix") {
@@ -1200,6 +1258,40 @@ let
             };
           }
         ];
+
+    console-sleep-server = assertConsoleSleepPolicy "server" {
+      keystone.os.hostKind = "server";
+    } true "server";
+
+    console-sleep-server-role-auto = assertConsoleSleepPolicy "server-role-auto" {
+      networking.hostName = "ocean";
+      keystone.hosts.ocean = {
+        hostname = "ocean";
+        role = "server";
+      };
+    } true "server";
+
+    console-sleep-workstation = assertConsoleSleepPolicy "workstation" {
+      keystone.os.hostKind = "workstation";
+    } false "workstation";
+
+    console-sleep-laptop = assertConsoleSleepPolicy "laptop" {
+      keystone.os.hostKind = "laptop";
+    } false "laptop";
+
+    console-sleep-laptop-kind-from-hosts = assertConsoleSleepPolicy "laptop-kind-from-hosts" {
+      networking.hostName = "thinkpad";
+      keystone.hosts.thinkpad = {
+        hostname = "thinkpad";
+        role = "client";
+        kind = "laptop";
+      };
+    } false "laptop";
+
+    console-sleep-server-opt-out = assertConsoleSleepPolicy "server-opt-out" {
+      keystone.os.hostKind = "server";
+      keystone.os.power.consoleSleep.enable = false;
+    } false "server";
   };
 in
 pkgs.runCommand "test-os-evaluation"
