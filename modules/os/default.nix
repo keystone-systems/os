@@ -243,6 +243,7 @@ in
     ./hardware-key.nix
     ./privileged-approval.nix
     ./remote-administration.nix
+    ./fleet-activation.nix
     ./uhk.nix
     ./remote-unlock.nix
     ./users.nix

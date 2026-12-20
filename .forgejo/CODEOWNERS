@@ -1,0 +1,3 @@
+.* @ks.systems/engineering
+^(CODEOWNERS|docs/CODEOWNERS|\.gitea/.*|\.forgejo/.*|\.github/.*|AGENTS\.md|CLAUDE\.md|\.agents/.*|flake\.(nix|lock))$ @ncrmro
+^modules/os/(default\.nix|ssh\.nix|remote-administration\.nix|fleet-activation\.nix|scripts/.*)$ @ncrmro
