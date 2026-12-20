@@ -67,6 +67,8 @@ in
         message = "Fleet activation requires a verifier key and host identity.";
       }
       {
+        # Deferred (ks.systems/os#158): assert trustedPublicKeys is disjoint from
+        # nix.settings.trusted-public-keys once the VM test uses distinct keys.
         assertion = cfg.trustedPublicKeys != [ ];
         message = "Fleet activation requires at least one dedicated trustedPublicKeys entry.";
       }

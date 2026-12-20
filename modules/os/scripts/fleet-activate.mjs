@@ -1,18 +1,32 @@
 // Only the root-owned wrapper can start this program via sudo, with fixed args.
 import { strict as check } from 'node:assert';
 import { verify } from 'node:crypto';
-import { readFileSync, writeFileSync, realpathSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 const systemPath = /^\/nix\/store\/[a-z0-9]{32}-nixos-system-[\w.+-]+$/;
 
-function resolveStaged(resolve = realpathSync) {
+export function resolveStaged(resolve = realpathSync, lstat = lstatSync) {
+  const profile = '/nix/var/nix/profiles/system';
   try {
-    return resolve('/nix/var/nix/profiles/system');
+    lstat(profile);
   } catch (err) {
     if (err?.code === 'ENOENT') return resolve('/run/current-system');
     throw err;
+  }
+  // Profile exists (including a dangling symlink): require it to resolve cleanly.
+  return resolve(profile);
+}
+
+function verifyCurrentState(mode, previous, staged, resolve = realpathSync, lstat = lstatSync) {
+  check.equal(resolve('/run/current-system'), previous);
+  const currentStaged = resolveStaged(resolve, lstat);
+  if (mode === 'boot') {
+    check.equal(currentStaged, staged);
+  } else {
+    // Reject switching over an independently staged pending generation.
+    check.equal(currentStaged, previous);
   }
 }
 
@@ -42,15 +56,17 @@ export function ticket(input, name, mode, key, now) {
   return target;
 }
 
-const run = (file, ...args) =>
+const runWithTimeout = (timeout, file, ...args) =>
   execFileSync(file, args, {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'inherit'],
+    timeout,
   });
+const run = (file, ...args) => runWithTimeout(120_000, file, ...args);
 const failed = () =>
-  JSON.parse(run('systemctl', 'list-units', '--failed', '--output=json')).map(
-    (u) => u.unit,
-  );
+  JSON.parse(
+    runWithTimeout(15_000, 'systemctl', 'list-units', '--failed', '--output=json'),
+  ).map((u) => u.unit);
 
 // Run activation and its postconditions in one transient system service.
 // Losing the SSH client must not interrupt verification.
@@ -64,13 +80,13 @@ export function activate(
   resolve = realpathSync,
   failures = failed,
   now = () => Math.floor(Date.now() / 1000),
+  lstat = lstatSync,
 ) {
+  // Deferred (ks.systems/os#158): revisit ticket TTL vs cold multi-GB verify duration.
   check(Number.isSafeInteger(expires) && now() <= expires);
-  check.equal(resolve('/run/current-system'), previous);
-  if (mode === 'boot') {
-    check.equal(resolveStaged(resolve), staged);
-  }
+  verifyCurrentState(mode, previous, staged, resolve, lstat);
   const prior = new Set(mode === 'switch' ? failures() : []);
+  check(now() <= expires);
   exec(
     '/run/current-system/sw/bin/nixos-rebuild',
     mode,
@@ -94,6 +110,7 @@ export function activate(
 }
 
 export function claim(state, target) {
+  // Deferred (ks.systems/os#158): prune expired claim markers in stateDir.
   writeFileSync(state + '/' + target.sha + '-' + target.expires, '', {
     flag: 'wx',
     mode: 0o600,
@@ -104,10 +121,12 @@ if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
-  const [name, mode, key, state, cache, trustedKeys] = process.argv.slice(2);
-  if (name === '--worker' && process.argv.length === 8) {
-    activate(mode, key, state, cache, Number(trustedKeys));
-  } else {
+  const args = process.argv.slice(2);
+  if (args[0] === '--worker' && args.length === 6) {
+    const [, mode, path, previous, staged, expires] = args;
+    activate(mode, path, previous, staged, Number(expires));
+  } else if (args.length === 6 && args[0] !== '--worker') {
+    const [name, mode, key, state, cache, trustedKeys] = args;
     check(typeof trustedKeys === 'string' && trustedKeys.trim().length > 0);
     const target = ticket(
       readFileSync(0, 'utf8'),
@@ -117,27 +136,27 @@ if (
       Math.floor(Date.now() / 1000),
     );
     const path = target.closure;
-    check.equal(realpathSync('/run/current-system'), target.previous);
-    if (mode === 'boot') {
-      check.equal(resolveStaged(), target.staged);
-    }
-    run(
-      'nix',
-      'copy',
+    verifyCurrentState(mode, target.previous, target.staged);
+    // Explicitly clear secret-key-files and require-sigs so Nix cannot inherit host signing keys.
+    const nixTrustArgs = [
+      '--extra-experimental-features',
+      'nix-command',
+      '--option',
+      'require-sigs',
+      'true',
+      '--option',
+      'secret-key-files',
+      '',
       '--option',
       'trusted-public-keys',
       trustedKeys,
-      '--from',
-      cache,
-      path,
-    );
+    ];
+    run('nix', 'copy', ...nixTrustArgs, '--from', cache, path);
     run(
       'nix',
       'store',
       'verify',
-      '--option',
-      'trusted-public-keys',
-      trustedKeys,
+      ...nixTrustArgs,
       '--substituter',
       cache,
       '--recursive',
@@ -145,6 +164,7 @@ if (
       '1',
       path,
     );
+    check(Math.floor(Date.now() / 1000) <= target.expires);
     claim(state, target);
     run(
       'systemd-run',
@@ -163,5 +183,8 @@ if (
       String(target.expires),
     );
     console.log((mode === 'switch' ? 'active ' : 'staged ') + path);
+  } else {
+    console.error('invalid fleet-activate invocation');
+    process.exit(2);
   }
 }

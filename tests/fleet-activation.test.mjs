@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { ticket, activate } from '../modules/os/scripts/fleet-activate.mjs';
+import { ticket, activate, resolveStaged } from '../modules/os/scripts/fleet-activate.mjs';
 
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 const closure = '/nix/store/' + 'b'.repeat(32) + '-nixos-system-test';
@@ -70,6 +70,7 @@ test('boot verifies both current and staged profiles and worker expiry', () => {
     },
     () => assert.fail(),
     () => 1050,
+    () => ({}),
   );
   assert.throws(() =>
     activate(
@@ -82,10 +83,33 @@ test('boot verifies both current and staged profiles and worker expiry', () => {
       () => previous,
       () => [],
       () => 1001,
+      () => ({}),
     ),
   );
 });
-test('switch rejects drift, unexpected generation and newly failed units', () => {
+test('resolveStaged falls back only when profile is absent, not on dangling symlink', () => {
+  const enoent = Object.assign(new Error('missing'), { code: 'ENOENT' });
+  assert.equal(
+    resolveStaged(
+      (p) => (p === '/run/current-system' ? previous : assert.fail()),
+      () => {
+        throw enoent;
+      },
+    ),
+    previous,
+  );
+  assert.throws(
+    () =>
+      resolveStaged(
+        () => {
+          throw enoent;
+        },
+        () => ({}),
+      ),
+    { code: 'ENOENT' },
+  );
+});
+test('switch rejects drift, pending staged generation, unexpected generation and newly failed units', () => {
   function check(paths, after) {
     const snapshots = [['existing.service'], after];
     activate(
@@ -98,13 +122,15 @@ test('switch rejects drift, unexpected generation and newly failed units', () =>
       () => paths.shift(),
       () => snapshots.shift(),
       () => 1050,
+      () => ({}),
     );
   }
-  check([previous, closure], ['existing.service']);
-  assert.throws(() => check(['other', closure], []));
-  assert.throws(() => check([previous, 'other'], []));
+  check([previous, previous, closure], ['existing.service']);
+  assert.throws(() => check(['other', previous, closure], []));
+  assert.throws(() => check([previous, staged, closure], []));
+  assert.throws(() => check([previous, previous, 'other'], []));
   assert.throws(() =>
-    check([previous, closure], ['existing.service', 'new.service']),
+    check([previous, previous, closure], ['existing.service', 'new.service']),
   );
 });
 
