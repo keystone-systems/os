@@ -79,6 +79,11 @@ pkgs.testers.runNixOSTest {
     machine.fail(ssh + " 'touch /tmp/escape' </dev/null")
     machine.fail("test -e /tmp/escape")
     machine.succeed("nix store sign --recursive --key-file /tmp/keys/cache /run/current-system")
+    import json
+    before = json.loads(machine.succeed("printf '%s\n' '{\"op\":\"status\"}' | " + ssh + " status"))
+    system = machine.succeed("readlink -f /run/current-system").strip()
+    assert before["name"] == "machine" and before["mode"] == "${mode}", before
+    assert before["current"] == system and before["staged"] == system, before
     machine.succeed(r"""
       set -eu
       cd /tmp
@@ -98,6 +103,10 @@ pkgs.testers.runNixOSTest {
     result = machine.succeed(ssh + " activate </tmp/request", timeout=180)
     expected = "staged" if "${mode}" == "boot" else "active"
     assert result.startswith(expected + " /nix/store/"), result
+    candidate = result.strip().split(" ", 1)[1]
+    after = json.loads(machine.succeed("printf '%s\n' '{\"op\":\"status\"}' | " + ssh + " status"))
+    assert after["staged"] == candidate, after
+    assert (after["current"] == candidate) == ("${mode}" == "switch"), after
     machine.succeed("test -e /nix/var/nix/profiles/system/etc/fleet-vm-marker")
     if "${mode}" == "boot":
         machine.fail("test -e /etc/fleet-vm-marker")

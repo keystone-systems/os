@@ -19,6 +19,31 @@ export function resolveStaged(resolve = realpathSync, lstat = lstatSync) {
   return resolve(profile);
 }
 
+export function readStatus(name, mode, resolve = realpathSync, lstat = lstatSync) {
+  return {
+    name,
+    mode,
+    current: resolve('/run/current-system'),
+    staged: resolveStaged(resolve, lstat),
+  };
+}
+
+export function isStatusRequest(input) {
+  if (typeof input !== 'string' || Buffer.byteLength(input, 'utf8') > 128) return false;
+  try {
+    const parsed = JSON.parse(input);
+    return (
+      parsed !== null &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      Object.keys(parsed).length === 1 &&
+      parsed.op === 'status'
+    );
+  } catch {
+    return false;
+  }
+}
+
 function verifyCurrentState(mode, previous, staged, resolve = realpathSync, lstat = lstatSync) {
   check.equal(resolve('/run/current-system'), previous);
   const currentStaged = resolveStaged(resolve, lstat);
@@ -128,8 +153,13 @@ if (
   } else if (args.length === 6 && args[0] !== '--worker') {
     const [name, mode, key, state, cache, trustedKeys] = args;
     check(typeof trustedKeys === 'string' && trustedKeys.trim().length > 0);
+    const rawInput = readFileSync(0, 'utf8');
+    if (isStatusRequest(rawInput)) {
+      console.log(JSON.stringify(readStatus(name, mode)));
+      process.exit(0);
+    }
     const target = ticket(
-      readFileSync(0, 'utf8'),
+      rawInput,
       name,
       mode,
       readFileSync(key),

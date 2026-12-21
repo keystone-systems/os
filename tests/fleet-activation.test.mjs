@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { ticket, activate, resolveStaged } from '../modules/os/scripts/fleet-activate.mjs';
+import {
+  ticket,
+  activate,
+  resolveStaged,
+  readStatus,
+  isStatusRequest,
+} from '../modules/os/scripts/fleet-activate.mjs';
 
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 const closure = '/nix/store/' + 'b'.repeat(32) + '-nixos-system-test';
@@ -143,4 +149,20 @@ test('a signed ticket can be claimed only once', (t) => {
   const target = ticket(input({}), 'test', 'boot', publicKey, 1000);
   claim(state, target);
   assert.throws(() => claim(state, target), { code: 'EEXIST' });
+});
+
+test('read-only status query recognizes exact status payload and reports current/staged paths', () => {
+  assert.equal(isStatusRequest('{"op":"status"}'), true);
+  assert.equal(isStatusRequest('{"op":"status","extra":1}'), false);
+  assert.equal(isStatusRequest('{"payload":"x","signature":"y"}'), false);
+  assert.equal(isStatusRequest('not json'), false);
+  assert.deepEqual(
+    readStatus(
+      'ocean',
+      'switch',
+      (p) => (p === '/run/current-system' ? previous : staged),
+      () => ({}),
+    ),
+    { name: 'ocean', mode: 'switch', current: previous, staged },
+  );
 });
