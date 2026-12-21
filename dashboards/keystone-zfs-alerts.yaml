@@ -1,0 +1,206 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: keystone-zfs-alerts
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: keystone
+spec:
+  groups:
+    - name: zfs-backup-zrepl
+      rules:
+        # Deployments provide expected daemon and job series with target labels.
+        - alert: ZfsBackupScrapeDown
+          expr: |
+            zfs:backup_expected_zrepl_daemon
+            unless on (instance, daemon)
+              up{job="zrepl"} == 1
+          for: 15m
+          labels:
+            severity: critical
+          annotations:
+            summary: "zrepl on {{ $labels.instance }} {{ $labels.daemon }} metrics target is down"
+            description: "Prometheus cannot scrape the zrepl {{ $labels.daemon }} daemon metrics (down or absent); replication health is blind."
+        # Only reported while the daemon itself is scraped, so a down daemon
+        # raises ZfsBackupScrapeDown instead of one alert per job.
+        - alert: ZfsBackupJobMissing
+          expr: |
+            (
+              zfs:backup_expected_zrepl_job
+              unless on (instance, daemon, zrepl_job)
+                zrepl_replication_last_successful{job="zrepl"}
+            )
+            and on (instance, daemon)
+              up{job="zrepl"} == 1
+          for: 30m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Expected ZFS backup job missing: {{ $labels.zrepl_job }}"
+            description: "zrepl on {{ $labels.instance }} ({{ $labels.daemon }}) is not reporting metrics for expected pull job {{ $labels.zrepl_job }}."
+        - alert: ZfsBackupReplicationErrors
+          expr: |
+            zrepl_replication_filesystem_errors{job="zrepl"} > 0
+            and on (instance, daemon, zrepl_job) zfs:backup_expected_zrepl_job
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: "ZFS replication filesystem errors: {{ $labels.zrepl_job }}"
+            description: "zrepl on {{ $labels.instance }} job {{ $labels.zrepl_job }} ({{ $labels.daemon }}) reports {{ $value }} filesystem error(s)."
+        - alert: ZfsBackupReplicationErrors
+          expr: |
+            zrepl_replication_filesystem_errors{job="zrepl"} > 0
+            and on (instance, daemon, zrepl_job) zfs:backup_expected_zrepl_job
+          for: 6h
+          labels:
+            severity: critical
+          annotations:
+            summary: "ZFS replication filesystem errors: {{ $labels.zrepl_job }}"
+            description: "zrepl on {{ $labels.instance }} job {{ $labels.zrepl_job }} ({{ $labels.daemon }}) has reported {{ $value }} filesystem error(s) for over 6 hours."
+        # zrepl_replication_last_successful is 0 until the first success after
+        # a daemon restart; that case is ZfsBackupReplicationNeverSucceeded.
+        - alert: ZfsBackupReplicationStale
+          expr: |
+            (
+              time() - (zrepl_replication_last_successful{job="zrepl"} > 0)
+            ) > 6 * 3600
+            and on (instance, daemon, zrepl_job) zfs:backup_expected_zrepl_job
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ZFS backup replication stale: {{ $labels.zrepl_job }}"
+            description: "zrepl on {{ $labels.instance }} job {{ $labels.zrepl_job }} ({{ $labels.daemon }}) has not completed a successful replication in over 6 hours."
+        - alert: ZfsBackupReplicationStale
+          expr: |
+            (
+              time() - (zrepl_replication_last_successful{job="zrepl"} > 0)
+            ) > 24 * 3600
+            and on (instance, daemon, zrepl_job) zfs:backup_expected_zrepl_job
+          for: 30m
+          labels:
+            severity: critical
+          annotations:
+            summary: "ZFS backup replication stale: {{ $labels.zrepl_job }}"
+            description: "zrepl on {{ $labels.instance }} job {{ $labels.zrepl_job }} ({{ $labels.daemon }}) has not completed a successful replication in over 24 hours."
+        - alert: ZfsBackupReplicationNeverSucceeded
+          expr: |
+            zrepl_replication_last_successful{job="zrepl"} == 0
+            and on (instance, daemon, zrepl_job) zfs:backup_expected_zrepl_job
+          for: 4h
+          labels:
+            severity: warning
+          annotations:
+            summary: "ZFS backup job has not succeeded since daemon start: {{ $labels.zrepl_job }}"
+            description: "zrepl on {{ $labels.instance }} job {{ $labels.zrepl_job }} ({{ $labels.daemon }}) has reported zrepl_replication_last_successful == 0 for over 4 hours."
+        - alert: ZfsBackupReplicationNeverSucceeded
+          expr: |
+            zrepl_replication_last_successful{job="zrepl"} == 0
+            and on (instance, daemon, zrepl_job) zfs:backup_expected_zrepl_job
+          for: 6h
+          labels:
+            severity: critical
+          annotations:
+            summary: "ZFS backup job has not succeeded since daemon start: {{ $labels.zrepl_job }}"
+            description: "zrepl on {{ $labels.instance }} job {{ $labels.zrepl_job }} ({{ $labels.daemon }}) has reported zrepl_replication_last_successful == 0 for over 6 hours."
+    - name: zfs-backup-inventory
+      rules:
+        # Deployments provide expected inventory targets and replica datasets.
+        - record: zfs:backup_replica_latest_snapshot_timestamp_seconds
+          expr: |
+            max by (instance, dataset) (
+              label_replace(
+                zfs_dataset_creation_timestamp{type="snapshot",name=~".+@.+"},
+                "dataset", "$1", "name", "^([^@]+)@.*"
+              )
+            )
+        - alert: ZfsBackupInventoryMissing
+          expr: |
+            zfs:backup_expected_inventory_target
+            unless on (instance) zfs_backup_inventory_last_success_timestamp_seconds
+          for: 30m
+          labels:
+            severity: critical
+          annotations:
+            summary: "ZFS backup snapshot inventory metric is missing on {{ $labels.instance }}"
+            description: "zfs_backup_inventory_last_success_timestamp_seconds is absent on {{ $labels.instance }}; received backup snapshot freshness cannot be verified."
+        - alert: ZfsBackupInventoryStale
+          expr: time() - zfs_backup_inventory_last_success_timestamp_seconds > 1800
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ZFS backup snapshot inventory is stale on {{ $labels.instance }}"
+            description: "zfs-backup-inventory.service on {{ $labels.instance }} has not published a fresh snapshot inventory in {{ $value | humanizeDuration }} (expected every 5m)."
+        - alert: ZfsBackupInventoryStale
+          expr: time() - zfs_backup_inventory_last_success_timestamp_seconds > 6 * 3600
+          for: 30m
+          labels:
+            severity: critical
+          annotations:
+            summary: "ZFS backup snapshot inventory is stale on {{ $labels.instance }}"
+            description: "zfs-backup-inventory.service on {{ $labels.instance }} has not published a fresh snapshot inventory in {{ $value | humanizeDuration }}."
+        # The replica alerts below require a present, fresh (<=30m) inventory;
+        # otherwise ZfsBackupInventoryMissing/Stale fire once instead of one
+        # alert per expected dataset.
+        - alert: ZfsBackupReplicaMissing
+          expr: |
+            (
+              zfs:backup_expected_replica_dataset
+              unless on (instance, dataset) zfs:backup_replica_latest_snapshot_timestamp_seconds
+            )
+            and on (instance)
+              time() - zfs_backup_inventory_last_success_timestamp_seconds <= 1800
+          for: 30m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Expected ZFS backup replica snapshots missing: {{ $labels.dataset }}"
+            description: "No received snapshots exist in the backup inventory on {{ $labels.instance }} for {{ $labels.dataset }}."
+        - alert: ZfsBackupReplicaStale
+          expr: |
+            (
+              time() - zfs:backup_replica_latest_snapshot_timestamp_seconds > 6 * 3600
+              and on (instance, dataset) zfs:backup_expected_replica_dataset
+            )
+            and on (instance)
+              time() - zfs_backup_inventory_last_success_timestamp_seconds <= 1800
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Received ZFS backup snapshots stale: {{ $labels.dataset }}"
+            description: "Newest received snapshot under {{ $labels.dataset }} on {{ $labels.instance }} is {{ $value | humanizeDuration }} old (hourly replication expected)."
+        - alert: ZfsBackupReplicaStale
+          expr: |
+            (
+              time() - zfs:backup_replica_latest_snapshot_timestamp_seconds > 24 * 3600
+              and on (instance, dataset) zfs:backup_expected_replica_dataset
+            )
+            and on (instance)
+              time() - zfs_backup_inventory_last_success_timestamp_seconds <= 1800
+          for: 30m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Received ZFS backup snapshots stale: {{ $labels.dataset }}"
+            description: "Newest received snapshot under {{ $labels.dataset }} on {{ $labels.instance }} is {{ $value | humanizeDuration }} old."
+    - name: zfs-capacity
+      rules:
+        - alert: ZfsPoolCapacityHigh
+          expr: zfs_pool_allocated_bytes / zfs_pool_size_bytes > 0.8
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ZFS pool capacity: {{ $labels.instance }} pool {{ $labels.pool }}"
+            description: "Pool {{ $labels.pool }} on {{ $labels.instance }} is {{ $value | humanizePercentage }} full."
+        - alert: ZfsPoolCapacityHigh
+          expr: zfs_pool_allocated_bytes / zfs_pool_size_bytes > 0.9
+          for: 30m
+          labels:
+            severity: critical
+          annotations:
+            summary: "ZFS pool capacity: {{ $labels.instance }} pool {{ $labels.pool }}"
+            description: "Pool {{ $labels.pool }} on {{ $labels.instance }} is {{ $value | humanizePercentage }} full."
