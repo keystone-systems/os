@@ -262,6 +262,9 @@
           trustCollectorEvaluation = import ./tests/module/trust-collector-evaluation.nix {
             inherit pkgs lib self;
           };
+          smartEnduranceEvaluation = import ./tests/module/smart-endurance-evaluation.nix {
+            inherit pkgs lib self;
+          };
           sshCaEvaluation = import ./tests/module/ssh-ca-evaluation.nix {
             inherit pkgs lib self;
           };
@@ -347,6 +350,7 @@
           tailscale-tpm-evaluation = tailscaleTpmEvaluation;
           encrypted-pools-evaluation = encryptedPoolsEvaluation;
           trust-collector-evaluation = trustCollectorEvaluation;
+          smart-endurance-evaluation = smartEnduranceEvaluation;
           ssh-ca-evaluation = sshCaEvaluation;
           template-evaluation = templateEvaluation;
           notes-evaluation = notesEvaluation;

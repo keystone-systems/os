@@ -237,6 +237,7 @@ in
     ./tpm.nix
     ./trust-collector.nix
     ./zram.nix
+    ./nvme-endurance.nix
     ./power-wake-fallback.nix
     ./power-debug.nix
     ./github-token-nix.nix
@@ -259,6 +260,7 @@ in
     ./k3s.nix
     ./alloy.nix
     ./observability.nix
+    ./smart-metrics.nix
     ./zfs-backup.nix
     ./cached-user-share.nix
   ];
