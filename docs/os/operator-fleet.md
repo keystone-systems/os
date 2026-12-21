@@ -1,0 +1,54 @@
+# Hardware-approved fleet OS updates
+
+This optional host capability is independent of CI deployment tickets. Enable
+`keystone.security.operatorFleet` only on a trusted baseline, with a normal
+operator user, a stable fleet identifier, a host mode (`boot` or `switch`)
+and an explicit list of OpenSSH Ed25519 security-key public keys without
+comments. Pin the same trusted operator keys on the participating hosts.
+The consumer must set `system.configurationRevision` to the clean Git commit.
+No SSH CA, forwarded agent, network listener or new sudo rule is needed.
+
+The local socket is available to the configured user. It accepts bounded JSON
+from the installed `ks-operator-fleet request` client. Transport can be local
+or ordinary pinned SSH. The host holds its own private challenge state.
+A second preparation replaces the first. There is one pending operation per
+host. Prepare again after an interruption, expiry or conflicting operation.
+
+1. Read status, build the closures and copy them through the existing trusted
+   Nix transport. Compare declared storage classes and mountpoints. Check
+   backups independently. A declared class cannot prove recoverability.
+2. Prepare each changed host and assemble a single OS plan. The installed
+   client signs the displayed canonical JSON with OpenSSH using an enrolled
+   security-key handle. The namespace is `keystone-operator-os-v1`. A probe
+   uses a different signed protocol and a separate challenge purpose.
+3. Verify every target before applying. Each host independently checks the
+   signature, nonce, ten-minute lifetime, fleet, host, mode, current and staged
+   generations, revision and recursive store metadata digest. The digest
+   covers paths, NAR hashes and references from the local Nix database.
+4. Apply serially. Each host consumes its challenge before invoking the
+   existing activation routine. A failure can leave earlier targets updated.
+   Inspect running, booted and staged generations before replanning. Never
+   resend a failed approval. A boot update requires a separate reboot.
+
+Each host compares the candidate's declared operator account, security keys
+and enabled machine activation configuration with its installed policy.
+Missing or changed enrollment requires a separate privileged rollout. This
+check covers declared settings only. A malicious OS can misrepresent its
+policy or execute arbitrary code during activation.
+
+The operator workstation, its checkout, the installed verifier and the Nix
+stores are trusted. This does not sandbox a compromised operator account,
+guarantee independent build provenance, protect an already privileged Nix
+user, or prove the safety of arbitrary activation code. Approving an OS can
+change root-level policy. Review the actual source and recovery plan. The
+request protocol has no service apply, key enrollment or shell operation.
+The verifier requires the authenticated user presence flag reported by OpenSSH at DEBUG2. A changed diagnostic format fails closed. PIN policy depends on the device.
+
+Run `node --test tests/operator-fleet.test.mjs tests/fleet-activation.test.mjs`
+and `nix-build tests/integration/operator-fleet.nix --argstr mode boot` and
+repeat with `switch`. The VM uses a separate test-only signer file for the
+positive activation path. The production socket rejects that software key.
+
+Activation and its postconditions run in the independent transient unit
+`ks-fleet-activate.service`. If the socket or client disconnects, inspect
+that unit's journal and the host generations before attempting a new plan.

@@ -245,6 +245,7 @@ in
     ./privileged-approval.nix
     ./remote-administration.nix
     ./fleet-activation.nix
+    ./operator-fleet.nix
     ./uhk.nix
     ./remote-unlock.nix
     ./users.nix

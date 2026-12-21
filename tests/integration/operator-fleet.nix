@@ -1,0 +1,55 @@
+{
+  mode ? "boot",
+  pkgs ? import <nixpkgs> { },
+}:
+pkgs.testers.runNixOSTest {
+  name = "operator-fleet-${mode}";
+  nodes.machine = { ... }: {
+    imports = [ ../../modules/os/operator-fleet.nix ];
+    users.users.operator.isNormalUser = true;
+    users.users.other.isNormalUser = true;
+    keystone.security.operatorFleet = {
+      enable = true;
+      user = "operator";
+      fleet = "test/fleet";
+      inherit mode;
+      # Invalid placeholder. The VM must reject every signature.
+      publicKeys = [ "sk-ssh-ed25519@openssh.com AAAA" ];
+    };
+    system.nixos.label = pkgs.lib.mkOverride 40 "1-test";
+    system.configurationRevision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    specialisation.candidate.configuration.environment.etc."operator-candidate".text = "yes";
+    specialisation.candidate.configuration.systemd = pkgs.lib.mkIf (mode == "switch") {
+      sockets.ks-operator-fleet.enable = pkgs.lib.mkForce false;
+      services."ks-operator-fleet@".enable = pkgs.lib.mkForce false;
+    };
+    system.switch.enable = pkgs.lib.mkForce true;
+    virtualisation.writableStore = true;
+    nix.settings.experimental-features = [ "nix-command" ];
+    environment.systemPackages = [
+      pkgs.jq
+      pkgs.openssh
+      pkgs.nodejs
+    ];
+    virtualisation.memorySize = 2048;
+  };
+  testScript = ''
+    machine.wait_for_unit("ks-operator-fleet.socket")
+    machine.succeed("test -e /run/booted-system || ln -s /run/current-system /run/booted-system")
+
+    machine.fail("""echo '{"op":"status"}' | su - other -c 'ks-operator-fleet request'""")
+    machine.succeed("""echo '{"op":"status"}' | su - operator -c 'ks-operator-fleet request' | jq -e '.name=="machine" and .mode=="${mode}"'""")
+    machine.succeed("""echo '{"op":"prepare"}' | su - operator -c 'ks-operator-fleet request' | jq -e '.nonce | length==64'""")
+    machine.fail("""echo '{"op":"apply","message":"{}","signature":"bad"}' | su - operator -c 'ks-operator-fleet request'""")
+    machine.succeed("test -s /var/lib/ks-operator-fleet/pending")
+    machine.fail("su - operator -c 'cat /var/lib/ks-operator-fleet/pending'")
+    machine.succeed("bash ${./operator-fixture.sh} ${../../modules/os/scripts}/operator-fleet.mjs")
+    machine.wait_until_succeeds("journalctl -b -u ks-fleet-activate.service --no-pager | grep 'Deactivated successfully'", timeout=90)
+    machine.succeed("test -e /nix/var/nix/profiles/system/etc/operator-candidate")
+    if "${mode}" == "boot":
+        machine.fail("test -e /etc/operator-candidate")
+    else:
+        machine.succeed("test -e /etc/operator-candidate")
+        machine.fail("systemctl is-active ks-operator-fleet.socket")
+  '';
+}

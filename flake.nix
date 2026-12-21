@@ -417,6 +417,26 @@
           twin = twin;
           fleet-twin = fleetTwin;
           fleet-signers = import ./tests/module/fleet-signers.nix { inherit pkgs; };
+          operator-fleet =
+            pkgs.runCommand "operator-fleet-tests"
+              {
+                nativeBuildInputs = [
+                  pkgs.nodejs
+                  pkgs.openssh
+                ];
+              }
+              ''
+                node --test ${self}/tests/operator-fleet.test.mjs ${self}/tests/fleet-activation.test.mjs
+                touch "$out"
+              '';
+          operator-fleet-boot = import ./tests/integration/operator-fleet.nix {
+            inherit pkgs;
+            mode = "boot";
+          };
+          operator-fleet-switch = import ./tests/integration/operator-fleet.nix {
+            inherit pkgs;
+            mode = "switch";
+          };
           ks-systest = pkgs.runCommand "ks-systest-tests" { nativeBuildInputs = [ pkgs.python3 ]; } ''
             python3 ${./tests/module/test-ks-systest.py} ${./bin/ks-systest} ${./dashboards/keystone-dashboard-systest.yaml}
             touch "$out"
@@ -443,6 +463,8 @@
       ];
       # NixOS VM tests, which need KVM.
       vmTestNames = [
+        "operator-fleet-boot"
+        "operator-fleet-switch"
         "remote-administration"
         "standard-fleet"
         "theme-hook-transaction"
