@@ -48,13 +48,14 @@ pkgs.testers.runNixOSTest {
           "nix-command"
           "flakes"
         ];
+        secret-key-files = [ "${keys}/cache" ];
         trusted-public-keys = [ (read "cache.pub") ];
       };
       keystone.security.fleetActivation = {
         enable = true;
         inherit mode;
         cache = "https://localhost";
-        trustedPublicKeys = [ (read "cache.pub") ];
+        trustedPublicKeys = [ (read "fleet.pub") ];
         ca = read "ca.pub";
         verifierPublicKey = read "ticket.pub";
       };
@@ -84,7 +85,7 @@ pkgs.testers.runNixOSTest {
     system = machine.succeed("readlink -f /run/current-system").strip()
     assert before["name"] == "machine" and before["mode"] == "${mode}", before
     assert before["current"] == system and before["staged"] == system, before
-    machine.succeed(r"""
+    make_ticket = r"""
       set -eu
       cd /tmp
       system=$(readlink -f /run/current-system)
@@ -99,7 +100,15 @@ pkgs.testers.runNixOSTest {
       jq -nc --arg system "$system" --arg staged "$staged" --arg candidate "$candidate" '{name:"machine",mode:"${mode}",sha:("a"*40),closure:$candidate,previous:$system,staged:$staged,expires:(now|floor)+120}' > payload
       openssl pkeyutl -sign -rawin -inkey keys/ticket -in payload -out signature
       jq -nc --arg payload "$(base64 -w0 payload)" --arg signature "$(base64 -w0 signature)" '{payload:$payload,signature:$signature}' > request
-    """)
+    """
+    machine.succeed(make_ticket)
+    # Only the globally trusted host key has signed the candidate so far.
+    machine.succeed("nix store verify --no-contents --sigs-needed 1 /run/current-system/specialisation/candidate")
+    rejected = machine.fail(ssh + " activate </tmp/request 2>&1", timeout=180)
+    assert "untrusted" in rejected or "not signed" in rejected, rejected[-1500:]
+    assert json.loads(machine.succeed("echo '{\"op\":\"status\"}' | " + ssh + " status")) == before
+    machine.succeed("nix store sign --recursive --key-file /tmp/keys/fleet /run/current-system")
+    machine.succeed(make_ticket)
     result = machine.succeed(ssh + " activate </tmp/request", timeout=180)
     expected = "staged" if "${mode}" == "boot" else "active"
     assert result.startswith(expected + " /nix/store/"), result

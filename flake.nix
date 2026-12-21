@@ -416,6 +416,7 @@
           polkit-update-session-inhibit = polkitUpdateSessionInhibit;
           twin = twin;
           fleet-twin = fleetTwin;
+          fleet-signers = import ./tests/module/fleet-signers.nix { inherit pkgs; };
           ks-systest = pkgs.runCommand "ks-systest-tests" { nativeBuildInputs = [ pkgs.python3 ]; } ''
             python3 ${./tests/module/test-ks-systest.py} ${./bin/ks-systest} ${./dashboards/keystone-dashboard-systest.yaml}
             touch "$out"
