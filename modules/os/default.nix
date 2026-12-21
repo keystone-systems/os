@@ -840,7 +840,10 @@ in
         Type = "oneshot";
         RemainAfterExit = true;
         Environment = "TERM=linux";
-        StandardInput = "tty";
+        # setterm issues TIOCLINUX on stdin. Open the VT as a device so
+        # systemd never waits for getty or a login to release its controlling tty.
+        StandardInput = "file:/dev/tty1";
+        TimeoutStartSec = "10s";
         StandardOutput = "tty";
         TTYPath = "/dev/tty1";
         # Prefix with '-' so headless VMs/VPSes without KMS/DRM DPMS support

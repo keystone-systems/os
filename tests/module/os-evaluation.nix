@@ -303,6 +303,9 @@ let
         || (
           hasService
           && (svc.serviceConfig.Environment or "") == "TERM=linux"
+          && (svc.serviceConfig.StandardInput or "") == "file:/dev/tty1"
+          && (svc.serviceConfig.StandardOutput or "") == "tty"
+          && (svc.serviceConfig.TimeoutStartSec or "") == "10s"
           && (svc.serviceConfig.TTYPath or "") == "/dev/tty1"
           && (svc.unitConfig.ConditionPathExists or "") == "/dev/tty1"
           && lib.hasInfix "--powersave powerdown" (svc.serviceConfig.ExecStart or "")
