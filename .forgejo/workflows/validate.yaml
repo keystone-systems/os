@@ -1,5 +1,10 @@
 name: Validate
 
+# Supersede checks only within a PR. Other events keep independent runs.
+concurrency:
+  group: validate-${{ forgejo.event_name }}-${{ forgejo.event.pull_request.number || forgejo.run_id }}
+  cancel-in-progress: ${{ forgejo.event_name == 'pull_request' }}
+
 on:
   pull_request:
   push:
