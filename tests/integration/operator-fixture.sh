@@ -27,8 +27,16 @@ socket_request() { su - operator -c 'ks-operator-fleet request'; }
 socket_request <<<'{"op":"prepare"}' | jq --arg closure "$candidate" --arg digest "$digest" '
   {protocol,fleet,revision:("a"*40),issued:(now|floor),expires:((now|floor)+300),
   targets:[{name,mode,current,staged,nonce,closure:$closure,digest:$digest}]}' >plan
-ssh-keygen -q -Y sign -f key -n keystone-operator-os-v1 plan
+if [[ $(jq -r '.targets[0].mode' plan) == switch ]]; then
+  jq '.protocol="keystone-operator-update-v2" | .targets[0].services={tree:("a"*64),components:["example"]}' plan >combined
+  mv combined plan
+fi
+ssh-keygen -q -Y sign -f key -n "$(jq -r .protocol plan)" plan
 jq -nc --rawfile message plan --rawfile signature plan.sig '{op:"verify",message:$message,signature:$signature}' >request
+if [[ $(jq -r '.targets[0].mode' plan) == switch ]]; then
+  jq -c '.bundle=["payload"]' request >combined
+  mv combined request
+fi
 if su - operator -c 'ks-operator-fleet request' <request; then exit 1; fi
 # VM only. Bind a disposable signer inside the service after the production
 # policy has rejected the exact same request. Keep the installed handler.
@@ -42,6 +50,22 @@ systemctl daemon-reload
 if socket_request <request; then exit 1; fi
 printf 'BindReadOnlyPaths=%s/scripts/operator-fleet.mjs:%s\n' "$dir" "$1" >>/run/systemd/system/ks-operator-fleet@.service.d/test.conf
 systemctl daemon-reload
+# Independent service-only challenge. Verify consumes nothing, apply consumes once.
+if [[ $(jq -r '.targets[0].mode' plan) == switch ]]; then
+  server <<<'{"op":"prepare"}' | jq '
+    {protocol:.updates,fleet,revision:("a"*40),issued:(now|floor),expires:((now|floor)+300),
+    targets:[{name,mode,current,staged,nonce,closure:null,digest:null,
+      services:{tree:("a"*64),components:["example"]}}]}' >only
+  ssh-keygen -q -Y sign -f key -n keystone-operator-update-v2 only
+  jq -nc --rawfile message only --rawfile signature only.sig \
+    '{op:"verify",message:$message,signature:$signature,bundle:["payload"]}' >only-request
+  server <only-request | jq -e '.verified=="machine"'
+  test ! -e /run/service-only
+  jq '.op="apply"' only-request >only-apply
+  server <only-apply | jq -e '.services.components==["example"] and .current==.staged'
+  test -e /run/service-only
+  if server <only-apply; then exit 1; fi
+fi
 # Model a handler holding the exact production transaction lock. Concurrent
 # challenge replacement and consumption must both fail without changing it.
 (
@@ -52,7 +76,11 @@ systemctl daemon-reload
   if jq '.op="apply"' request | socket_request; then exit 1; fi
   cmp original /var/lib/ks-operator-fleet/pending
 ) 9>/var/lib/ks-operator-fleet/lock
+if [[ $(jq -r '.targets[0].mode' plan) == switch ]]; then
+  if jq '.bundle=["wrong"]' request | socket_request; then exit 1; fi
+fi
 socket_request <request | jq -e '.verified=="machine"'
+test ! -e /run/approved-service
 jq '.op="apply"' request >apply
 if [[ $(jq -r '.targets[0].mode' plan) == switch ]]; then
   # The candidate removes the listener. A lost reply is expected.

@@ -41,7 +41,7 @@ stores are trusted. This does not sandbox a compromised operator account,
 guarantee independent build provenance, protect an already privileged Nix
 user, or prove the safety of arbitrary activation code. Approving an OS can
 change root-level policy. Review the actual source and recovery plan. The
-request protocol has no service apply, key enrollment or shell operation.
+request protocol has no key enrollment or general shell operation.
 The verifier requires the authenticated user presence flag reported by OpenSSH at DEBUG2. A changed diagnostic format fails closed. PIN policy depends on the device.
 
 Run `node --test tests/operator-fleet.test.mjs tests/fleet-activation.test.mjs`
@@ -52,3 +52,29 @@ positive activation path. The production socket rejects that software key.
 Activation and its postconditions run in the independent transient unit
 `ks-fleet-activate.service`. If the socket or client disconnects, inspect
 that unit's journal and the host generations before attempting a new plan.
+
+## Optional service approval
+
+A switch host may enroll a fixed executable as `serviceHandler`. The installed
+executable path is part of enrollment. An absent handler denies services.
+Install support on the signing workstation and all participating targets first.
+
+Use the `keystone-operator-update-v2` namespace for exactly one service target.
+That target adds `services` with an ordered, unique `components` list and
+a SHA-256 `tree` fingerprint. For services alone both closure and digest must
+be null. The signed revision identifies the service source in that case.
+Other targets retain their normal OS fields. Probe, machine and OS-only
+signatures cannot authorize service changes.
+
+Only the service host receives the additional unsigned JSON array `bundle`
+in the verify and apply requests (8 MiB total limit). The installed trusted
+handler receives JSON on stdin with tree, components, expires and bundle.
+Its `verify` operation must check the signed tree, reject unsupported names
+and avoid all mutations. Its `apply` operation must repeat those checks
+before running privileged code. Never evaluate unverified bundle contents.
+An attacker controls the transport. Treat approval of any executable content
+in the tree as equivalent to approving root code.
+
+The worker consumes the authorization before mutation and checks current and
+staged generations after any switch. A service failure can leave the OS
+updated. Inspect the unit journal and actual service state before replanning.

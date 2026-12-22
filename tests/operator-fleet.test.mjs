@@ -137,3 +137,109 @@ test("enrollment must be present and unchanged", () => {
   }
   assert.throws(() => checkEnrollment({}, {}));
 });
+
+import {
+  serviceInput,
+  serviceWorker,
+  update,
+} from "../modules/os/scripts/operator-fleet.mjs";
+
+const services = { tree: "9".repeat(64), components: ["core", "development"] };
+const serviceTarget = { ...server, services, closure: null, digest: null };
+const combined = {
+  ...plan,
+  protocol: update,
+  targets: [serviceTarget, targets[1]],
+};
+const serviceHandler = "/nix/store/" + "a".repeat(32) + "-service-handler";
+
+test("services have a separate operator domain and exactly one switch target", () => {
+  validate(combined, plan.fleet, 1001);
+  validate(
+    { ...combined, targets: [{ ...server, services }] },
+    plan.fleet,
+    1001,
+  );
+  for (const protocol of [namespace, probe])
+    assert.throws(() => validate({ ...combined, protocol }, plan.fleet, 1001));
+  for (const invalid of [
+    targets,
+    [serviceTarget, { ...serviceTarget, name: "another" }],
+    [{ ...targets[1], services }],
+    [{ ...serviceTarget, digest: server.digest }],
+    [{ ...serviceTarget, closure: server.closure }],
+    [{ ...serviceTarget, extra: 1 }],
+    ...[
+      { tree: "" },
+      { components: [] },
+      { components: ["core", "core"] },
+      { components: ["--all"] },
+      { components: ["core,other"] },
+      { command: "apply" },
+    ].map((change) => [
+      { ...serviceTarget, services: { ...services, ...change } },
+    ]),
+  ])
+    assert.throws(() =>
+      validate({ ...combined, targets: invalid }, plan.fleet, 1001),
+    );
+  assert.throws(() =>
+    checkTarget(
+      combined,
+      policy,
+      server,
+      { ...pending, nonce: "0".repeat(64) },
+      1001,
+    ),
+  );
+});
+
+test("only enrolled local services receive a bundle", () => {
+  const configured = { ...policy, serviceHandler };
+  const input = serviceInput(serviceTarget, configured, [], 1600);
+  assert.deepEqual(JSON.parse(input), {
+    ...services,
+    bundle: [],
+    expires: 1600,
+  });
+  for (const bad of [
+    policy,
+    { ...configured, name: "other" },
+    { ...configured, serviceHandler: "/tmp/apply" },
+  ])
+    assert.throws(() => serviceInput(serviceTarget, bad, [], 1600));
+  assert.throws(() => serviceInput(server, configured, [], 1600));
+  assert.throws(() => serviceInput(serviceTarget, configured, undefined, 1600));
+});
+
+test("service worker orders OS first, rechecks generation and expiry, propagates failure", () => {
+  for (const t of [serviceTarget, { ...server, services }]) {
+    const calls = [];
+    let time = 1001;
+    const path = t.closure ?? t.current;
+    const exec = (current = path, fail = false) =>
+      serviceWorker(
+        t,
+        serviceHandler,
+        1600,
+        "payload",
+        () => time,
+        () => calls.push("switch"),
+        () => ({ current, staged: path }),
+        (cmd, args, opts) => {
+          assert.equal(cmd, serviceHandler);
+          assert.deepEqual(args, ["apply"]);
+          assert.equal(opts.input, "payload");
+          if (fail) throw Error("failure");
+          calls.push("services");
+        },
+      );
+    exec();
+    assert.deepEqual(calls, t.closure ? ["switch", "services"] : ["services"]);
+    assert.throws(() => exec("stale"));
+    assert.throws(() => exec(path, true), /failure/);
+    time = 1600;
+    assert.throws(() => exec());
+    assert.equal(calls.filter((x) => x === "services").length, 1);
+  }
+});

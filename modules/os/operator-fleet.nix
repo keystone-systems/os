@@ -8,18 +8,21 @@ let
   cfg = config.keystone.security.operatorFleet;
   policy = pkgs.writeText "operator-fleet.json" (
     builtins.toJSON {
-      inherit (cfg) fleet mode;
+      inherit (cfg) fleet mode serviceHandler;
       # Enrollment is a separate privileged operation, including machine trust.
       enrollment = builtins.hashString "sha256" (
-        builtins.toJSON {
-          inherit (cfg) user;
-          keys = lib.sort builtins.lessThan cfg.publicKeys;
-          machine =
-            if config.keystone.security.fleetActivation.enable or false then
-              config.keystone.security.fleetActivation
-            else
-              null;
-        }
+        builtins.toJSON (
+          {
+            inherit (cfg) user;
+            keys = lib.sort builtins.lessThan cfg.publicKeys;
+            machine =
+              if config.keystone.security.fleetActivation.enable or false then
+                config.keystone.security.fleetActivation
+              else
+                null;
+          }
+          // lib.optionalAttrs (cfg.serviceHandler != null) { inherit (cfg) serviceHandler; }
+        )
       );
       name = config.networking.hostName;
       revision = config.system.configurationRevision;
@@ -31,7 +34,8 @@ let
   );
   signers = pkgs.writeText "operator-fleet-signers" (
     lib.concatMapStringsSep "\n" (
-      key: ''operator namespaces="keystone-operator-os-v1,keystone-operator-check-v1" ${key}''
+      key:
+      ''operator namespaces="keystone-operator-os-v1,keystone-operator-check-v1,keystone-operator-update-v2" ${key}''
     ) cfg.publicKeys
   );
   script = "${./scripts}/operator-fleet.mjs";
@@ -62,6 +66,11 @@ in
         "switch"
       ];
     };
+    serviceHandler = lib.mkOption {
+      type = lib.types.nullOr lib.types.package;
+      default = null;
+      description = "Installed executable validating and applying operator-signed service bundles on switch hosts. Changing it requires separate enrollment.";
+    };
     publicKeys = lib.mkOption {
       type = lib.types.nonEmptyListOf (
         lib.types.strMatching "sk-ssh-ed25519@openssh[.]com [A-Za-z0-9+/]+=*"
@@ -70,6 +79,10 @@ in
   };
   config = lib.mkIf cfg.enable {
     assertions = [
+      {
+        assertion = cfg.serviceHandler == null || cfg.mode == "switch";
+        message = "Operator services require switch mode";
+      }
       {
         assertion = config.users.users.${cfg.user}.isNormalUser;
         message = "Operator must be a normal user";
@@ -111,7 +124,7 @@ in
         }:/run/current-system/sw/bin
         tmp=$(mktemp ${state}/input.XXXXXXXX)
         trap 'rm -f "$tmp"' EXIT
-        timeout 5 head -c 65537 > "$tmp"
+        timeout 30 head -c ${if cfg.serviceHandler == null then "65537" else "8388609"} > "$tmp"
         ${pkgs.util-linux}/bin/flock -n ${state}/lock ${pkgs.nodejs}/bin/node ${script} serve ${policy} ${state} ${signers} < "$tmp"
       '';
     };

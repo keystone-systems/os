@@ -15,9 +15,10 @@ import {
 } from "node:fs";
 import { createConnection } from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { readStatus } from "./fleet-activate.mjs";
+import { activate, readStatus } from "./fleet-activate.mjs";
 
 export const namespace = "keystone-operator-os-v1";
+export const update = "keystone-operator-update-v2";
 export const probe = "keystone-operator-check-v1";
 const clock = () => Math.floor(Date.now() / 1000);
 const hash = (data) => createHash("sha256").update(data).digest("hex");
@@ -63,7 +64,7 @@ export function digest(path) {
 
 export function validate(plan, fleet, now) {
   fields(plan, "protocol fleet revision issued expires targets");
-  assert([namespace, probe].includes(plan.protocol));
+  assert([namespace, probe, update].includes(plan.protocol));
   assert.equal(plan.fleet, fleet);
   assert.match(plan.revision, /^[0-9a-f]{40}$/);
   assert(
@@ -81,15 +82,35 @@ export function validate(plan, fleet, now) {
       plan.targets.length <= 64,
   );
   const names = new Set();
+  let services = 0;
   for (const t of plan.targets) {
-    fields(t, "name mode current staged closure digest nonce");
+    const service = Object.hasOwn(t, "services");
+    fields(
+      t,
+      "name mode current staged closure digest nonce" +
+        (service ? " services" : ""),
+    );
+    if (service) {
+      services++;
+      assert.equal(t.mode, "switch");
+      fields(t.services, "tree components");
+      assert.match(t.services.tree, hex);
+      const list = t.services.components;
+      assert(Array.isArray(list) && list.length > 0 && list.length <= 64);
+      assert.equal(new Set(list).size, list.length);
+      for (const name of list) assert.match(name, /^[a-z][a-z0-9-]{0,62}$/);
+    }
     assert.match(t.name, /^[a-z0-9][a-z0-9-]{0,62}$/);
     assert(!names.has(t.name), "duplicate target");
     names.add(t.name);
     assert(["boot", "switch"].includes(t.mode));
-    assert.match(t.digest, hex);
+    const serviceOnly = service && t.closure === null;
+    if (serviceOnly) assert.equal(t.digest, null);
+    else assert.match(t.digest, hex);
     assert.match(t.nonce, hex);
-    for (const p of [t.current, t.staged, t.closure])
+    for (const p of serviceOnly
+      ? [t.current, t.staged]
+      : [t.current, t.staged, t.closure])
       assert.match(
         p,
         new RegExp(
@@ -101,6 +122,7 @@ export function validate(plan, fleet, now) {
     if (t.mode === "switch")
       assert.equal(t.current, t.staged, "pending generation");
   }
+  assert.equal(services, plan.protocol === update ? 1 : 0);
 }
 
 export function checkTarget(plan, policy, status, pending, now) {
@@ -187,6 +209,46 @@ export function checkEnrollment(installed, candidate) {
   );
 }
 
+// The consumer owns the component allowlist, tree verification and fixed admin
+// entrypoint. Never take a command, executable or environment from the caller.
+export function serviceInput(t, policy, bundle, expires) {
+  if (!t.services) {
+    assert.equal(bundle, undefined);
+    return;
+  }
+  assert.equal(t.name, policy.name);
+  assert.match(
+    policy.serviceHandler,
+    /^\/nix\/store\/[a-z0-9]{32}-[A-Za-z0-9.+_-]+$/,
+  );
+  assert(Array.isArray(bundle));
+  return JSON.stringify({ ...t.services, bundle, expires });
+}
+
+export function serviceWorker(
+  t,
+  handler,
+  expires,
+  input,
+  now = clock,
+  switchOS = activate,
+  status = readStatus,
+  execute = run,
+) {
+  assert(now() < expires);
+  if (t.closure !== null)
+    switchOS(t.mode, t.closure, t.current, t.staged, expires - 1);
+  const current = status(t.name, t.mode);
+  assert.equal(current.current, t.closure ?? t.current);
+  assert.equal(current.staged, current.current);
+  assert(now() < expires);
+  execute(handler, ["apply"], {
+    input,
+    timeout: 0,
+    stdio: ["pipe", "ignore", "inherit"],
+  });
+}
+
 function handler(request, policy, state, signers) {
   const status = () => readStatus(policy.name, policy.mode);
   const pending = state + "/pending";
@@ -197,6 +259,8 @@ function handler(request, policy, state, signers) {
       booted: realpathSync("/run/booted-system"),
       fleet: policy.fleet,
       protocol: namespace,
+      updates: update,
+      services: Boolean(policy.serviceHandler),
       datasets: policy.datasets,
       enrollment: policy.enrollment,
     };
@@ -211,22 +275,25 @@ function handler(request, policy, state, signers) {
     }
     return result;
   }
-  fields(request, "op message signature");
+  fields(
+    request,
+    Object.hasOwn(request, "bundle")
+      ? "op message signature bundle"
+      : "op message signature",
+  );
   assert(["verify", "apply", "check"].includes(request.op));
   const { message, signature } = request;
   assert(typeof message === "string" && typeof signature === "string");
-  verify(
-    message,
-    signature,
-    signers,
-    state,
-    request.op === "check" ? probe : namespace,
-  );
+  assert(Buffer.byteLength(message) <= 65536 && signature.length <= 8192);
   const plan = JSON.parse(message);
+  const domain = request.op === "check" ? probe : plan.protocol;
+  assert(request.op === "check" || [namespace, update].includes(domain));
+  verify(message, signature, signers, state, domain);
   assert.equal(message, JSON.stringify(plan, null, 2) + "\n");
   const check = () =>
     checkTarget(plan, policy, status(), JSON.parse(read(pending)), clock());
   const t = check();
+  const input = serviceInput(t, policy, request.bundle, plan.expires);
   const purpose = JSON.parse(read(pending)).purpose;
   if (request.op === "check") {
     assert.equal(plan.protocol, probe);
@@ -234,53 +301,87 @@ function handler(request, policy, state, signers) {
     consume(state);
     return { authenticated: t.name };
   }
-  assert.equal(plan.protocol, namespace);
+  assert([namespace, update].includes(plan.protocol));
   assert.equal(purpose, "prepare");
-  assert.equal(digest(t.closure), t.digest, "closure content mismatch");
-  const next = JSON.parse(
-    read(t.closure + "/etc/keystone/operator-fleet.json"),
-  );
-  checkEnrollment(policy, next);
-  assert.equal(next.revision, plan.revision, "candidate revision mismatch");
-  assert.equal(next.name, t.name);
-  assert.equal(next.mode, t.mode);
-  assert.equal(next.fleet, plan.fleet);
+  if (t.closure !== null) {
+    assert.equal(digest(t.closure), t.digest, "closure content mismatch");
+    const next = JSON.parse(
+      read(t.closure + "/etc/keystone/operator-fleet.json"),
+    );
+    checkEnrollment(policy, next);
+    assert.equal(next.revision, plan.revision, "candidate revision mismatch");
+    assert.equal(next.name, t.name);
+    assert.equal(next.mode, t.mode);
+    assert.equal(next.fleet, plan.fleet);
+  }
+  if (input) run(policy.serviceHandler, ["verify"], { input });
   check();
   if (request.op === "verify") return { verified: t.name };
   consume(state);
   console.error(
-    "operator OS approval",
+    "operator approval",
     hash(message),
     plan.revision,
     t.name,
     t.mode,
     t.closure,
+    t.services?.components,
+    t.services?.tree,
   );
   // Keep activation and its postconditions alive if the socket unit disappears.
   // Share the existing worker unit name so the two paths cannot run concurrently.
-  run(
-    "systemd-run",
-    [
-      "--unit=ks-fleet-activate",
-      "--collect",
-      "--wait",
-      "--service-type=exec",
-      "--setenv=PATH=/run/current-system/sw/bin",
-      process.execPath,
-      fileURLToPath(new URL("./fleet-activate.mjs", import.meta.url)),
-      "--worker",
-      t.mode,
-      t.closure,
-      t.current,
-      t.staged,
-      String(plan.expires - 1),
-    ],
-    { timeout: 0 },
-  );
+  if (input) {
+    // Unit I/O must survive removal of the socket during a live switch.
+    const payload = state + "/services-" + t.nonce;
+    writeFileSync(payload, input, { mode: 0o600, flag: "wx" });
+    try {
+      run(
+        "systemd-run",
+        [
+          "--unit=ks-fleet-activate",
+          "--collect",
+          "--wait",
+          "--property=StandardInput=file:" + payload,
+          "--service-type=exec",
+          "--setenv=PATH=/run/current-system/sw/bin",
+          process.execPath,
+          process.argv[1],
+          "service-worker",
+          JSON.stringify(t),
+          policy.serviceHandler,
+          String(plan.expires),
+          state,
+        ],
+        { timeout: 0 },
+      );
+    } finally {
+      rmSync(payload, { force: true });
+    }
+  } else
+    run(
+      "systemd-run",
+      [
+        "--unit=ks-fleet-activate",
+        "--collect",
+        "--wait",
+        "--service-type=exec",
+        "--setenv=PATH=/run/current-system/sw/bin",
+        process.execPath,
+        fileURLToPath(new URL("./fleet-activate.mjs", import.meta.url)),
+        "--worker",
+        t.mode,
+        t.closure,
+        t.current,
+        t.staged,
+        String(plan.expires - 1),
+      ],
+      { timeout: 0 },
+    );
   return {
     ...status(),
     booted: realpathSync("/run/booted-system"),
     applied: t.name,
+    ...(input ? { services: t.services } : {}),
   };
 }
 
@@ -289,20 +390,24 @@ if (
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
   const [op, ...args] = process.argv.slice(2);
-  if (op === "serve") {
+  if (op === "service-worker") {
+    const target = JSON.parse(args[0]);
+    assert.match(target.nonce, hex);
+    const data = read(0);
+    unlinkSync(args[3] + "/services-" + target.nonce);
+    serviceWorker(target, args[1], Number(args[2]), data);
+  } else if (op === "serve") {
     const [config, state, signers] = args;
     try {
       const input = read(0);
-      assert(Buffer.byteLength(input) <= 65536);
-      const result = handler(
-        JSON.parse(input),
-        JSON.parse(read(config)),
-        state,
-        signers,
+      const policy = JSON.parse(read(config));
+      assert(
+        Buffer.byteLength(input) <= (policy.serviceHandler ? 8388608 : 65536),
       );
+      const result = handler(JSON.parse(input), policy, state, signers);
       console.log(JSON.stringify(result));
     } catch (error) {
-      console.error("operator OS request rejected", error.code ?? error.name);
+      console.error("operator request rejected", error.code ?? error.name);
       process.exitCode = 1;
     }
   } else if (op === "request") {

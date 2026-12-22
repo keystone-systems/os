@@ -13,6 +13,19 @@ pkgs.testers.runNixOSTest {
       user = "operator";
       fleet = "test/fleet";
       inherit mode;
+      serviceHandler = pkgs.lib.mkIf (mode == "switch") (
+        pkgs.writeShellScript "test-services" ''
+          set -eu
+          ${pkgs.jq}/bin/jq -e '.components==["example"] and .bundle==["payload"]' >/dev/null
+          if [[ "$1" == apply ]]; then
+            if [[ -e /etc/operator-candidate ]]; then
+              echo applied >/run/approved-service
+            else
+              echo applied >/run/service-only
+            fi
+          fi
+        ''
+      );
       # Invalid placeholder. The VM must reject every signature.
       publicKeys = [ "sk-ssh-ed25519@openssh.com AAAA" ];
     };
@@ -44,6 +57,8 @@ pkgs.testers.runNixOSTest {
     machine.succeed("test -s /var/lib/ks-operator-fleet/pending")
     machine.fail("su - operator -c 'cat /var/lib/ks-operator-fleet/pending'")
     machine.succeed("bash ${./operator-fixture.sh} ${../../modules/os/scripts}/operator-fleet.mjs")
+    if "${mode}" == "switch":
+        machine.wait_until_succeeds("test -e /run/approved-service", timeout=60)
     machine.wait_until_succeeds("journalctl -b -u ks-fleet-activate.service --no-pager | grep 'Deactivated successfully'", timeout=90)
     machine.succeed("test -e /nix/var/nix/profiles/system/etc/operator-candidate")
     if "${mode}" == "boot":
