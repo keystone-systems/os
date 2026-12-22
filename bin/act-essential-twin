@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# nektos/act rejects Forgejo's OIDC extension before it selects jobs. Remove
+# only that grant locally. Kata mode must use an explicitly mounted kubeconfig.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+workflow=$(mktemp --suffix=.yaml)
+trap 'rm -f -- "$workflow"' EXIT
+sed '/^[[:space:]]*enable-openid-connect:[[:space:]]*true[[:space:]]*$/d' .forgejo/workflows/essential-digital-twin.yaml > "$workflow"
+act workflow_dispatch --action-offline-mode --env KS_TWIN_LOCAL=1 -W "$workflow" "$@"

@@ -89,3 +89,7 @@ assets/tui/
 
 # Home Manager activation artifacts (generated at activation time)
 .hm-activation-detach
+
+# Local subagent task plans
+TASKS.md
+TASK.md

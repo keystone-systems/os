@@ -696,6 +696,12 @@
               find ${self} -name '*.nix' -exec nixfmt --check {} +
               touch $out
             '';
+        pcr-posture-matrix =
+          fleetPkgs.runCommand "pcr-posture-matrix-check" { nativeBuildInputs = [ fleetPkgs.nodejs ]; }
+            ''
+              node ${self}/scripts/generate-pcr-matrix.mjs --check
+              touch $out
+            '';
       };
 
       # Tests `nix flake check` never builds; run one by name, for example
@@ -770,6 +776,44 @@
             ];
             text = builtins.readFile ./bin/keystone-installer;
           };
+          twinCtl = pkgs.runCommand "essential-twin-ctl" { } ''
+            install -Dm755 ${./bin/twin-ctl} $out/bin/twin-ctl
+            install -Dm644 ${./scripts/run-essential-twin-smoke.mjs} $out/scripts/run-essential-twin-smoke.mjs
+            install -Dm644 ${./data/security-posture-matrix.json} $out/data/security-posture-matrix.json
+            patchShebangs $out/bin
+          '';
+          essential-digital-twin-image = pkgs.dockerTools.buildLayeredImage {
+            name = "essential-digital-twin";
+            tag = releaseVersion;
+            contents = [
+              pkgs.swtpm
+              pkgs.tpm2-tools
+              pkgs.nodejs-slim
+              pkgs.bash
+              pkgs.coreutils
+              twinCtl
+            ];
+            extraCommands = ''
+              mkdir -p etc tmp var/tmp run/twin var/lib/twin
+              chmod 1777 tmp var/tmp run/twin var/lib/twin
+              printf 'twin:x:65532:65532:Keystone Twin:/tmp:/bin/bash\n' > etc/passwd
+              printf 'twin:x:65532:\n' > etc/group
+            '';
+            config = {
+              User = "65532:65532";
+              Entrypoint = [ "/bin/twin-ctl" ];
+              Cmd = [ "serve" ];
+              Env = [
+                "PATH=/bin"
+                "HOME=/tmp"
+                "TMPDIR=/tmp"
+              ];
+              Labels = {
+                "org.opencontainers.image.source" = "https://git.ncrmro.com/ks.systems/os";
+                "org.opencontainers.image.version" = releaseVersion;
+              };
+            };
+          };
           keystone-installer-image = pkgs.dockerTools.buildLayeredImage {
             name = "ghcr.io/keystone-systems/os-installer";
             tag = releaseVersion;
@@ -826,6 +870,7 @@
             inherit
               keystone-installer
               keystone-installer-image
+              essential-digital-twin-image
               nixos-anywhere-fast
               ;
             iso = self.lib.mkInstallerIso { inherit nixpkgs; };
@@ -906,6 +951,8 @@
               libvirt
               virt-viewer
               swtpm
+              tpm2-tools
+              nodejs
               nix-serve # local binary cache for e2e VM installs
 
               # General utilities

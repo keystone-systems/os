@@ -1,0 +1,133 @@
+{
+  "scope": "[PRD-0010](https://git.ncrmro.com/ncrmro/product/src/branch/main/prds/PRD-0010-ks-nas-2bay-photo-backup-trip-stories-pilot/prd.md) covers the two-bay KS NAS pilot. [PRD-0012](https://git.ncrmro.com/ncrmro/product/src/branch/main/prds/PRD-0012-keystone-fleet-os/prd.md) UC-6 targets first boot and pairing from an iPhone or Mac without a terminal, password entry or mandatory YubiKey. Only Essential is in scope for one NAS. The matrix describes expected behavior after enrollment. Recovery and approval flows are planned.",
+  "pcrs": [
+    { "id": 0, "measures": "Core platform firmware code", "benignTrigger": "BIOS or UEFI firmware update" },
+    { "id": 1, "measures": "Platform firmware configuration", "benignTrigger": "UEFI settings, CPU, or RAM change" },
+    { "id": 2, "measures": "Option ROMs and UEFI driver code", "benignTrigger": "Storage controller firmware update" },
+    { "id": 4, "measures": "Boot manager and EFI application code (currently unbound)", "benignTrigger": "Bootloader upgrade" },
+    { "id": 7, "measures": "Secure Boot policy and verification authorities", "benignTrigger": "Authorized Secure Boot key rotation or dbx update" },
+    { "id": 11, "measures": "Unified kernel image components and boot phases when measured by systemd (currently unbound)", "benignTrigger": "Kernel or initrd update" },
+    { "id": 15, "measures": "LUKS volume key, machine-id, and filesystem/volume identity measured after unlock (credstore on ZFS hosts)", "benignTrigger": "Reprovisioning the encrypted root or credstore" }
+  ],
+  "postures": [
+    {
+      "id": "essential", "mvp": true, "profile": "standard",
+      "initrdLuks": [1, 7], "stage2": [7, 15],
+      "unattendedReboot": "Default. Unlock and release credentials when both stages match (`requirePin = false`).",
+      "tailscaleEncryptState": true
+    },
+    {
+      "id": "protected", "mvp": false, "profile": null,
+      "initrdLuks": null, "stage2": null,
+      "unattendedReboot": "Policy undecided. Additional owner factors are optional recovery paths.",
+      "tailscaleEncryptState": true
+    },
+    {
+      "id": "hardened", "mvp": false, "profile": "stringent",
+      "initrdLuks": [0, 1, 2, 7], "stage2": [0, 1, 2, 7, 15],
+      "unattendedReboot": "Not unattended when TPM PIN is enabled (`ks-config` `stringent` defaults `requireTpmPin = true`, stopping every reboot in initrd). Unattended only if `requirePin = false` and both stages match.",
+      "tailscaleEncryptState": true
+    },
+    {
+      "id": "distributed", "mvp": false, "profile": "multi-node quorum",
+      "initrdLuks": null, "stage2": null,
+      "unattendedReboot": "Local policy applies per node. OpenBao also needs enough peers to unseal.",
+      "tailscaleEncryptState": true
+    }
+  ],
+  "tailscaleEncryptState": "PRD-0012 TR-1 requires TPM-bound node identity. With `--encrypt-state`, the same intact TPM can recover Tailscale state across PCR drift. Reachability assumes readable state on an unlocked root, networking, and a running `tailscaled` independent of withheld Stage-2 credentials. An initrd stop prevents normal daemon startup. TPM loss or reset can require re-registration.",
+  "verifyThenUnlock": {
+    "inspect": "Show the boot issue and affected stage. Unauthenticated PCRs self-reported by the NAS are diagnostic only and do not prove integrity; trustworthy remote verification requires a fresh TPM quote signed by an enrolled attestation key (unresolved prerequisite) plus independent confirmation of maintenance against a trusted baseline. Missing evidence or unexplained changes must keep secrets locked.",
+    "authorize": "After verification, authorize this specific unlock (bound to this NAS, stage, reviewed measurements, and a fresh challenge) with an enrolled Apple Secure Enclave key or optional YubiKey. For local offline recovery, restore trusted boot before entering the recovery kit after unexplained PCR 7 drift so recovery secrets are never entered into a tampered boot chain.",
+    "reseal": "Re-seal only after explicit approval of the verified new baseline. Preserve existing recovery access and confirm the next unattended boot."
+  },
+  "driftAssumptions": "Each row isolates one change on the original TPM. Real updates (especially BIOS updates) may change multiple PCRs or clear fTPM state. The table shows the first blocked stage. PCR 15 gates Stage-2 credentials only: an identical clone retains the same PCR 15 value, and without LUKS volume-key pinning (`fixate-volume-key=`, tracked as planned), a rogue root unlocked via password fallback can still unseal `1+7` or `0+1+2+7` LUKS keys.",
+  "driftEvents": [
+    {
+      "id": "reboot", "event": "Normal reboot", "pcr": null,
+      "essential": "none", "hardened": "none", "tailscale": "Yes (Essential; initrd PIN if Hardened requirePin=true)",
+      "action": "No approval needed on Essential. On Hardened with `requireTpmPin = true`, enter the TPM PIN at initrd."
+    },
+    {
+      "id": "os-update", "event": "OS, kernel, or bootloader update", "pcr": "4/11",
+      "essential": "none", "hardened": "none", "tailscale": "Yes",
+      "action": "No approval needed; PCRs 4 and 11 are currently unbound (an older kernel signed with a trusted Secure Boot key still satisfies 1+7)."
+    },
+    {
+      "id": "firmware", "event": "BIOS firmware update", "pcr": 0,
+      "essential": "none", "hardened": "initrd", "tailscale": "Essential only",
+      "action": "On Hardened, verify the firmware version and PCR change locally before recovery. Real BIOS updates may also change PCR 1/7 or clear fTPM."
+    },
+    {
+      "id": "uefi", "event": "UEFI configuration change", "pcr": 1,
+      "essential": "initrd", "hardened": "initrd", "tailscale": "No",
+      "action": "Restore prior settings or verify the intended change locally before recovery."
+    },
+    {
+      "id": "secure-boot", "event": "Secure Boot change or tampering", "pcr": 7,
+      "essential": "initrd", "hardened": "initrd", "tailscale": "No",
+      "action": "Reject unexplained changes. Restore trusted boot before entering recovery secrets, or verify an authorized key rotation locally."
+    },
+    {
+      "id": "disk-replace", "event": "Replacement root or credstore disk", "pcr": null,
+      "essential": "initrd", "hardened": "initrd", "tailscale": "No",
+      "action": "No TPM2 token or `tailscaled.state` exists on the replacement disk. Recover and reprovision locally using the offline recovery kit."
+    },
+    {
+      "id": "root-clone", "event": "Root or credstore clone with changed measurement", "pcr": 15,
+      "essential": "stage2", "hardened": "stage2", "tailscale": "Conditional",
+      "action": "If LUKS opened and `tailscaled.state` is readable, verify volume identity before releasing Stage-2 credentials; otherwise recover locally."
+    },
+    {
+      "id": "phone", "event": "Lost iPhone", "pcr": null,
+      "essential": "none", "hardened": "none", "tailscale": "Yes",
+      "action": "Use a second enrolled factor or the offline recovery kit. Revoke the lost device and pair a replacement. No PCR re-seal."
+    }
+  ],
+  "boundaries": {
+    "software-sim": "Subagents and CI use only isolated synthetic inputs, a simulated TPM (`swtpm`), a simulated hardware key (YubiKey fixture), and a software-emulated Apple Secure Enclave. No host signing bridges or real credentials. Simulation cannot establish physical presence, biometrics, or hardware key protection.",
+    "physical-hardware": "Operator only. Never run in CI or by subagents. Record physical evidence separately."
+  },
+  "testSurface": [
+    {
+      "id": "pairing", "mvp": true, "status": "planned", "verificationBoundary": "software-sim", "executionTier": "software-sim",
+      "refs": "PRD-0012 UC-6, FR-20",
+      "acceptance": "Pair a simulated Apple owner, issue an offline kit and recover from phone loss. Reject the revoked key."
+    },
+    {
+      "id": "bootstrap", "mvp": true, "status": "planned", "verificationBoundary": "software-sim", "executionTier": "software-sim",
+      "refs": "PRD-0012 FR-19",
+      "acceptance": "Repeat OpenBao bootstrap without replacing keys. Export only public anchors and reject registrar writes outside `ks-deploy-*` roles."
+    },
+    {
+      "id": "essential", "mvp": true, "status": "planned", "verificationBoundary": "software-sim", "executionTier": "software-sim",
+      "refs": "PRD-0012 TR-1, SR-7",
+      "acceptance": "Replay each Essential row under `swtpm`. Check unlock stage, Tailscale identity and reachability separately. Match the plain-language recovery state to declared and observed evidence, metrics and audit events."
+    },
+    {
+      "id": "approval", "mvp": true, "status": "planned", "verificationBoundary": "software-sim", "executionTier": "software-sim",
+      "refs": "ks/os#168, ks/os#173, RQ-0168",
+      "acceptance": "Verify simulated approvals against the reviewed action and boot evidence. Reject forged/unattested PCR evidence, unknown drift, cancellation, altered requests, expiry, replay and test roots under production policy."
+    },
+    {
+      "id": "apple", "mvp": true, "status": "planned", "verificationBoundary": "physical-hardware", "executionTier": "physical-hardware",
+      "refs": "PRD-0012 FR-20, ks/os#173, RQ-0168",
+      "acceptance": "Verify Apple Secure Enclave enrollment, Face ID or Touch ID gating, cancellation and recovery after biometric changes on both a physical iPhone and a physical Mac."
+    },
+    {
+      "id": "nas-hardware", "mvp": true, "status": "planned", "verificationBoundary": "physical-hardware", "executionTier": "physical-hardware",
+      "refs": "PRD-0010, PRD-0012 TR-1, RQ-0168",
+      "acceptance": "Verify unattended Essential reboot, PCR stability across OS updates, and real PCR drift recovery on the physical two-bay KS NAS hardware."
+    },
+    {
+      "id": "yubikey", "mvp": false, "status": "planned", "verificationBoundary": "physical-hardware", "executionTier": "physical-hardware",
+      "refs": "ks/os#168, RQ-0168",
+      "acceptance": "Verify optional YubiKey presence, touch, configured PIN enforcement and recovery with a second enrolled factor."
+    },
+    {
+      "id": "deferred", "mvp": false, "status": "planned", "verificationBoundary": "software-sim", "executionTier": "software-sim",
+      "refs": "PRD-0012 TR-1, FR-20",
+      "acceptance": "Replay Hardened drift (including TPM PIN gating), exercise optional recovery factors and deny distributed unseal below quorum."
+    }
+  ]
+}

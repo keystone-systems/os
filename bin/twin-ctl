@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Keep the Kata job available for ks-twin's kubectl exec.
+if [[ $# == 1 && $1 == serve ]]; then
+  sleep infinity &
+  idle=$!
+  trap 'kill "$idle" 2>/dev/null || true; exit 0' TERM INT
+  wait "$idle"
+  exit 0
+fi
+if [[ $# -ge 1 && $1 == wait-ready ]]; then
+  shift
+  if [[ $# -eq 2 && $1 == --timeout && $2 =~ ^[0-9]+$ && $2 -gt 0 ]]; then
+    shift 2
+  elif [[ $# -ne 0 ]]; then
+    echo 'Usage: twin-ctl wait-ready [--timeout N]' >&2
+    exit 2
+  fi
+  for tool in node swtpm tpm2_startup tpm2_createprimary tpm2_flushcontext tpm2_pcrextend tpm2_quote tpm2_checkquote; do
+    command -v "$tool" >/dev/null || { echo "twin-ctl: missing $tool" >&2; exit 1; }
+  done
+  probe="$(mktemp -d "${TMPDIR:-/tmp}/twin-ready-XXXXXX")"
+  rmdir "$probe"
+  exit 0
+fi
+if [[ $# != 3 || $1 != test || $2 != --suite || $3 != essential ]]; then
+  echo 'Usage: twin-ctl <serve | wait-ready [--timeout N] | test --suite essential>' >&2
+  exit 2
+fi
+root="$(dirname "$(realpath "$0")")/.."
+exec node "$root/scripts/run-essential-twin-smoke.mjs" --require-swtpm

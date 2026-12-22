@@ -1,0 +1,115 @@
+name: Essential digital twin
+
+# Offline: bin/act-essential-twin -P ubuntu-latest=-self-hosted -e tests/fixtures/act-essential-twin-event.json
+# Local Kata: use --input mode=kata-twin, --var TWIN_IMAGE=..., --env KS_TWIN_LOCAL=1, and a bind-mounted
+#   kubeconfig (--env KUBECONFIG=...) instead of -e.
+# Kata requires a runner with kubectl and the namespace-aware ks/services ks-twin.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Run the software smoke locally or in a Kata pod
+        type: choice
+        options: [local-smoke, kata-twin]
+        default: local-smoke
+
+env:
+  DEV_NAMESPACE: ${{ vars.DEV_NAMESPACE || 'ncrmro-development' }}
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check Essential software fixtures
+        env:
+          MODE: ${{ inputs.mode || github.event.inputs.mode || 'local-smoke' }}
+        run: |
+          set -euo pipefail
+          [[ "$MODE" == local-smoke || "$MODE" == kata-twin ]]
+          node scripts/generate-pcr-matrix.mjs --check
+          node scripts/run-essential-twin-smoke.mjs
+
+  kata:
+    needs: smoke
+    if: (inputs.mode || github.event.inputs.mode) == 'kata-twin' && (env.KS_TWIN_LOCAL == '1' || github.ref == 'refs/heads/main')
+    runs-on: ${{ vars.TWIN_RUNNER || 'ubuntu-latest' }}
+    enable-openid-connect: true
+    timeout-minutes: 15
+    steps:
+      - name: Run one isolated NAS and tear it down
+        env:
+          TWIN_IMAGE: ${{ vars.TWIN_IMAGE }}
+          TWIN_RUNTIME_CLASS: ${{ vars.TWIN_RUNTIME_CLASS || 'kata-nested' }}
+          K8S_API_SERVER: ${{ vars.K8S_API_SERVER }}
+          K8S_CA_CERT: ${{ vars.K8S_CA_CERT }}
+          OIDC_AUDIENCE: ${{ vars.K8S_OIDC_AUDIENCE || 'kubernetes-ocean' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$DEV_NAMESPACE" =~ ^[a-z0-9][a-z0-9-]*-development$ && ${#DEV_NAMESPACE} -le 63 ]]
+          [[ "$TWIN_IMAGE" =~ ^[^[:space:]]+@sha256:[a-f0-9]{64}$ ]] || {
+            echo 'Set TWIN_IMAGE to the published image by digest.' >&2
+            exit 1
+          }
+          command -v ks-twin >/dev/null || { echo "Install the namespace-aware ks-twin on TWIN_RUNNER." >&2; exit 1; }
+          command -v kubectl >/dev/null
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          if [[ "${KS_TWIN_LOCAL:-0}" == 1 ]]; then
+            : "${KUBECONFIG:?Mount an explicit kubeconfig for local Kata testing}"
+            [[ -f "$KUBECONFIG" && -r "$KUBECONFIG" ]]
+          else
+            : "${ACTIONS_ID_TOKEN_REQUEST_URL:?Forgejo Actions OIDC URL required}"
+            : "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:?Forgejo Actions OIDC token required}"
+            : "${K8S_API_SERVER:?Set K8S_API_SERVER}" "${K8S_CA_CERT:?Set K8S_CA_CERT}"
+            export KUBECONFIG="$work/kubeconfig"
+            node --input-type=module > "$KUBECONFIG" <<'JS'
+          const env = process.env;
+          const url = new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL);
+          url.searchParams.set('audience', env.OIDC_AUDIENCE);
+          const response = await fetch(url, {
+            headers: { Authorization: 'Bearer ' + env.ACTIONS_ID_TOKEN_REQUEST_TOKEN },
+            redirect: 'error',
+          });
+          if (!response.ok) throw new Error('OIDC request failed: ' + response.status);
+          const { value: token } = await response.json();
+          if (typeof token !== 'string' || !token) throw new Error('Missing OIDC token');
+          if (new URL(env.K8S_API_SERVER).protocol !== 'https:') throw new Error('HTTPS required');
+          console.log(JSON.stringify({
+            apiVersion: 'v1', kind: 'Config', 'current-context': 'ocean',
+            clusters: [{ name: 'ocean', cluster: {
+              server: env.K8S_API_SERVER, 'certificate-authority-data': Buffer.from(env.K8S_CA_CERT).toString('base64'),
+            } }],
+            contexts: [{ name: 'ocean', context: { cluster: 'ocean', user: 'ci', namespace: env.DEV_NAMESPACE } }],
+            users: [{ name: 'ci', user: { token } }],
+          }));
+          JS
+            unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          fi
+          id="essential-${GITHUB_RUN_ID:-1}-${GITHUB_RUN_ATTEMPT:-1}-$RANDOM"
+          uid_file="$work/twin.uid"
+          twin() {
+            ks-twin --kubeconfig "$KUBECONFIG" "$1" --id "$id" --namespace "$DEV_NAMESPACE" "${@:2}"
+          }
+          cleanup() {
+            local status=$?
+            if [[ -s "$uid_file" ]]; then
+              twin down --uid "$(cat "$uid_file")" || status=1
+            fi
+            rm -rf -- "$work"
+            exit "$status"
+          }
+          trap cleanup EXIT
+          twin up \
+            --runtime-class "$TWIN_RUNTIME_CLASS" \
+            --nodes nas \
+            --cpu 1 \
+            --memory 1 \
+            --storage 4 \
+            --uid-file "$uid_file" \
+            --image "$TWIN_IMAGE"
+          twin test --suite essential
