@@ -120,8 +120,7 @@ See `docs/os/hardware-keys.md` for the enrollment workflow.
 | systemd-resolved | `keystone.os.services.resolved`        | Required for Tailscale MagicDNS          |
 | Containers       | `keystone.os.containers.enable`        | Podman + fuse-overlayfs for ZFS          |
 | Tailscale        | `keystone.os.tailscale`                | VPN client                               |
-| iPhone Tether    | `keystone.os.iphoneTether.enable`      | libimobiledevice + usbmuxd               |
-| Ollama           | `keystone.os.ollama`                   | LLM runtime                              |
+| Apple            | `keystone.os.apple.enable`             | iPhone USB tethering + Time Machine      |
 
 ## Deployment Patterns
 

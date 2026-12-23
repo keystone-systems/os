@@ -233,10 +233,6 @@
             self = self;
           };
           virtualMachineUnit = import ./tests/unit/virtual-machine.nix { inherit pkgs; };
-          ollamaZfsDataset = import ./tests/module/ollama-zfs-dataset.nix {
-            inherit pkgs lib;
-            self = self;
-          };
           zfsDatasetMigration = import ./tests/integration/zfs-dataset-migration.nix {
             inherit pkgs;
             self = self;
@@ -246,10 +242,6 @@
             self = self;
           };
           deviceBackupsEvaluation = import ./tests/module/device-backups-evaluation.nix {
-            inherit pkgs lib;
-            self = self;
-          };
-          cachedUserShareEvaluation = import ./tests/module/cached-user-share-evaluation.nix {
             inherit pkgs lib;
             self = self;
           };
@@ -322,9 +314,6 @@
             inherit pkgs lib self;
           };
 
-          alloyGracefulShutdown = import ./tests/module/alloy-graceful-shutdown.nix {
-            inherit pkgs lib self;
-          };
           themeHookTransaction = import ./tests/module/theme-hook-transaction.nix {
             inherit
               pkgs
@@ -342,11 +331,9 @@
           zfs-dataset-registry = zfsDatasetRegistry;
           zvol-storage-evaluation = zvolStorageEvaluation;
           virtual-machine-unit = virtualMachineUnit;
-          ollama-zfs-dataset = ollamaZfsDataset;
           zfs-dataset-migration = zfsDatasetMigration;
           zrepl-backup-evaluation = zreplBackupEvaluation;
           device-backups-evaluation = deviceBackupsEvaluation;
-          cached-user-share-evaluation = cachedUserShareEvaluation;
           tailscale-tpm-evaluation = tailscaleTpmEvaluation;
           encrypted-pools-evaluation = encryptedPoolsEvaluation;
           trust-collector-evaluation = trustCollectorEvaluation;
@@ -441,7 +428,6 @@
             python3 ${./tests/module/test-ks-systest.py} ${./bin/ks-systest} ${./dashboards/keystone-dashboard-systest.yaml}
             touch "$out"
           '';
-          alloy-graceful-shutdown = alloyGracefulShutdown;
           theme-hook-transaction = themeHookTransaction;
           ks-hardware-key-register = ksHardwareKeyRegister;
           ks-age-identity = ksAgeIdentity;
@@ -458,9 +444,7 @@
           };
         };
       # Slow to evaluate or build; too slow for `nix flake check`.
-      buildTestNames = [
-        "cached-user-share-evaluation"
-      ];
+      buildTestNames = [ ];
       # NixOS VM tests, which need KVM.
       vmTestNames = [
         "operator-fleet-boot"
@@ -562,9 +546,6 @@
         # Shared domain option (keystone.domain)
         domain = ./modules/domain.nix;
 
-        # Shared service registry (keystone.services.*) — declares which host runs each service
-        services = ./modules/services.nix;
-
         # Shared host registry (keystone.hosts) — host identity and connection metadata
         hosts = ./modules/hosts.nix;
 
@@ -589,7 +570,6 @@
             lanzaboote.nixosModules.lanzaboote
             sops-nix.nixosModules.sops
             ./modules/domain.nix
-            ./modules/services.nix
             ./modules/hosts.nix
             terminal.lib.sharedModules.experimental
             terminal.lib.sharedModules.repos
@@ -627,12 +607,11 @@
           ];
         };
 
-        # Server module - host role only (domain, service registry, secrets
-        # interface, Headscale DNS options). Applications run in Kubernetes.
+        # Server module - host role only (domain and secrets interface).
+        # Applications run in Kubernetes.
         server = {
           imports = [
             ./modules/domain.nix
-            ./modules/services.nix
             # Secrets interface — keystone.secrets.provided (its backend
             # defines sops.*, so the sops-nix module must come along).
             sops-nix.nixosModules.sops
@@ -662,10 +641,6 @@
             ./modules/os/hardware-key.nix
           ];
         };
-
-        # Headscale DNS and ACL import — feed records and rules to the headscale host
-        headscale-dns = ./modules/server/headscale/dns-import.nix;
-        headscale-acl = ./modules/server/headscale/acl-import.nix;
 
         # Shared digital-twin override contract (used by lib.mkTwin)
         twin = ./modules/os/twin.nix;

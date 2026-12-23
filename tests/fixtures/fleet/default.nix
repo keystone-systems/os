@@ -134,7 +134,6 @@ in
       };
       modules = [
         self.nixosModules.server
-        self.nixosModules.headscale-acl
         headscale.server
         commonModule
       ];

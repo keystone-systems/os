@@ -1,7 +1,7 @@
 # Keystone OS SMART Textfile Metrics Module [EXPERIMENTAL]
 #
 # Exports numeric SMART health and NVMe endurance metrics atomically to
-# `keystone.os.observability.nodeExporter.textfileDirectory` (`/var/lib/prometheus-node-exporter/smartmon.prom`)
+# `keystone.os.observability.smartMetrics.textfileDirectory` (`/var/lib/prometheus-node-exporter/smartmon.prom`)
 # so both standalone NixOS node-exporter and Kubernetes DaemonSet node-exporter
 # scrape them with zero extra firewall ports (including roaming laptops).
 #
@@ -18,7 +18,7 @@
 let
   osCfg = config.keystone.os;
   cfg = osCfg.observability.smartMetrics;
-  textfileDirectory = osCfg.observability.nodeExporter.textfileDirectory;
+  textfileDirectory = toString cfg.textfileDirectory;
   outputPath = "${textfileDirectory}/smartmon.prom";
 in
 {
@@ -27,6 +27,13 @@ in
       numeric SMART health and NVMe endurance Prometheus textfile collector
       (opt-in for physical hosts with SMART-capable NVMe/SATA/SAS storage)
     '';
+
+    textfileDirectory = lib.mkOption {
+      type = lib.types.path;
+      default = osCfg.metrics.textfileDirectory;
+      defaultText = lib.literalExpression "config.keystone.os.metrics.textfileDirectory";
+      description = "Directory for Prometheus textfile collector metrics.";
+    };
 
     interval = lib.mkOption {
       type = lib.types.str;
@@ -54,9 +61,9 @@ in
 
     environment.systemPackages = [ pkgs.smartmontools ];
 
-    systemd.tmpfiles.rules = [
+    systemd.tmpfiles.rules = lib.optional (cfg.textfileDirectory != osCfg.metrics.textfileDirectory) (
       "d ${textfileDirectory} 0755 root root -"
-    ];
+    );
 
     systemd.services.keystone-smartmon-metrics = {
       description = "Export numeric SMART health and NVMe endurance metrics";

@@ -228,7 +228,6 @@ in
     ../keys.nix
     ../hardware-keys.nix
     ../secrets.nix
-    ./notifications.nix
     ./storage.nix
     ./zfs-datasets.nix
     ./zfs-encrypted-pools.nix
@@ -246,7 +245,6 @@ in
     ./remote-administration.nix
     ./fleet-activation.nix
     ./operator-fleet.nix
-    ./uhk.nix
     ./remote-unlock.nix
     ./users.nix
     ./dotfiles-preflight.nix
@@ -255,15 +253,11 @@ in
     ./airplay.nix
     ./hypervisor.nix
     ./iphone-tether.nix
-    ./ollama.nix
     ./tailscale.nix
     ./containers.nix
     ./k3s.nix
-    ./alloy.nix
-    ./observability.nix
     ./smart-metrics.nix
     ./zfs-backup.nix
-    ./cached-user-share.nix
   ];
 
   options.keystone.os = {
@@ -649,12 +643,27 @@ in
       };
     };
 
-    # iPhone USB tethering
+    # Shared Prometheus textfile collector directory
+    metrics = {
+      textfileDirectory = mkOption {
+        type = types.path;
+        default = "/var/lib/prometheus-node-exporter";
+        description = "Shared directory for Prometheus node-exporter textfile collector metrics.";
+      };
+    };
+
+    # Apple device integration
+    apple = {
+      enable = mkEnableOption "Apple device integration (iPhone USB tethering and Time Machine backups)";
+    };
+
+    # iPhone USB tethering (gated by keystone.os.apple.enable, off by default on servers)
     iphoneTether = {
       enable = mkOption {
         type = types.bool;
-        default = false;
-        description = "Enable iOS USB tethering/hotspot support via libimobiledevice and usbmuxd";
+        default = cfg.apple.enable && cfg.hostKind != "server";
+        defaultText = literalExpression ''config.keystone.os.apple.enable && config.keystone.os.hostKind != "server"'';
+        description = "Enable iOS USB tethering/hotspot support via libimobiledevice and usbmuxd (requires keystone.os.apple.enable = true)";
       };
     };
 
@@ -881,6 +890,11 @@ in
       optional (binaryCache.usable cfg.binaryCaches.ksSystems) cfg.binaryCaches.ksSystems.publicKey
       ++ map (cache: cache.publicKey) enabledExtraBinaryCaches
     );
+
+    # Single authoritative tmpfiles rule for the shared Prometheus textfile directory.
+    systemd.tmpfiles.rules = [
+      "d ${toString cfg.metrics.textfileDirectory} 0755 root root -"
+    ];
 
     # Assertions for configuration validation
     assertions = [

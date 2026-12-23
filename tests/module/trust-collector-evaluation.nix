@@ -102,19 +102,19 @@ let
   defaultDeclaredScript = cfg.system.activationScripts.keystone-trust-declared-metrics.text;
   customDeclaredScript = declaredCustom.system.activationScripts.keystone-trust-declared-metrics.text;
 
-  # Collector remains enabled when tpm.enable = false if encryptedPools or observability is enabled.
+  # Collector remains enabled when tpm.enable = false if encryptedPools or trustCollector is enabled.
   noTpmWithPools = evalConfig {
     keystone.os.tpm.enable = lib.mkForce false;
   };
-  noTpmWithObs = evalConfig {
+  noTpmWithCollector = evalConfig {
     keystone.os.tpm.enable = lib.mkForce false;
     keystone.os.storage.encryptedPools.ocean.enable = lib.mkForce false;
     keystone.os.storage.encryptedPools.lake.enable = lib.mkForce false;
-    keystone.os.observability.enable = true;
+    keystone.os.trustCollector.enable = true;
   };
-  obsTextfileRules = builtins.filter (
+  collectorTextfileRules = builtins.filter (
     r: lib.hasInfix "/var/lib/prometheus-node-exporter" r
-  ) noTpmWithObs.systemd.tmpfiles.rules;
+  ) noTpmWithCollector.systemd.tmpfiles.rules;
 
   assertEq =
     name: actual: expected:
@@ -154,7 +154,7 @@ let
       true
     )
     (assertEq "keystone-seal-credential omitted when tpm disabled" (
-      !(hasPkg "keystone-seal-credential" noTpmWithObs.environment.systemPackages)
+      !(hasPkg "keystone-seal-credential" noTpmWithCollector.environment.systemPackages)
     ) true)
     (assertEq "legacy keystone-tpm-check retired" (!(cfg.systemd.services ? keystone-tpm-check)) true)
     (assertEq "after required encrypted pool" (builtins.elem "ocean-crypt-load-key.service" svc.after)
@@ -169,11 +169,11 @@ let
     (assertEq "collector enabled with tpm=false and encryptedPools" (
       noTpmWithPools.systemd.services ? keystone-trust-collector
     ) true)
-    (assertEq "collector enabled with tpm=false and observability=true" (
-      noTpmWithObs.systemd.services ? keystone-trust-collector
+    (assertEq "collector enabled with tpm=false and trustCollector=true" (
+      noTpmWithCollector.systemd.services ? keystone-trust-collector
     ) true)
-    (assertEq "single textfile tmpfiles rule when observability enabled"
-      (builtins.length obsTextfileRules)
+    (assertEq "single textfile tmpfiles rule when trustCollector enabled"
+      (builtins.length collectorTextfileRules)
       1
     )
   ];

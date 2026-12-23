@@ -37,10 +37,7 @@ let
   enabledCfg = evalConfig {
     swapDevices = [ { device = "/dev/disk/by-label/swap"; } ];
     keystone.os.zram.enable = false;
-    keystone.os.observability = {
-      enable = true;
-      smartMetrics.enable = true;
-    };
+    keystone.os.observability.smartMetrics.enable = true;
     keystone.os.nvmeEndurance = {
       enable = true;
       tmpfsTmp.size = "4G";

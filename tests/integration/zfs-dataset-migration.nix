@@ -23,23 +23,28 @@ pkgs.testers.nixosTest {
         storage = {
           enable = false;
           type = "zfs";
-        };
-        services.ollama = {
-          enable = true;
-          acceleration = null;
-          zfsDataset = {
-            enable = true;
-            refquota = "32M";
+          zfs.datasets."rpool/crypt/system/var/lib/ollama" = {
+            class = "cache";
+            mountpoint = "/var/lib/private/ollama";
+            preserveExisting = true;
+            properties = {
+              recordsize = "1M";
+              refquota = "32M";
+              "com.sun:auto-snapshot" = "false";
+            };
           };
         };
       };
 
-      # Avoid starting the real server; this test only needs its dependency edge.
-      services.ollama.package = lib.mkForce (
-        pkgs.writeShellScriptBin "ollama" "exec ${pkgs.coreutils}/bin/sleep infinity"
-      );
-      systemd.services.ollama.serviceConfig.ExecStart =
-        lib.mkForce "${pkgs.coreutils}/bin/sleep infinity";
+      systemd.tmpfiles.rules = [ "d /var/lib/private 0700 root root -" ];
+
+      # Dummy dependent service to verify ordering against keystone-zfs-datasets.service.
+      systemd.services.ollama = {
+        after = [ "keystone-zfs-datasets.service" ];
+        requires = [ "keystone-zfs-datasets.service" ];
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
+      };
     };
 
   testScript = ''

@@ -287,15 +287,11 @@ in
       optional = false;
     };
 
-    # Register TPM enrollment notification via the keystone notification system.
-    # The keystone-trust-collector service writes the marker file when TPM is
-    # enrolled; the notification is suppressed automatically once enrollment is
-    # complete.
-    keystone.os.notifications.items = [
-      {
-        id = "tpm-enrollment";
-        title = "TPM Enrollment Required";
-        body = ''
+    # Display TPM enrollment reminder at interactive shell login until
+    # keystone-trust-collector writes the enrollment marker file.
+    environment.interactiveShellInit =
+      let
+        tpmBannerFile = pkgs.writeText "keystone-tpm-enrollment-banner" ''
           +--------------------------------------------------------------------------+
           | [!] WARNING: TPM ENROLLMENT NOT CONFIGURED                              |
           +--------------------------------------------------------------------------+
@@ -316,13 +312,14 @@ in
           |   * Disk will unlock automatically via TPM on boot                      |
           |   * Recovery credential available if TPM fails                          |
           |                                                                          |
-          | Documentation: /usr/share/doc/keystone/tpm-enrollment.md                |
-          |                                                                          |
           +--------------------------------------------------------------------------+
         '';
-        markerFile = "/var/lib/keystone/tpm-enrollment-complete";
-      }
-    ];
+      in
+      ''
+        if [[ ! -f /var/lib/keystone/tpm-enrollment-complete ]]; then
+          cat ${tpmBannerFile}
+        fi
+      '';
 
     # SECURITY: TPM auto-unlock is not active until explicit enrollment via one of
     # the commands below. The tpm2-device=auto crypttab hint in storage.nix tells

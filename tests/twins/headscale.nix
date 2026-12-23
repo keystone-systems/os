@@ -25,11 +25,11 @@ in
   server =
     { config, ... }:
     {
-      keystone.headscale = {
-        enable = true;
+      environment.etc."headscale/acl.hujson".text = builtins.toJSON {
         tagOwners."tag:server" = [ "twin@" ];
-        staticACLs = [
+        acls = [
           {
+            action = "accept";
             src = [ "*" ];
             dst = [ "*:*" ];
           }

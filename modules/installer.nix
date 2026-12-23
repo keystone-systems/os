@@ -92,7 +92,6 @@ in
             # defines sops.secrets even behind mkIf, and NixOS checks option paths exist
             keystoneInputs.sops-nix.nixosModules.sops
             ./domain.nix
-            ./services.nix
             ./hosts.nix
             ./os
             ./iso-installer.nix

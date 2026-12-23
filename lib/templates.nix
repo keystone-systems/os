@@ -190,11 +190,10 @@ let
       ...
     }@args:
     let
-      # Mac homeConfigurations are standalone — they do not share a NixOS
-      # evaluation with the fleet, so the `modules/services.nix` defaults
-      # never fire here. Read keystoneServices.vaultwarden.{host,domain}
-      # directly; only enable rbw when both are explicit (otherwise rbw
-      # would silently target the official Bitwarden service).
+      # Mac homeConfigurations are standalone — read
+      # keystoneServices.vaultwarden.{host,domain} directly; only enable rbw
+      # when both are explicit (otherwise rbw would silently target the
+      # official Bitwarden service).
       vaultwarden = keystoneServices.vaultwarden or { };
       vwBaseUrl = if (vaultwarden.domain or null) != null then "https://${vaultwarden.domain}" else "";
       enableVwSecrets =
@@ -982,7 +981,6 @@ rec {
               # the host if you need to override a sub-key.
               specialArgs = sharedSpecialArgs // (hostCfg.specialArgs or { });
               config = lib.recursiveUpdate mergedConfig {
-                keystone.services = keystoneServices;
                 keystone.update.channel = lib.mkDefault hostUpdateChannel;
               };
               modules = [

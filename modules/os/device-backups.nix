@@ -23,8 +23,10 @@ let
     unique
     ;
   cfg = config.keystone.os.storage;
+  appleEnabled = config.keystone.os.apple.enable;
   backups = cfg.deviceBackups;
   backupList = attrValues backups;
+  hasTimeMachineBackups = builtins.any (backup: backup.kind == "time-machine") backupList;
   backupPools = unique (map (backup: backup.pool) backupList);
   allowedNetworks = unique (concatMap (backup: backup.allowedNetworks) backupList);
   users = unique (map (backup: backup.auth.user) backupList);
@@ -46,9 +48,9 @@ let
         browseable = "yes";
         "create mask" = "0600";
         "directory mask" = "0700";
-        "vfs objects" = "catia fruit streams_xattr";
       }
-      // lib.optionalAttrs (backup.kind == "time-machine") {
+      // lib.optionalAttrs (appleEnabled && backup.kind == "time-machine") {
+        "vfs objects" = "catia fruit streams_xattr";
         "fruit:time machine" = "yes";
         "fruit:time machine max size" = backup.quota;
       }
@@ -61,7 +63,7 @@ in
     description = "Per-device file and Time Machine backup datasets exported by Samba.";
     type = types.attrsOf (
       types.submodule (
-        { name, ... }:
+        { name, ... }@sub:
         {
           options = {
             pool = mkOption {
@@ -86,7 +88,8 @@ in
             };
             shareName = mkOption {
               type = types.str;
-              default = "timemachine-${name}";
+              default = if sub.config.kind == "time-machine" then "timemachine-${name}" else "backup-${name}";
+              defaultText = lib.literalExpression ''if config.kind == "time-machine" then "timemachine-''${name}" else "backup-''${name}"'';
               description = "Unique Samba share name.";
             };
             auth = {
@@ -124,6 +127,10 @@ in
             builtins.length (map (backup: backup.shareName) backupList)
             == builtins.length (unique (map (backup: backup.shareName) backupList));
           message = "Device backup Samba share names MUST be unique.";
+        }
+        {
+          assertion = !hasTimeMachineBackups || appleEnabled;
+          message = "Device backups with kind = \"time-machine\" require keystone.os.apple.enable = true.";
         }
         {
           assertion = builtins.all (
@@ -190,6 +197,8 @@ in
           "map to guest" = "bad user";
           "server smb encrypt" = "required";
           "server min protocol" = "SMB3_00";
+        }
+        // lib.optionalAttrs appleEnabled {
           "fruit:aapl" = "yes";
           "fruit:nfs_aces" = "no";
           "fruit:copyfile" = "no";

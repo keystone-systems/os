@@ -394,26 +394,6 @@ in
                       userEmail = mkDefault userCfg.email;
                       # Bridge SSH public keys from keystone.keys for allowed_signers
                       sshPublicKeys = mkDefault (if keysCfg ? ${username} then keysCfg.${username}.allKeys else [ ]);
-                      forgejo.enable = mkDefault (config.keystone.services.git.host != null);
-                    };
-
-                    # rbw (Bitwarden CLI) auto-enables when the fleet declares
-                    # a Vaultwarden host AND a domain (otherwise rbw would
-                    # silently fall back to the official Bitwarden service).
-                    secrets = {
-                      enable = mkDefault (
-                        userCfg.terminal.enable
-                        && userCfg.email != null
-                        && config.keystone.services.vaultwarden.host != null
-                        && config.keystone.services.vaultwarden.domain != null
-                      );
-                      email = mkDefault (if userCfg.email != null then userCfg.email else "");
-                      baseUrl = mkDefault (
-                        if config.keystone.services.vaultwarden.domain != null then
-                          "https://${config.keystone.services.vaultwarden.domain}"
-                        else
-                          ""
-                      );
                     };
 
                     sshAutoLoad.enable = mkDefault userCfg.sshAutoLoad.enable;
@@ -424,7 +404,6 @@ in
                     # Desktop configuration (Hyprland) — only set when desktop NixOS module is imported
                     keystone.desktop = mkIf userCfg.desktop.enable {
                       enable = mkDefault true;
-                      uhk.enable = mkDefault config.keystone.hardware.uhk.enable;
                       # hyprland.{modifierKey,capslockAsControl} bridging removed:
                       # the HM settings-generation options were deleted in the
                       # ks.systems/desktop extraction — keybinds/input now live in

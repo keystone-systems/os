@@ -206,9 +206,6 @@ let
           initialPassword = "changeme";
         };
         defaults.timeZone = "UTC";
-        keystoneServices = {
-          git.host = "vps";
-        };
         hosts = {
           vps = {
             kind = "server";

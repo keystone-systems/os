@@ -15,13 +15,23 @@ let
   cfg = osCfg.iphoneTether;
 in
 {
-  config = mkIf (osCfg.enable && cfg.enable) {
-    # iPhone USB tethering support
-    environment.systemPackages = [
-      pkgs.libimobiledevice
-    ];
+  config = mkMerge [
+    (mkIf osCfg.enable {
+      assertions = [
+        {
+          assertion = !cfg.enable || osCfg.apple.enable;
+          message = "keystone.os.iphoneTether.enable requires keystone.os.apple.enable = true.";
+        }
+      ];
+    })
+    (mkIf (osCfg.enable && osCfg.apple.enable && cfg.enable) {
+      # iPhone USB tethering support
+      environment.systemPackages = [
+        pkgs.libimobiledevice
+      ];
 
-    # USB multiplexer daemon needed for iOS device communication
-    services.usbmuxd.enable = true;
-  };
+      # USB multiplexer daemon needed for iOS device communication
+      services.usbmuxd.enable = true;
+    })
+  ];
 }

@@ -18,10 +18,15 @@ let
   osCfg = config.keystone.os;
   cfg = osCfg.trustCollector;
 
-  enabled = osCfg.enable && (osCfg.tpm.enable || cfg.volumes != [ ] || osCfg.observability.enable);
-  textfileDir = toString osCfg.observability.nodeExporter.textfileDirectory;
-  observabilityCreatesTextfileDir =
-    osCfg.observability.enable && osCfg.observability.nodeExporter.enable;
+  enabled =
+    osCfg.enable
+    && (
+      cfg.enable
+      || osCfg.tpm.enable
+      || cfg.volumes != [ ]
+      || config.services.prometheus.exporters.node.enable
+    );
+  textfileDir = toString cfg.textfileDirectory;
 
   collectorVolumes = map (v: {
     inherit (v)
@@ -119,6 +124,15 @@ let
 in
 {
   options.keystone.os.trustCollector = {
+    enable = mkEnableOption "host trust posture collector (also auto-enabled when TPM, encrypted pools, or Prometheus node exporter are enabled)";
+
+    textfileDirectory = mkOption {
+      type = types.path;
+      default = config.keystone.os.metrics.textfileDirectory;
+      defaultText = literalExpression "config.keystone.os.metrics.textfileDirectory";
+      description = "Directory for Prometheus textfile collector metrics.";
+    };
+
     volumes = mkOption {
       type = types.listOf (
         types.submodule {
@@ -156,13 +170,15 @@ in
   };
 
   config = mkIf enabled {
-    # Create state and cryptsetup metadata lock directories (and textfile dir
-    # when observability.nodeExporter is not already creating it).
+    # Create state and cryptsetup metadata lock directories (the default textfile
+    # directory is created centrally by keystone.os.metrics.textfileDirectory).
     systemd.tmpfiles.rules = [
       "d /var/lib/keystone 0755 root root -"
       "d /run/cryptsetup 0700 root root -"
     ]
-    ++ optional (!observabilityCreatesTextfileDir) "d ${textfileDir} 0755 root root -";
+    ++ optional (cfg.textfileDirectory != config.keystone.os.metrics.textfileDirectory) (
+      "d ${textfileDir} 0755 root root -"
+    );
 
     # Atomically write declared trust posture as a real 0644 file on every boot
     # and nixos-rebuild switch (systemd-tmpfiles C+ does not overwrite existing
@@ -170,7 +186,7 @@ in
     system.activationScripts.keystone-trust-declared-metrics = {
       deps = [ "specialfs" ];
       text = ''
-        ${pkgs.coreutils}/bin/mkdir -p ${escapeShellArg textfileDir}
+        ${pkgs.coreutils}/bin/install -d -m 0755 -o root -g root ${escapeShellArg textfileDir}
         tmp="$(${pkgs.coreutils}/bin/mktemp -p ${escapeShellArg textfileDir} .keystone_trust_declared.prom.XXXXXX)"
         ${pkgs.coreutils}/bin/install -m 0644 -o root -g root ${declaredPromFile} "$tmp"
         ${pkgs.coreutils}/bin/mv -Tf "$tmp" ${escapeShellArg "${textfileDir}/keystone_trust_declared.prom"}
