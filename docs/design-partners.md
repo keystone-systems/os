@@ -20,7 +20,7 @@ repository mirrors publicly).
     convergence, or silent privilege escalation.
   - Dependency on GitHub Actions or third-party cloud CI for signing/trust.
 
-## 2. NAS Appliance Pilot Partner (`Gablick` — User 2)
+## 2. NAS Appliance Pilot Partner (`Pilot Partner A` — User 2)
 
 - **Role:** First external consumer design partner for the 2-bay Keystone NAS
   photo-backup and Trip Stories pilot (`PRD-0010`).
@@ -41,4 +41,4 @@ repository mirrors publicly).
 - **Ship to `v0.1.0-alpha.*`** only when Operator Reference Fleet checks pass.
 - **Promote to `v0.1.x` / `v1.0.0`** only when both partners' acceptance gates
   (`U1-*` and `U2-*`) are green and the change does not add friction to
-  Gablick's under-5-minute zero-CLI NAS experience.
+  the under-5-minute zero-CLI NAS pilot experience.
