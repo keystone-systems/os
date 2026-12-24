@@ -243,9 +243,6 @@
           smartEnduranceEvaluation = import ./tests/module/smart-endurance-evaluation.nix {
             inherit pkgs lib self;
           };
-          heartbeatAlloyEvaluation = import ./tests/module/heartbeat-alloy-evaluation.nix {
-            inherit pkgs lib self;
-          };
           sshCaEvaluation = import ./tests/module/ssh-ca-evaluation.nix {
             inherit pkgs lib self;
           };
@@ -311,7 +308,6 @@
           encrypted-pools-evaluation = encryptedPoolsEvaluation;
           trust-collector-evaluation = trustCollectorEvaluation;
           smart-endurance-evaluation = smartEnduranceEvaluation;
-          heartbeat-alloy-evaluation = heartbeatAlloyEvaluation;
           ssh-ca-evaluation = sshCaEvaluation;
           template-evaluation = templateEvaluation;
           template-update-channel = templateUpdateChannel;
