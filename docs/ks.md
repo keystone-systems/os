@@ -54,13 +54,17 @@ Build and activate the current local state. No pull, no relock, no push.
 ### `ks update`
 
 ```bash
-ks update [--dev] [--lock] [--boot] [HOSTS]
+ks update [--dry-run] [--dev] [--lock] [--boot] [HOSTS]
 ```
 
-Pull, relock, build, deploy, and push. Lock mode is the default.
+Pull, build, and deploy **all fleet hosts** declared in the flake (or an explicit
+comma-separated `HOSTS` subset), skipping hosts whose running/staged closure
+already matches, and print read-only Flux cluster status at the end.
 
-- `--dev`: skip the pull, relock, and push steps; deploy the local checkout.
-- `--lock`: force lock mode. This is the default.
+- `--dry-run`: evaluate and print the fleet update plan + read-only Flux status
+  without pulling, relocking, or activating any host.
+- `--dev`: skip `git pull --ff-only`; deploy the local checkout.
+- `--lock`: opt-in relock (`nix flake update`), commit `flake.lock`, and push.
 - `--boot`: register the generation for next boot instead of switching now.
 
 #### Standard ownership model (One Command, Three Native Owners)

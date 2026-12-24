@@ -17,9 +17,10 @@ usage: ks <command> [flags] [HOSTS]
 commands:
   build [HOSTS]              build the system closure for each host
   switch [--boot] [HOSTS]    build and activate the current local state
-  update [--dev] [--boot] [HOSTS]
-                             pull, relock, build, and deploy (lock mode is
-                             the default; --dev skips pull and relock)
+  update [--dry-run] [--dev] [--lock] [--boot] [HOSTS]
+                             pull, build, and deploy all fleet hosts (or HOSTS)
+                             and print read-only Flux status (--lock relocks
+                             inputs; --dev skips pull; --dry-run plans only)
   activate <STORE_PATH>      activate a pre-built system closure
   approve --reason R -- CMD [ARG ...]
                              run an allowlisted privileged command
@@ -40,7 +41,7 @@ global flags:
                              /run/current-system/keystone-system-flake)
   -h, --help                 show this help
 
-HOSTS is a comma-separated list. When omitted, ks uses the current host.
+HOSTS is a comma-separated list. When omitted, build/switch use the current host; update targets all deployable fleet hosts.
 EOF
 }
 
@@ -68,10 +69,21 @@ resolve_flake() {
 }
 
 # Split a comma-separated host list into HOSTS, defaulting to this host.
-# Bash splits natively; no fork, and the caller keeps its own shell so `die`
-# inside the loop aborts ks rather than a subshell.
+# Rejects empty segments (e.g. "a,,b" or ",a") so malformed lists never
+# silently expand to localhost.
 read_hosts() {
-  IFS=, read -r -a HOSTS <<<"${1:-$HOSTNAME}"
+  local raw="${1:-}" h
+  if [ -z "$raw" ]; then
+    HOSTS=("$HOSTNAME")
+    return
+  fi
+  case "$raw" in
+  ,* | *, | *,,*) die "malformed host list: $raw" ;;
+  esac
+  IFS=, read -r -a HOSTS <<<"$raw"
+  for h in "${HOSTS[@]}"; do
+    [ -n "$h" ] || die "malformed host list: $raw"
+  done
 }
 
 # ks-fleet owns every host that is not this one. Keep one deploy path.
@@ -97,8 +109,114 @@ cmd_build() {
   nix build --print-out-paths "${installables[@]}"
 }
 
+# Enumerate deployable hosts declared in the flake when HOSTS is omitted on `ks update`.
+# Fails closed on discovery errors instead of silently targeting localhost.
+read_fleet_hosts() {
+  local flake="$1" explicit="${2:-}" names
+  if [ -n "$explicit" ]; then
+    read_hosts "$explicit"
+    return
+  fi
+  if [ -f "${flake}/hosts.nix" ]; then
+    # shellcheck disable=SC2016
+    names=$(nix eval --no-write-lock-file --json -f "${flake}/hosts.nix" \
+      --apply 'h: builtins.filter (k: (h.${k}.deploy or true) != false) (builtins.attrNames h)' |
+      jq -r '.[]') || die "failed to enumerate deployable hosts from ${flake}/hosts.nix"
+  else
+    names=$(nix eval --no-write-lock-file --json "${flake}#nixosConfigurations" \
+      --apply builtins.attrNames | jq -r '.[]') ||
+      die "failed to enumerate hosts from ${flake}#nixosConfigurations"
+  fi
+  [ -n "$names" ] || die "no deployable hosts found in $flake"
+  mapfile -t HOSTS <<<"$names"
+}
+
+# Print read-only Flux cluster status if `flux` is installed.
+# Bounded by timeout; never mutates cluster state and never fails an OS update.
+print_flux_status() {
+  local oci ks
+  command -v flux >/dev/null 2>&1 || return 0
+  printf '\nCluster · Flux Read-Only Status\n'
+  if oci=$(timeout 10s flux get sources oci -A --no-header 2>/dev/null) &&
+    ks=$(timeout 10s flux get kustomizations -A --no-header 2>/dev/null); then
+    [ -n "$oci" ] && printf '%s\n' "$oci"
+    [ -n "$ks" ] && printf '%s\n' "$ks"
+  else
+    printf '  (flux status unavailable)\n'
+  fi
+}
+
+# Build and activate a single host; returns non-zero on failure so callers can
+# aggregate multi-host fleet failures without aborting remaining hosts.
+switch_one_host() {
+  local flake="$1" action="$2" dry_run="$3" host="$4"
+  local closure current target_profile rebuild_bin
+  if [ "$host" != "$HOSTNAME" ]; then
+    if [ "$action" != switch ]; then
+      printf 'ks: ks-fleet deploy has no --boot mode; %s cannot take --boot.\n' "$host" >&2
+      return 1
+    fi
+    if [ "$dry_run" -eq 1 ]; then
+      note "$host: would deploy remote via ks-fleet (switch)"
+      return 0
+    fi
+    if ! command -v ks-fleet >/dev/null 2>&1; then
+      printf 'ks: ks-fleet is not on PATH; cannot deploy remote host %s.\n' "$host" >&2
+      return 1
+    fi
+    note "delegating $host to ks-fleet deploy"
+    ks-fleet deploy "$host" --flake "$flake" --durable
+    return $?
+  fi
+
+  note "building $host"
+  if ! closure=$(nix build --no-write-lock-file --no-link --print-out-paths \
+    "${flake}#nixosConfigurations.${host}.config.system.build.toplevel"); then
+    printf 'ks: build failed for %s\n' "$host" >&2
+    return 1
+  fi
+  if [ "$action" = boot ]; then
+    target_profile=/nix/var/nix/profiles/system
+  else
+    target_profile=/run/current-system
+  fi
+  current=$(readlink -f "$target_profile" 2>/dev/null || true)
+  if [ -n "$current" ] && [ "$current" = "$closure" ]; then
+    note "$host: up to date ($closure)"
+    return 0
+  fi
+  if [ "$dry_run" -eq 1 ]; then
+    note "$host: would $action ($closure)"
+    return 0
+  fi
+  if [ ! -x "$closure/sw/bin/ks-dotfiles-preflight" ]; then
+    printf 'ks: built system has no dotfiles preflight: %s\n' "$closure" >&2
+    return 1
+  fi
+  if ! sudo "$closure/sw/bin/ks-dotfiles-preflight"; then
+    printf 'ks: dotfiles preflight failed; system not installed on %s\n' "$host" >&2
+    return 1
+  fi
+  note "installing $action generation on $host"
+  rebuild_bin=$(command -v nixos-rebuild)
+  if command -v systemd-run >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    if ! sudo systemd-run --wait --collect --setenv="PATH=$PATH" \
+      --unit="ks-${action}-${host}-$(date +%s)" \
+      "$rebuild_bin" "$action" --no-reexec --store-path "$closure"; then
+      printf 'ks: %s installation failed on %s\n' "$action" "$host" >&2
+      return 1
+    fi
+  else
+    if ! sudo "$rebuild_bin" "$action" --no-reexec --store-path "$closure"; then
+      printf 'ks: %s installation failed on %s\n' "$action" "$host" >&2
+      return 1
+    fi
+  fi
+  note "$action installation completed on $host"
+}
+
 cmd_switch() {
-  local action=switch flake host closure
+  local action=switch flake host dry_run=0
   local -a HOSTS
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -106,33 +224,29 @@ cmd_switch() {
       action=boot
       shift
       ;;
-    --) shift ;;
+    --dry-run)
+      dry_run=1
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
     -*) die "unknown flag for switch: $1" ;;
     *) break ;;
     esac
   done
-  read_hosts "${1:-}"
+  [ "$#" -le 1 ] || die "unexpected extra arguments for switch: ${*:2}"
   flake=$(resolve_flake)
+  read_hosts "${1:-}"
   for host in "${HOSTS[@]}"; do
-    if [ "$host" = "$HOSTNAME" ]; then
-      note "building $host"
-      closure=$(nix build --no-link --print-out-paths "${flake}#nixosConfigurations.${host}.config.system.build.toplevel") || die "build failed for $host"
-      [ -x "$closure/sw/bin/ks-dotfiles-preflight" ] ||
-        die "built system has no dotfiles preflight: $closure"
-      sudo "$closure/sw/bin/ks-dotfiles-preflight" || die "dotfiles preflight failed; system not installed"
-      note "installing $action generation on $host"
-      sudo nixos-rebuild "$action" --no-reexec --store-path "$closure" || die "$action installation failed on $host"
-      note "$action installation completed on $host"
-    else
-      [ "$action" = switch ] ||
-        die "ks-fleet deploy has no --boot mode; $host cannot take --boot."
-      deploy_remote "$host" "$flake"
-    fi
+    switch_one_host "$flake" "$action" "$dry_run" "$host" || die "switch failed for $host"
   done
 }
 
 cmd_update() {
-  local mode=lock boot='' hosts flake
+  local mode=pull action=switch dry_run=0 hosts='' flake host failures=0
+  local -a HOSTS
   while [ "$#" -gt 0 ]; do
     case "$1" in
     --dev)
@@ -144,20 +258,37 @@ cmd_update() {
       shift
       ;;
     --boot)
-      boot=--boot
+      action=boot
       shift
       ;;
-    --) shift ;;
+    --dry-run)
+      dry_run=1
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
     -*) die "unknown flag for update: $1" ;;
-    *) break ;;
+    *)
+      [ -z "$hosts" ] || die "unexpected extra argument for update: $1"
+      hosts="$1"
+      shift
+      ;;
     esac
   done
-  hosts="${1:-}"
+  if [ "$#" -gt 0 ]; then
+    [ -z "$hosts" ] || die "unexpected extra arguments for update: $*"
+    [ "$#" -eq 1 ] || die "unexpected extra arguments for update: ${*:2}"
+    hosts="$1"
+  fi
 
-  if [ "$mode" = lock ]; then
-    flake=$(resolve_flake)
+  flake=$(resolve_flake)
+  if [ "$mode" != dev ] && [ "$dry_run" -eq 0 ]; then
     note "pulling $flake"
     git -C "$flake" pull --ff-only
+  fi
+  if [ "$mode" = lock ] && [ "$dry_run" -eq 0 ]; then
     note "relocking flake inputs"
     nix flake update --flake "$flake"
     if ! git -C "$flake" diff --quiet -- flake.lock; then
@@ -165,13 +296,18 @@ cmd_update() {
     fi
   fi
 
-  if [ -n "$boot" ]; then
-    cmd_switch --boot "$hosts"
-  else
-    cmd_switch "$hosts"
-  fi
+  read_fleet_hosts "$flake" "$hosts"
+  for host in "${HOSTS[@]}"; do
+    if ! switch_one_host "$flake" "$action" "$dry_run" "$host"; then
+      note "warning: update failed for $host (continuing fleet)"
+      failures=$((failures + 1))
+    fi
+  done
 
-  if [ "$mode" = lock ] && [ -n "$(git -C "$flake" log '@{u}..' --oneline 2>/dev/null || true)" ]; then
+  print_flux_status
+  [ "$failures" -eq 0 ] || die "$failures host(s) failed during fleet update"
+
+  if [ "$mode" = lock ] && [ "$dry_run" -eq 0 ] && [ -n "$(git -C "$flake" log '@{u}..' --oneline 2>/dev/null || true)" ]; then
     note "pushing $flake"
     git -C "$flake" push
   fi
