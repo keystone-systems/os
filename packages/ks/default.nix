@@ -17,7 +17,6 @@
   gnused,
   hostname,
   jq,
-  kubectl,
   nix,
   nixos-rebuild,
   openssh,
@@ -39,7 +38,6 @@ writeShellApplication {
     # `secrets sync` parses nix eval --json and derives age recipients from
     # each host's ssh key.
     jq
-    kubectl
     nix
     nixos-rebuild
     openssh

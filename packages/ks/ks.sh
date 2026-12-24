@@ -23,8 +23,6 @@ commands:
   activate <STORE_PATH>      activate a pre-built system closure
   approve --reason R -- CMD [ARG ...]
                              run an allowlisted privileged command
-  kube sudo [--user U] -- ARG [ARG ...]
-                             re-run one kubectl command with RBAC impersonation
   secrets edit FILE          open a sops-encrypted file
   secrets sync               regenerate .sops.yaml from hosts.nix and
                              secrets/recipients.nix
@@ -239,38 +237,6 @@ cmd_approve() {
     exec pkexec "$helper" --reason "$reason" -- "$@"
   fi
   exec sudo "$helper" --reason "$reason" -- "$@"
-}
-
-cmd_kube() {
-  local user="${USER:-}" subcommand="${1:-}"
-  [ "$subcommand" = sudo ] || die "usage: ks kube sudo [--user U] -- ARG ..."
-  shift
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-    --user)
-      user="${2:-}"
-      shift 2
-      ;;
-    --cluster)
-      # Reserved: kubectl resolves the cluster from the kubeconfig context.
-      # Say so rather than accepting a flag that changes nothing.
-      note "--cluster is not implemented; using the current kubeconfig context"
-      shift 2
-      ;;
-    --)
-      shift
-      break
-      ;;
-    *) die "unknown flag for kube sudo: $1" ;;
-    esac
-  done
-  [ "$#" -gt 0 ] || die "missing kubectl arguments after --"
-  [ -n "$user" ] || die "--user is required when \$USER is unset"
-  case "$user" in
-  system:*) die "refusing to impersonate a system: identity" ;;
-  esac
-  note "impersonating ${user} in group keystone:sudoers"
-  exec kubectl --as="$user" --as-group=keystone:sudoers "$@"
 }
 
 # The Walker update provider calls `ks menu update entries` on every menu
@@ -639,7 +605,6 @@ main() {
   update) cmd_update "$@" ;;
   activate) cmd_activate "$@" ;;
   approve) cmd_approve "$@" ;;
-  kube) cmd_kube "$@" ;;
   hardware-key) cmd_hardware_key "$@" ;;
   menu) cmd_menu "$@" ;;
   secrets) cmd_secrets "$@" ;;

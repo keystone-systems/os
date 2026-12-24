@@ -63,24 +63,20 @@ Pull, relock, build, deploy, and push. Lock mode is the default.
 - `--lock`: force lock mode. This is the default.
 - `--boot`: register the generation for next boot instead of switching now.
 
-#### Repo-level `bin/ks-update` delegation contract
+#### Standard ownership model (One Command, Three Native Owners)
 
-When a consumer fleet repository provides an executable `./bin/ks-update`,
-`ks update` delegates to it instead of running only the built-in OS flow. This
-gives a fleet repository one entrypoint for unified planning and rollout across
-OS generations, Flux/GitOps reconciliation, cluster services, and credentials.
-
-Delegation keeps authentication and privilege boundaries separate:
-
-- OS activation still goes through `ks activate` / `ks approve` (or
-  `ks-fleet deploy` for remote hosts).
-- Kubernetes and Flux reconciliation use cluster RBAC (and `ks kube sudo` for
-  single-command escalation).
-- Secret backends (sops and OpenBao) enforce their own access policies rather
-  than sharing a single root shell.
-
-When no `./bin/ks-update` exists in the consumer flake, `ks update` runs its
-built-in OS pull, relock, build, deploy, and push workflow.
+- **Host OS (`ks update`):** Updates enrolled NixOS fleet hosts directly against
+  native Nix closure state (`/run/current-system` / `/nix/var/nix/profiles/system`)
+  and optionally prints read-only `flux get ks` status at the end — never
+  running `kubectl apply`, `helm`, or `bao`, and never maintaining custom
+  service fingerprint databases.
+- **Cluster services (Flux):** Reconciled declaratively via Cosign-verified Flux
+  `OCIRepository` (`stable` auto-update default, `rc`, or `nightly`/`main`) plus
+  a hardware-signed privileged tier for Namespaces/RBAC/CRDs/ESO. Use
+  `sudo kubectl` directly for break-glass cluster commands (there are no
+  `ks kube` subcommands; `ks/os` stays 100% Kubernetes-free).
+- **Secrets (OpenBao + ESO):** Runtime credentials reconcile via OpenBao and
+  ESO; host-level bootstrap SOPS files use `ks secrets edit|sync|rekey`.
 
 ### `ks activate`
 
@@ -104,31 +100,6 @@ never raises an authentication prompt. Execution goes through `pkexec` in a
 graphical session and `sudo` otherwise.
 
 Requires `keystone.security.privilegedApproval.enable`.
-
-### `ks kube`
-
-```bash
-ks kube sudo [--user NAME] [--cluster NAME] -- <kubectl args...>
-```
-
-Per-command Kubernetes privilege escalation via RBAC impersonation. Re-runs
-one command as `kubectl --as=<user> --as-group=keystone:sudoers`, then exits
-with kubectl's status.
-
-- The impersonated user defaults to `$USER`; override with `--user`.
-- Elevated rights come from the `keystone:sudoers` impersonation group. Its
-  RBAC bindings live in ks.systems/services `access/sudo.yaml`. Impersonating
-  a `system:*` identity is refused.
-- `--cluster` is accepted but reserved: kubectl resolves the cluster from the
-  kubeconfig context.
-- Enforcement is server-side RBAC, so no root or `ks approve` gate applies.
-
-Examples:
-
-```bash
-ks kube sudo -- delete pod stuck-pod -n prod
-ks kube sudo --user alice -- get secrets -A
-```
 
 ### `ks secrets`
 

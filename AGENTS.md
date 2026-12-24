@@ -49,7 +49,7 @@ list to deploy multiple: `ks update --lock ocean,mercury`.
 
 ## Packages
 
-- `packages/ks/` — Keystone CLI (shell): build, deploy, approve, secrets, hardware-key, kube
+- `packages/ks/` — Keystone CLI (shell): build, deploy, approve, secrets, hardware-key
 - `ks.systems/terminal` input — Terminal packages and editable starter templates
 - `packages/keystone-ha/` — Home-assistant integration
 
