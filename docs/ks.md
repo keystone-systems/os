@@ -63,6 +63,25 @@ Pull, relock, build, deploy, and push. Lock mode is the default.
 - `--lock`: force lock mode. This is the default.
 - `--boot`: register the generation for next boot instead of switching now.
 
+#### Repo-level `bin/ks-update` delegation contract
+
+When a consumer fleet repository provides an executable `./bin/ks-update`,
+`ks update` delegates to it instead of running only the built-in OS flow. This
+gives a fleet repository one entrypoint for unified planning and rollout across
+OS generations, Flux/GitOps reconciliation, cluster services, and credentials.
+
+Delegation keeps authentication and privilege boundaries separate:
+
+- OS activation still goes through `ks activate` / `ks approve` (or
+  `ks-fleet deploy` for remote hosts).
+- Kubernetes and Flux reconciliation use cluster RBAC (and `ks kube sudo` for
+  single-command escalation).
+- Secret backends (sops and OpenBao) enforce their own access policies rather
+  than sharing a single root shell.
+
+When no `./bin/ks-update` exists in the consumer flake, `ks update` runs its
+built-in OS pull, relock, build, deploy, and push workflow.
+
 ### `ks activate`
 
 ```bash
@@ -115,10 +134,21 @@ ks kube sudo --user alice -- get secrets -A
 
 ```bash
 ks secrets edit FILE
+ks secrets sync
+ks secrets rekey
 ```
 
-Open a sops-encrypted file. Recipients come from the hardware-key registry —
-see `keystone.keys` and `hardwareKeyRegistrations.<name>.ageRecipients`.
+Manage repository and runtime secrets across both sops-encrypted and
+OpenBao-backed flows:
+
+- **sops-encrypted files** (`edit`, `sync`, `rekey`): open and re-encrypt
+  bootstrap and host-level secrets committed in the fleet repository.
+  Recipients come from the hardware-key registry — see `keystone.keys` and
+  `hardwareKeyRegistrations.<name>.ageRecipients`.
+- **OpenBao-backed flows**: runtime and cluster service credentials managed in
+  OpenBao remain outside static sops ciphertexts, with fleet `bin/ks-update`
+  and External Secrets / OpenBao integrations syncing credentials under their
+  own auth boundaries.
 
 ### `ks hardware-key`
 

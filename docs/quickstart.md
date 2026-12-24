@@ -164,7 +164,7 @@ configuration to the target and activate it:
 tar czf - . | ssh keystone@192.168.1.100 \
   'mkdir -p ~/keystone-config && tar xzf - -C ~/keystone-config'
 ssh -t keystone@192.168.1.100 \
-  'sudo nixos-rebuild switch --flake ~/keystone-config#laptop'
+  'ks --flake ~/keystone-config update --dev laptop'
 ```
 
 Confirm that root password SSH is rejected:

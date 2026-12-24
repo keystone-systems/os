@@ -252,6 +252,7 @@ in
     ./tailscale.nix
     ./containers.nix
     ./smart-metrics.nix
+    ./heartbeat-alloy.nix
     ./zfs-backup.nix
   ];
 
