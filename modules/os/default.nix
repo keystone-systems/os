@@ -237,9 +237,6 @@ in
     ./trust-collector.nix
     ./zram.nix
     ./nvme-endurance.nix
-    ./power-wake-fallback.nix
-    ./power-debug.nix
-    ./github-token-nix.nix
     ./hardware-key.nix
     ./privileged-approval.nix
     ./remote-administration.nix
@@ -249,7 +246,6 @@ in
     ./users.nix
     ./dotfiles-preflight.nix
     ./ssh.nix
-    ./eternal-terminal.nix
     ./airplay.nix
     ./hypervisor.nix
     ./iphone-tether.nix
@@ -614,20 +610,6 @@ in
           type = types.bool;
           default = true;
           description = "Enable basic firewall (SSH port is opened automatically)";
-        };
-      };
-
-      eternalTerminal = {
-        enable = mkOption {
-          type = types.bool;
-          default = true;
-          description = "Enable Eternal Terminal (et) for persistent remote shell sessions that survive network changes";
-        };
-
-        port = mkOption {
-          type = types.port;
-          default = 2022;
-          description = "Port for the Eternal Terminal daemon";
         };
       };
 

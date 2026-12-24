@@ -107,7 +107,6 @@ in
                 storage.enable = false;
                 secureBoot.enable = false;
                 tpm.enable = false;
-                services.eternalTerminal.enable = false;
                 services.avahi.enable = false;
               };
 

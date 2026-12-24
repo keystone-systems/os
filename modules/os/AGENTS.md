@@ -112,15 +112,14 @@ See `docs/os/hardware-keys.md` for the enrollment workflow.
 
 ## Other OS Services
 
-| Service          | Option                                 | Key Detail                               |
-| ---------------- | -------------------------------------- | ---------------------------------------- |
-| SSH              | `keystone.os.ssh.enable`               | No password auth, no root password login |
-| Eternal Terminal | `keystone.os.services.eternalTerminal` | Port 2022, Tailscale-only                |
-| AirPlay          | `keystone.os.services.airplay`         | Shairport Sync                           |
-| systemd-resolved | `keystone.os.services.resolved`        | Required for Tailscale MagicDNS          |
-| Containers       | `keystone.os.containers.enable`        | Podman + fuse-overlayfs for ZFS          |
-| Tailscale        | `keystone.os.tailscale`                | VPN client                               |
-| Apple            | `keystone.os.apple.enable`             | iPhone USB tethering + Time Machine      |
+| Service          | Option                          | Key Detail                               |
+| ---------------- | ------------------------------- | ---------------------------------------- |
+| SSH              | `keystone.os.ssh.enable`        | No password auth, no root password login |
+| AirPlay          | `keystone.os.services.airplay`  | Shairport Sync                           |
+| systemd-resolved | `keystone.os.services.resolved` | Required for Tailscale MagicDNS          |
+| Containers       | `keystone.os.containers.enable` | Podman + fuse-overlayfs (off on servers) |
+| Tailscale        | `keystone.os.tailscale`         | VPN client                               |
+| Apple            | `keystone.os.apple.enable`      | iPhone USB tethering + Time Machine      |
 
 ## Deployment Patterns
 

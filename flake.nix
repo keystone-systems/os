@@ -55,11 +55,6 @@
     };
     nixos-hardware.url = "github:NixOS/nixos-hardware/master";
 
-    lfs-s3-src = {
-      url = "github:nicolas-graves/lfs-s3/0.2.1";
-      flake = false;
-    };
-
     # Rust build tooling — splits dependency builds for fast incremental rebuilds
     crane.url = "github:ipetkov/crane";
 
@@ -81,7 +76,6 @@
       sops-nix,
       nix-index-database,
       nixos-hardware,
-      lfs-s3-src,
       ...
     }:
     let
@@ -212,14 +206,6 @@
             inherit pkgs lib;
             self = self;
           };
-          powerEventDebug = import ./tests/module/power-event-debug.nix {
-            inherit pkgs lib;
-            self = self;
-          };
-          powerWakeFallback = import ./tests/module/power-wake-fallback.nix {
-            inherit pkgs lib;
-            self = self;
-          };
           espPermissionsEvaluation = import ./tests/module/esp-permissions-evaluation.nix {
             inherit pkgs lib;
             self = self;
@@ -265,13 +251,6 @@
               pkgs
               lib
               nixpkgs
-              home-manager
-              ;
-            self = self;
-          };
-          notesEvaluation = import ./tests/module/notes-evaluation.nix {
-            inherit
-              pkgs
               home-manager
               ;
             self = self;
@@ -325,8 +304,6 @@
         in
         {
           os-evaluation = osEvaluation;
-          power-event-debug = powerEventDebug;
-          power-wake-fallback = powerWakeFallback;
           esp-permissions-evaluation = espPermissionsEvaluation;
           zfs-dataset-registry = zfsDatasetRegistry;
           zvol-storage-evaluation = zvolStorageEvaluation;
@@ -340,7 +317,6 @@
           smart-endurance-evaluation = smartEnduranceEvaluation;
           ssh-ca-evaluation = sshCaEvaluation;
           template-evaluation = templateEvaluation;
-          notes-evaluation = notesEvaluation;
           template-update-channel = templateUpdateChannel;
           template-special-args = templateSpecialArgs;
           server-evaluation = serverEvaluation;
@@ -523,7 +499,6 @@
             browser-previews
             ghostty
             yazi
-            lfs-s3-src
             ;
         })
         # Name-stability aliases: keystone's packages export (flake.nix
@@ -591,7 +566,6 @@
             useUserPackages = true;
             sharedModules = [
               terminal.homeModules.default
-              ./modules/notes/core.nix
             ];
           };
         };
@@ -644,6 +618,9 @@
 
         # Shared digital-twin override contract (used by lib.mkTwin)
         twin = ./modules/os/twin.nix;
+
+        # Standalone libvirt/QEMU hypervisor module (also imported opt-in by modules/os/default.nix)
+        hypervisor = ./modules/os/hypervisor.nix;
       };
 
       # Export home-manager modules (homeModules is the standard flake output name)
@@ -653,12 +630,6 @@
         # walker here or downstream, or `programs.walker.elephant` is declared
         # twice.
         desktop = desktop.homeModules.default;
-        notes = {
-          imports = [
-            terminal.lib.sharedModules.experimental
-            ./modules/notes/core.nix
-          ];
-        };
       };
 
       # `nix flake check` is the fast lint tier: it builds only these.
@@ -850,14 +821,9 @@
               ;
             iso = self.lib.mkInstallerIso { inherit nixpkgs; };
             inherit (pkgs.keystone)
-              repo-sync
               ks
-              zellij-tab-name
               write-polkit-theme
-              lfs-s3
-              slidev
               ;
-            keystone-ha-tui-client = pkgs.callPackage ./packages/keystone-ha/tui { };
             hardware-key-audit = pkgs.callPackage ./packages/hardware-key-audit.nix { };
             ks-systest = pkgs.writeShellApplication {
               name = "ks-systest";
@@ -960,8 +926,6 @@
               echo "  ./bin/virtual-machine  - Full stack VM with libvirt"
               echo "  ./bin/pre-commit       - Install or run the pre-commit hook"
               echo "  ci                     - Run nix flake check"
-              echo ""
-              echo "Rust packages:  packages/keystone-ha/"
 
               alias ci='nix flake check'
             '';

@@ -18,8 +18,9 @@ in
   options.keystone.os.containers = {
     enable = mkOption {
       type = types.bool;
-      default = osCfg.enable;
-      description = "Enable Podman container runtime by default for all keystone hosts";
+      default = osCfg.enable && osCfg.hostKind != "server";
+      defaultText = literalExpression ''config.keystone.os.enable && config.keystone.os.hostKind != "server"'';
+      description = "Enable Podman container runtime (enabled by default on workstations/laptops; defaults to false on servers/K3s nodes)";
     };
   };
 

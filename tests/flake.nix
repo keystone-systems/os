@@ -156,16 +156,6 @@
           self = keystone;
         };
 
-        test-power-event-debug = import ./module/power-event-debug.nix {
-          inherit pkgs lib;
-          self = keystone;
-        };
-
-        test-power-wake-fallback = import ./module/power-wake-fallback.nix {
-          inherit pkgs lib;
-          self = keystone;
-        };
-
         test-esp-permissions-evaluation = import ./module/esp-permissions-evaluation.nix {
           inherit pkgs lib;
           self = keystone;
@@ -188,12 +178,6 @@
       };
 
       # Also expose tests as packages for convenience
-      packages.${system} = self.checks.${system} // {
-        test-microvm-tpm = pkgs.writeShellApplication {
-          name = "test-microvm-tpm";
-          runtimeInputs = [ pkgs.swtpm ];
-          text = builtins.readFile ../bin/test-microvm-tpm;
-        };
-      };
+      packages.${system} = self.checks.${system};
     };
 }
