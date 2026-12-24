@@ -1,0 +1,96 @@
+name: Mirror main and release tags to GitHub
+
+# Declarative Foundry -> GitHub upstream mirror (main + v* tags only).
+# Local feature branches stay private on Foundry. Authenticates to OpenBao via
+# Forgejo OIDC (`auth/jwt-forgejo/role/foundry-github-mirror`) and supports both
+# `auth_mode=pat` (single fine-grained PAT) and `auth_mode=app` (per-fleet
+# GitHub App) from `secret/data/platform/foundry-github`.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+enable-openid-connect: true
+
+concurrency:
+  group: mirror-github-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-slim' }}
+    timeout-minutes: 5
+    env:
+      OPENBAO_ADDR: ${{ vars.OPENBAO_ADDR || 'https://openbao.ncrmro.com' }}
+      TARGET_REPO: keystone-systems/os
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Push ref to GitHub via OpenBao OIDC
+        run: |
+          set -euo pipefail
+          oidc_json="$(curl --fail --silent --show-error \
+            --header "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=openbao-foundry-mirror")"
+          oidc_jwt="$(printf '%s' "$oidc_json" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); if (!d.value) process.exit(1); process.stdout.write(d.value);')"
+
+          login_json="$(curl --fail --silent --show-error \
+            --request POST \
+            --header "Content-Type: application/json" \
+            --data "$(node -e 'process.stdout.write(JSON.stringify({role:"foundry-github-mirror",jwt:process.argv[1]}))' "$oidc_jwt")" \
+            "${OPENBAO_ADDR}/v1/auth/jwt-forgejo/login")"
+          bao_token="$(printf '%s' "$login_json" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.auth.client_token);')"
+
+          secret_json="$(curl --fail --silent --show-error \
+            --header "X-Vault-Token: ${bao_token}" \
+            "${OPENBAO_ADDR}/v1/secret/data/platform/foundry-github")"
+
+          gh_token="$(SECRET_JSON="$secret_json" TARGET_REPO="$TARGET_REPO" node <<'NODE'
+          const crypto = require("node:crypto");
+          const data = JSON.parse(process.env.SECRET_JSON).data.data || {};
+          const mode = (data.auth_mode || "pat").trim();
+          async function main() {
+            if (mode === "pat") {
+              if (!data.pat) throw new Error("platform/foundry-github missing pat");
+              process.stdout.write(data.pat.trim());
+              return;
+            }
+            if (mode === "app") {
+              const { app_id, installation_id, private_key_pem } = data;
+              if (!app_id || !installation_id || !private_key_pem) {
+                throw new Error("platform/foundry-github missing app_id, installation_id, or private_key_pem");
+              }
+              const now = Math.floor(Date.now() / 1000);
+              const b64u = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
+              const signingInput = `${b64u({ alg: "RS256", typ: "JWT" })}.${b64u({ iat: now - 30, exp: now + 60, iss: String(app_id) })}`;
+              const sig = crypto.createSign("RSA-SHA256").update(signingInput).sign(private_key_pem, "base64url");
+              const repoName = process.env.TARGET_REPO.split("/")[1];
+              const resp = await fetch(`https://api.github.com/app/installations/${installation_id}/access_tokens`, {
+                method: "POST",
+                headers: {
+                  Authorization: `Bearer ${signingInput}.${sig}`,
+                  Accept: "application/vnd.github+json",
+                  "Content-Type": "application/json",
+                  "User-Agent": "keystone-foundry-mirror",
+                },
+                body: JSON.stringify({ repositories: [repoName] }),
+              });
+              if (!resp.ok) throw new Error(`GitHub App token exchange failed: HTTP ${resp.status}`);
+              const body = await resp.json();
+              process.stdout.write(body.token);
+              return;
+            }
+            throw new Error(`Unsupported auth_mode: ${mode}`);
+          }
+          main().catch((err) => { console.error(err.message); process.exit(1); });
+          NODE
+          )"
+          echo "::add-mask::${gh_token}"
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$gh_token" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=${auth_header}" \
+            push --atomic "https://github.com/${TARGET_REPO}.git" "HEAD:${GITHUB_REF}"

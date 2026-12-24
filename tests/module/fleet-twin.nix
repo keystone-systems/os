@@ -15,7 +15,7 @@ let
 
   bootOnly = standardFleet.withSuites [ suites.boot ];
 
-  # Calling k3s-cluster on a fleet missing `workstation` must throw at eval time.
+  # Calling tailnet on a fleet missing `coordinator` must throw at eval time.
   missingRoleEval = builtins.tryEval (
     builtins.deepSeq
       (self.lib.mkFleetTwin {
@@ -29,18 +29,23 @@ let
         };
         suites = [
           suites.boot
-          (suites.k3s-cluster { })
+          (suites.tailnet { })
         ];
       }).manifest
       true
   );
 
-  # Calling k3s-cluster without preceding `tailnet` suite must throw at eval time.
+  # Calling a suite requiring `tailnet` without preceding `tailnet` must throw at eval time.
   missingSuiteDepEval = builtins.tryEval (
     builtins.deepSeq
       (standardFleet.withSuites [
         suites.boot
-        (suites.k3s-cluster { })
+        {
+          name = "needs-tailnet";
+          requires = [ "server" ];
+          requiresSuites = [ "tailnet" ];
+          testScript = _: "";
+        }
       ]).manifest
       true
   );
@@ -93,13 +98,12 @@ let
       ok = standardFleet.manifest.scenario == "standard-fleet";
     }
     {
-      name = "manifest lists all four suites in order";
+      name = "manifest lists all three suites in order";
       ok =
         standardFleet.manifest.suites == [
           "boot"
           "tailnet"
           "zfs-root"
-          "k3s-cluster"
         ];
     }
     {

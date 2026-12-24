@@ -251,7 +251,6 @@ in
     ./iphone-tether.nix
     ./tailscale.nix
     ./containers.nix
-    ./k3s.nix
     ./smart-metrics.nix
     ./zfs-backup.nix
   ];

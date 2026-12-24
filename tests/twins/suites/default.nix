@@ -3,5 +3,4 @@
   boot = import ./boot.nix;
   tailnet = import ./tailnet.nix;
   zfs-root = import ./zfs-root.nix;
-  k3s-cluster = import ./k3s-cluster.nix;
 }

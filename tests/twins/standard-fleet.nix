@@ -1,9 +1,9 @@
 # Standard fleet twin: composed from the upstream fixture fleet
 # (`tests/fixtures/fleet`) via `lib.mkFleetTwin` and role-based suites.
 #
-#   ocean        server role       K3s server (host containerd + ZFS snapshotter)
-#   workstation  workstation role  K3s agent (tainted, ZFS snapshotter)
-#   laptop       client role       non-cluster client reaching API & workload over tailnet
+#   ocean        server role       ZFS root server on tailnet
+#   workstation  workstation role  2-disk ZFS stripe workstation on tailnet
+#   laptop       client role       LVM client on tailnet
 #   mercury      coordinator role  Headscale + nginx TLS
 #
 # Build (sandboxed):   nix build -L .#vmTests.standard-fleet
@@ -65,6 +65,5 @@ self.lib.mkFleetTwin {
       joinOrder = fixture.fleetOrder;
     })
     suites.zfs-root
-    (suites.k3s-cluster { })
   ];
 }

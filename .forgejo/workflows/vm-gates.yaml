@@ -1,0 +1,99 @@
+name: VM release gates
+
+concurrency:
+  group: vm-gates-${{ forgejo.event_name }}-${{ forgejo.event.pull_request.number || forgejo.ref }}
+  cancel-in-progress: ${{ forgejo.event_name == 'pull_request' }}
+
+on:
+  pull_request:
+    paths:
+      - "flake.nix"
+      - "flake.lock"
+      - "modules/installer*.nix"
+      - "modules/iso-installer.nix"
+      - "modules/installed-machine.nix"
+      - "modules/os/storage.nix"
+      - "modules/os/zfs-*.nix"
+      - "modules/os/secure-boot.nix"
+      - "modules/os/tpm.nix"
+      - "modules/os/remote-unlock.nix"
+      - "modules/os/tailscale.nix"
+      - "modules/os/fleet-activation.nix"
+      - "modules/os/operator-fleet.nix"
+      - "modules/os/remote-administration.nix"
+      - "modules/os/privileged-approval.nix"
+      - "modules/os/scripts/**"
+      - "tests/unified-installer.nix"
+      - "tests/remote-administration.nix"
+      - "tests/integration/operator-fleet.nix"
+  push:
+    tags:
+      - "v*"
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+jobs:
+  u1-single-node:
+    if: forgejo.event_name != 'pull_request' || forgejo.event.pull_request.head.repo.full_name == forgejo.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          github-server-url: https://git.ncrmro.com
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check path gate
+        id: gate
+        env:
+          EVENT_NAME: ${{ forgejo.event_name }}
+          BASE_SHA: ${{ forgejo.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --name-only "${BASE_SHA}...HEAD" | grep -Eq '^(flake\.(nix|lock)|modules/(installer|iso-installer|installed-machine)|modules/os/(storage|zfs-datasets|zfs-encrypted-pools|secure-boot|tpm|remote-unlock)\.nix|modules/os/scripts/|tests/unified-installer\.nix)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build unified-installer VM test
+        if: steps.gate.outputs.run == 'true'
+        run: nix build --no-link -L .#vmTests.unified-installer
+
+  u1-fleet-two-node:
+    if: forgejo.event_name != 'pull_request' || forgejo.event.pull_request.head.repo.full_name == forgejo.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          github-server-url: https://git.ncrmro.com
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check path gate
+        id: gate
+        env:
+          EVENT_NAME: ${{ forgejo.event_name }}
+          BASE_SHA: ${{ forgejo.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --name-only "${BASE_SHA}...HEAD" | grep -Eq '^(flake\.(nix|lock)|modules/os/(tailscale|zfs-backup|fleet-activation|operator-fleet|remote-administration|privileged-approval)\.nix|modules/os/scripts/remote-admin\.py|tests/remote-administration\.nix|tests/integration/operator-fleet\.nix)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build two-node fleet VM tests
+        if: steps.gate.outputs.run == 'true'
+        run: nix build --no-link -L .#vmTests.operator-fleet-boot .#vmTests.remote-administration

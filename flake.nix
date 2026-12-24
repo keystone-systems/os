@@ -263,13 +263,6 @@
             inherit pkgs lib;
             self = self;
           };
-          k3sEvaluation = import ./tests/module/k3s-evaluation.nix {
-            inherit pkgs lib;
-            self = self;
-          };
-          k3sSelfTaintEvaluation = import ./tests/module/k3s-self-taint-evaluation.nix {
-            inherit pkgs lib self;
-          };
           serverEvaluation = import ./tests/module/server-evaluation.nix {
             inherit pkgs nixpkgs;
             self = self;
@@ -320,8 +313,6 @@
           template-update-channel = templateUpdateChannel;
           template-special-args = templateSpecialArgs;
           server-evaluation = serverEvaluation;
-          k3s-evaluation = k3sEvaluation;
-          k3s-self-taint-evaluation = k3sSelfTaintEvaluation;
           keystone-secrets-menu = keystoneSecretsMenu;
           keystone-fingerprint-menu = keystoneFingerprintMenu;
           keystone-update-approve-flow = keystoneUpdateApproveFlow;

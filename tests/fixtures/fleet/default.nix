@@ -22,8 +22,6 @@ let
     lib.imap1 (index: name: lib.nameValuePair name "100.64.0.${toString index}") fleetOrder
   );
 
-  clusterToken = pkgs.writeText "standard-fleet-twin-k3s-token" "standard-fleet-twin";
-
   admin = {
     fullName = "Twin Admin";
     email = "admin@example.com";
@@ -53,7 +51,6 @@ in
     headscale
     fleetOrder
     tailnetAddresses
-    clusterToken
     ;
 
   hosts = {
@@ -68,18 +65,6 @@ in
       modules = [
         self.nixosModules.server
         commonModule
-        {
-          keystone.os.k3s = {
-            enable = true;
-            role = "server";
-            tokenFile = clusterToken;
-            containerd = "external";
-          };
-          services.k3s.extraFlags = [
-            "--disable=traefik"
-            "--disable=local-storage"
-          ];
-        }
       ];
     };
 
@@ -95,21 +80,7 @@ in
           "/dev/disk/by-id/fixture-workstation-disk1"
         ];
       };
-      modules = [
-        commonModule
-        {
-          keystone.os.k3s = {
-            enable = true;
-            role = "agent";
-            serverHost = "ocean";
-            tokenFile = clusterToken;
-          };
-          services.k3s.extraFlags = [
-            "--kubelet-arg=fail-swap-on=false"
-            "--node-taint=workstation=true:NoSchedule"
-          ];
-        }
-      ];
+      modules = [ commonModule ];
     };
 
     laptop = self.lib.mkLaptop {
