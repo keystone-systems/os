@@ -1,6 +1,11 @@
 # Keystone
 
 @CONTRIBUTOR.md — development workflow, verification commands, and deployment flow
+@docs/personas.md — primary user personas (User 1 Fleet Operator vs. User 2 NAS Appliance)
+@docs/design-partners.md — active design partners and acceptance-weighting rules
+
+Always read `docs/personas.md` and `docs/design-partners.md` first and weigh
+every architectural, UX, security, and test decision against both.
 
 Keystone is a NixOS-based self-sovereign infrastructure platform for deploying secure,
 encrypted infrastructure on any hardware. It provides declarative modules for the
