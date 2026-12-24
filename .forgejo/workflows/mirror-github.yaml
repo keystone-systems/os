@@ -34,11 +34,18 @@ jobs:
       - name: Push ref to GitHub via OpenBao OIDC
         run: |
           set -euo pipefail
+          case "${ACTIONS_ID_TOKEN_REQUEST_URL}" in
+            *\?*) oidc_sep="&" ;;
+            *)    oidc_sep="?" ;;
+          esac
+
+          echo "Step 1: request Forgejo OIDC token for foundry-github-mirror"
           oidc_json="$(curl --fail --silent --show-error \
             --header "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=openbao-foundry-mirror")"
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}${oidc_sep}audience=openbao-foundry-mirror")"
           oidc_jwt="$(printf '%s' "$oidc_json" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); if (!d.value) process.exit(1); process.stdout.write(d.value);')"
 
+          echo "Step 2: OpenBao JWT login (foundry-github-mirror)"
           login_json="$(curl --fail --silent --show-error \
             --request POST \
             --header "Content-Type: application/json" \
@@ -46,6 +53,7 @@ jobs:
             "${OPENBAO_ADDR}/v1/auth/jwt-forgejo/login")"
           bao_token="$(printf '%s' "$login_json" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.auth.client_token);')"
 
+          echo "Step 3: read secret/data/platform/foundry-github from OpenBao"
           secret_json="$(curl --fail --silent --show-error \
             --header "X-Vault-Token: ${bao_token}" \
             "${OPENBAO_ADDR}/v1/secret/data/platform/foundry-github")"
