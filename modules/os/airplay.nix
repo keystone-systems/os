@@ -39,11 +39,10 @@ in
     audioOutput = mkOption {
       type = types.enum [
         "alsa"
-        "pa"
-        "pw"
+        "pulseaudio"
+        "pipewire"
       ];
-      default = if config.keystone.os.hostKind == "server" then "alsa" else "pa";
-      defaultText = literalExpression ''if config.keystone.os.hostKind == "server" then "alsa" else "pa"'';
+      default = "alsa";
       description = "Shairport Sync audio output backend (-o flag).";
     };
   };
@@ -70,7 +69,8 @@ in
       home = "/var/lib/shairport-sync";
       group = "shairport-sync";
       extraGroups =
-        optional (cfg.audioOutput == "alsa") "audio" ++ optional (cfg.audioOutput == "pa") "pulse-access";
+        optional (cfg.audioOutput == "alsa") "audio"
+        ++ optional (cfg.audioOutput == "pulseaudio") "pulse-access";
     };
     users.groups.shairport-sync = { };
 
