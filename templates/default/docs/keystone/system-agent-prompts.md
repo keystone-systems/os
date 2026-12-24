@@ -87,19 +87,20 @@ placeholders, paste into your agent, and iterate from there.
 > computer. First ask which controller OS I use and which target host role I
 > want. Tell me how to download and checksum the ISO, flash it safely, select
 > the USB device in UEFI, and connect the target to a trusted wired network.
-> Ask me for the IP shown on the target console. If it is absent, walk me
-> through logging in as `root` with `changeme`, running `ip -br address`, and
-> identifying the LAN address. Inspect my starter flake and ask only for the
-> missing host role, stable disk identifiers, storage choice, and username.
-> Run the controller preflight with `root`/`changeme`, show me the SSH
-> fingerprint, hardware inventory, exact disks, and data-loss boundary, and
-> stop for my exact interactive erase confirmation. After NixOS Anywhere
-> finishes, tell me to enter `changeme` at the root-disk unlock prompt. Wait
-> for the controller's revision, root-storage, and failed-unit health check.
-> Clearly state that root SSH and disk encryption still use the public
-> `changeme` bootstrap credential and that the host is not hardened. Do not
-> claim that password removal, generation deletion, snapshots, or backups
-> happened unless you verify a later generation that implements them.
+> Ask me for the IP and one-time per-boot setup password shown on the target
+> console. If the IP is absent, walk me through running `ip -br address` on the
+> target console to identify the LAN address. Inspect my starter flake and ask
+> only for the missing host role, stable disk identifiers, storage choice, and
+> username. Run the controller preflight, show me the SSH fingerprint, hardware
+> inventory, exact disks, and data-loss boundary, ensure I save and confirm the
+> generated per-host LUKS2 recovery key (printable card + QR code), and stop
+> for my exact interactive erase confirmation. After NixOS Anywhere finishes,
+> tell me to enter my saved per-host recovery key at the root-disk unlock
+> prompt. Wait for the controller's revision, root-storage, and failed-unit
+> health check, then guide me through `sudo keystone-onboard` to enroll UEFI
+> Secure Boot (`lanzaboote`) and TPM 2.0 auto-unlock (`PCR 1+7`). Do not claim
+> Secure Boot or TPM auto-unlock is active until `keystone-onboard --status`
+> confirms both.
 
 **Build and verify the installer ISO:**
 
@@ -110,11 +111,11 @@ placeholders, paste into your agent, and iterate from there.
 **Walk me through a fresh install on the new host:**
 
 > The installer USB is booted on the target. Use the container flow in
-> `os-installer.md` with the temporary `root`/`changeme` SSH login and
-> `changeme` LUKS password. Stop for the controller's exact erase
-> confirmation, verify its post-install health report, then guide me through
-> replacing the temporary credentials with per-host SSH access, durable disk
-> unlock, and sops secrets.
+> `os-installer.md` with the one-time setup password from the ISO console (or
+> my SSH key) and the generated per-host LUKS2 recovery key. Stop for the
+> recovery key confirmation and exact erase confirmation, verify the
+> post-install health report, then guide me through `sudo keystone-onboard`
+> (Secure Boot + TPM 2.0), per-host SSH access, and sops secrets.
 
 ---
 

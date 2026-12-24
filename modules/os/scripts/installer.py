@@ -284,6 +284,9 @@ def close_bootstrap(config):
     # a long-running publisher. Installed hosts advertise their own claimed TXT.
     advertisement=Path('/etc/avahi/services/keystone.service')
     if advertisement.is_symlink(): advertisement.unlink()
+    for transient in (Path('/run/keystone-bootstrap-password'), Path('/run/issue.d/10-keystone-bootstrap.issue')):
+        try: transient.unlink(missing_ok=True)
+        except OSError: pass
     run([config['usermod'],'-L','ks-bootstrap'])
     if config['rootBootstrap']: run([config['usermod'],'-L','root'])
     subprocess.run([config['pkill'],'-KILL','-u','ks-bootstrap'],env=ENV,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)

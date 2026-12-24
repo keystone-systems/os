@@ -114,7 +114,7 @@ let
         admin = {
           fullName = "Laptop User";
           email = "laptop@example.com";
-          initialPassword = "changeme";
+          initialPassword = null;
           terminal.enable = true;
         };
         storage.devices = [ "/dev/disk/by-id/nvme-laptop-root-001" ];
@@ -132,7 +132,7 @@ let
         admin = {
           fullName = "Workstation User";
           email = "workstation@example.com";
-          initialPassword = "changeme";
+          initialPassword = null;
           terminal.enable = true;
         };
         storage.devices = [ "/dev/disk/by-id/nvme-workstation-root-001" ];
@@ -150,7 +150,7 @@ let
         admin = {
           fullName = "Workstation User";
           email = "workstation@example.com";
-          initialPassword = "changeme";
+          initialPassword = null;
           terminal.enable = true;
         };
         storage = {
@@ -174,7 +174,7 @@ let
         admin = {
           fullName = "Server Admin";
           email = "server@example.com";
-          initialPassword = "changeme";
+          initialPassword = null;
           terminal.enable = true;
         };
         storage.devices = [ "/dev/disk/by-id/nvme-server-root-001" ];
@@ -203,7 +203,7 @@ let
           username = "admin";
           fullName = "Fleet Owner";
           email = "fleet@example.com";
-          initialPassword = "changeme";
+          initialPassword = null;
         };
         defaults.timeZone = "UTC";
         hosts = {

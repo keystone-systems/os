@@ -14,8 +14,8 @@ let
   osCfg = config.keystone.os;
   cfg = osCfg.tpm;
 
-  # Convert PCR list to comma-separated string for systemd-cryptenroll
-  tpmPCRString = lib.concatStringsSep "," (map toString cfg.pcrs);
+  # Convert PCR list to '+'-separated string for systemd-cryptenroll (e.g. "1+7")
+  tpmPCRString = lib.concatStringsSep "+" (map toString cfg.pcrs);
 
   # The device every enrollment script and status check operates on. Derived
   # from the initrd's own LUKS table rather than guessed from storage.type:
@@ -75,31 +75,38 @@ let
       chmod +x $out
     '';
 
-  # Recovery key enrollment script
-  enrollRecoveryScript = makeExecutableScript "enroll-recovery.sh" ./scripts/enroll-recovery.sh {
+  # Guided onboarding script (recovery key + Secure Boot + TPM 2.0)
+  onboardScript = pkgs.replaceVars ./scripts/onboard.py {
+    cryptsetup = "${pkgs.cryptsetup}/bin/cryptsetup";
     systemd_cryptenroll = "${pkgs.systemd}/bin/systemd-cryptenroll";
-    bootctl = "${pkgs.systemd}/bin/bootctl";
+    sbctl = "${pkgs.sbctl}/bin/sbctl";
+    sbverify = "${pkgs.sbsigntool}/bin/sbverify";
+    qrencode = "${pkgs.qrencode}/bin/qrencode";
+    systemctl = "${pkgs.systemd}/bin/systemctl";
+    trustCollector = "${./scripts/keystone-trust-collector.py}";
+    secureBootHelper = "${./scripts/secure-install-boot.py}";
     credstoreDevice = credstoreDevice;
     tpmPCRs = tpmPCRString;
+    requirePin = if cfg.requirePin then "true" else "false";
   };
 
-  # Password enrollment script
+  keystoneOnboardPackage = pkgs.writeShellScriptBin "keystone-onboard" ''
+    exec ${pkgs.python3}/bin/python3 -I ${onboardScript} "$@"
+  '';
+
+  # Compatibility wrappers delegating to keystone-onboard
+  enrollRecoveryPackage = pkgs.writeShellScriptBin "keystone-enroll-recovery" (
+    builtins.readFile ./scripts/enroll-recovery.sh
+  );
+
+  enrollTpmPackage = pkgs.writeShellScriptBin "keystone-enroll-tpm" (
+    builtins.readFile ./scripts/enroll-tpm.sh
+  );
+
+  # Password enrollment script (adds custom passphrase, delegates TPM to keystone-onboard)
   enrollPasswordScript = makeExecutableScript "enroll-password.sh" ./scripts/enroll-password.sh {
     cryptsetup = "${pkgs.cryptsetup}/bin/cryptsetup";
-    systemd_cryptenroll = "${pkgs.systemd}/bin/systemd-cryptenroll";
-    bootctl = "${pkgs.systemd}/bin/bootctl";
     credstoreDevice = credstoreDevice;
-    tpmPCRs = tpmPCRString;
-  };
-
-  # TPM enrollment script
-  enrollTpmScript = makeExecutableScript "enroll-tpm.sh" ./scripts/enroll-tpm.sh {
-    cryptsetup = "${pkgs.cryptsetup}/bin/cryptsetup";
-    systemd_cryptenroll = "${pkgs.systemd}/bin/systemd-cryptenroll";
-    bootctl = "${pkgs.systemd}/bin/bootctl";
-    python3 = "${pkgs.python3}/bin/python3";
-    credstoreDevice = credstoreDevice;
-    tpmPCRs = tpmPCRString;
   };
 
   # FIDO2 enrollment script
@@ -116,9 +123,7 @@ let
       set -euo pipefail
       ${script} "$@"
       if [ "$(id -u)" -eq 0 ] && [ -d /run/systemd/system ]; then
-        if ! ${pkgs.systemd}/bin/systemctl restart keystone-trust-collector.service; then
-          echo "warning: enrollment succeeded, but keystone-trust-collector.service failed to refresh status" >&2
-        fi
+        ${pkgs.systemd}/bin/systemctl restart keystone-trust-collector.service || true
       fi
     '';
 
@@ -287,30 +292,25 @@ in
       optional = false;
     };
 
-    # Display TPM enrollment reminder at interactive shell login until
+    # Display onboarding reminder at interactive shell login until
     # keystone-trust-collector writes the enrollment marker file.
     environment.interactiveShellInit =
       let
         tpmBannerFile = pkgs.writeText "keystone-tpm-enrollment-banner" ''
           +--------------------------------------------------------------------------+
-          | [!] WARNING: TPM ENROLLMENT NOT CONFIGURED                              |
+          | [!] KEYSTONE ONBOARDING INCOMPLETE: TPM 2.0 AUTO-UNLOCK NOT ENROLLED     |
           +--------------------------------------------------------------------------+
           |                                                                          |
-          | Your system is using the default LUKS password "keystone" which is      |
-          | publicly known and provides NO security.                                |
+          | Complete guided Secure Boot + TPM 2.0 onboarding:                        |
           |                                                                          |
-          | To secure your encrypted disk, you MUST complete TPM enrollment:        |
+          |      $ sudo keystone-onboard                                             |
           |                                                                          |
-          |   Option 1: Generate recovery key (recommended)                         |
-          |      $ sudo keystone-enroll-recovery                                    |
+          | This guided flow will:                                                   |
+          |   * Generate & confirm your per-host LUKS2 recovery key (with QR code)   |
+          |   * Enroll UEFI Secure Boot (lanzaboote) keys if in Setup Mode           |
+          |   * Bind TPM 2.0 auto-unlock to PCRs ${tpmPCRString}                     |
           |                                                                          |
-          |   Option 2: Set custom password                                         |
-          |      $ sudo keystone-enroll-password                                    |
-          |                                                                          |
-          | After enrollment:                                                        |
-          |   * Default "keystone" password will be removed                         |
-          |   * Disk will unlock automatically via TPM on boot                      |
-          |   * Recovery credential available if TPM fails                          |
+          | Check status anytime with: sudo keystone-onboard --status                |
           |                                                                          |
           +--------------------------------------------------------------------------+
         '';
@@ -321,14 +321,18 @@ in
         fi
       '';
 
-    # SECURITY: TPM auto-unlock is not active until explicit enrollment via one of
-    # the commands below. The tpm2-device=auto crypttab hint in storage.nix tells
-    # systemd-cryptsetup to attempt TPM unlock, but when no TPM token is enrolled
-    # in the LUKS header, it falls back to password (fallbackToPassword = true).
+    # SECURITY: TPM auto-unlock is not active until explicit enrollment via
+    # `keystone-onboard` (or the lower-level enrollment commands below). The
+    # tpm2-device=auto crypttab hint in storage.nix tells systemd-cryptsetup to
+    # attempt TPM unlock, falling back cleanly to the per-host recovery key
+    # whenever no TPM token is enrolled or PCRs change.
     environment.systemPackages = [
-      (mkEnroll "keystone-enroll-recovery" enrollRecoveryScript)
-      (mkEnroll "keystone-enroll-password" enrollPasswordScript)
-      (mkEnroll "keystone-enroll-tpm" enrollTpmScript)
+      keystoneOnboardPackage
+      enrollRecoveryPackage
+      (pkgs.writeShellScriptBin "keystone-enroll-password" ''
+        exec ${enrollPasswordScript} "$@"
+      '')
+      enrollTpmPackage
       (mkEnroll "keystone-enroll-fido2" enrollFido2Script)
       sealCredentialPackage
     ];

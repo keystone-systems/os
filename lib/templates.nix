@@ -597,8 +597,18 @@ rec {
       # Additional NixOS modules applied only during image build (not at
       # runtime).  Use to inject test SSH keys, disable TPM assertions, etc.
       extraConfig ? { },
+      # Disposable LUKS passphrase file used only inside the ephemeral disko
+      # image builder VM (production installs use a generated per-host
+      # recovery key at /run/keystone-disk-unlock).
+      luksPasswordFile ? null,
     }:
     let
+      vmPkgs = nixosSystem.pkgs;
+      effectiveLuksPasswordFile =
+        if luksPasswordFile != null then
+          luksPasswordFile
+        else
+          "${vmPkgs.writeText "keystone-vm-fixture-luks-key" "disposable-vm-fixture-only"}";
       # Read disk attribute names from the un-extended config.  Reading
       # config.disko.devices.disk from inside a module that also defines
       # it would be an infinite recursion (the attrset's keys would
@@ -626,6 +636,7 @@ rec {
             # This fixes ZFS devNodes, LUKS crypttab references, and any other
             # initrd config that derives from keystone.os.storage.devices.
             keystone.os.storage.devices = lib.mkForce effectiveDevices;
+            keystone.os.storage.luksPasswordFile = lib.mkDefault effectiveLuksPasswordFile;
             # Produce a qcow2 (disko defaults to raw).
             disko.imageBuilder.imageFormat = lib.mkDefault imageFormat;
             # Always include the Nix store so the image can boot standalone.

@@ -14,15 +14,15 @@ requires onboardingProtocol=2 and transport=ssh; the former native-only HTTPS im
 and its pinned native-source publishing job have been removed. No source-read token
 or dependency on native-apple is needed to build or release OS.
 
-Temporary access is `ks-bootstrap`, forced to identity/claim operations only. Its
-password comes from keystone.installer.bootstrapPassword. The user explicitly approved the existing `changeme` default for trusted setup
-networks after automatic approval review requested clarification. The app prefills
-that value, supports operator overrides, and never persists it. Tests use a distinct
-disposable VM password. Operator root public keys remain
-independent. `keystone.installer.remote.rootBootstrap` explicitly opts into legacy
-unrestricted root/password compatibility on a trusted setup network; root password
-access is absent from the installed system. A shared public bootstrap credential
-trusts reachable setup-network peers and cannot establish out-of-band host identity.
+Temporary access is `ks-bootstrap`, forced to identity/claim operations only.
+When `keystone.installer.bootstrapPassword` is left `null` (the default), the
+live ISO generates a unique per-boot one-time setup password at boot time via
+`keystone-iso-bootstrap-password.service` and displays it on the target console
+(never baked into the Nix store). Tests may set a distinct disposable VM
+password fixture explicitly. Operator root public keys remain independent.
+`keystone.installer.remote.rootBootstrap` explicitly opts into legacy
+unrestricted root/password compatibility on a trusted setup network; root
+password access is absent from the installed system.
 
 After pending enrollment, a fresh owner-key SSH connection verifies possession.
 The systemd close-bootstrap job locks passwords, terminates bootstrap account

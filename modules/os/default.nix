@@ -260,16 +260,16 @@ in
 
     releaseBootstrap = {
       enable = mkEnableOption ''
-        the intentionally insecure v1 release-candidate bootstrap generation
+        temporary root password SSH bootstrap (disabled by default; never use a public password)
       '';
 
       password = mkOption {
-        type = types.str;
-        default = "changeme";
+        type = types.nullOr types.str;
+        default = null;
         description = ''
-          Temporary plaintext password for the root account during the v1
-          release-candidate bootstrap. This value is copied into the Nix
-          store and must be replaced by a later hardening generation.
+          Temporary plaintext password for the root account when releaseBootstrap
+          is explicitly enabled. Must be set to a unique non-default value (never
+          "changeme" or "keystone") and disabled immediately after onboarding.
         '';
       };
     };
@@ -411,6 +411,17 @@ in
           default = "100M";
           description = "LUKS credstore volume size (only for ZFS). Stores encryption keys.";
         };
+      };
+
+      luksPasswordFile = mkOption {
+        type = types.str;
+        default = "/run/keystone-disk-unlock";
+        description = ''
+          Runtime path to the per-host LUKS recovery key file provided to disko
+          during installation (for example via nixos-anywhere --disk-encryption-keys
+          or the unified SSH installer). Never point this at a static public
+          passphrase in the Nix store.
+        '';
       };
 
       zfs = {
@@ -942,6 +953,19 @@ in
         message = "LVM only supports single-disk mode";
       }
       # Non-storage assertions
+      {
+        assertion =
+          !cfg.releaseBootstrap.enable
+          || (
+            cfg.releaseBootstrap.password != null
+            && cfg.releaseBootstrap.password != ""
+            && !(elem (toLower cfg.releaseBootstrap.password) [
+              "changeme"
+              "keystone"
+            ])
+          );
+        message = "keystone.os.releaseBootstrap.enable requires a unique non-default password (not null, empty, 'changeme', or 'keystone')";
+      }
       {
         assertion = cfg.remoteUnlock.enable -> (cfg.remoteUnlock.authorizedKeys != [ ] || cfg.users != { });
         message = "Remote unlock requires authorizedKeys or at least one configured user with keys in keystone.keys";

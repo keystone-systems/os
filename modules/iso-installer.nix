@@ -48,7 +48,9 @@ in
   };
 
   config = {
-    keystone.installer.bootstrapPassword = lib.mkDefault "changeme";
+    # Per-boot one-time bootstrap password is generated at boot when
+    # keystone.installer.bootstrapPassword is left null (never a hardcoded
+    # public password like "changeme").
     keystone.installer.remote = {
       enable = lib.mkDefault true;
       live = lib.mkDefault true;
@@ -103,12 +105,64 @@ in
       openssh.authorizedKeys.keys = installerCfg.sshKeys;
     };
 
-    services.getty.helpLine = ''
-      Keystone OS unified SSH installer
-      Restricted setup SSH: ks-bootstrap@\\4  password: ${installerCfg.bootstrapPassword}
-      If no address appears, log in and run: ip -br address
-      Use only on a trusted setup network. Enroll and verify an owner key to close password access.
-    '';
+    # Generate a per-boot one-time bootstrap password when no explicit
+    # test-fixture password was configured. Written to /run/issue.d/ so agetty
+    # displays it on the target console (never baked into the Nix store).
+    systemd.services.keystone-iso-bootstrap-password =
+      lib.mkIf (installerCfg.bootstrapPassword == null)
+        {
+          description = "Generate per-boot one-time Keystone installer bootstrap password";
+          wantedBy = [ "multi-user.target" ];
+          before = [
+            "keystone-bootstrap-restore.service"
+            "sshd.service"
+            "getty@tty1.service"
+            "serial-getty@ttyS0.service"
+          ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            UMask = "0077";
+          };
+          script = ''
+            set -euo pipefail
+            if ${pkgs.jq}/bin/jq -e '.claimed == true' /var/lib/keystone-onboard/state.json >/dev/null 2>&1; then
+              exit 0
+            fi
+
+            pw="$(LC_ALL=C ${pkgs.coreutils}/bin/tr -dc 'A-HJ-NP-Z2-9' </dev/urandom | ${pkgs.coreutils}/bin/head -c 16 | ${pkgs.coreutils}/bin/fold -w 4 | ${pkgs.coreutils}/bin/paste -sd- -)"
+            printf '%s\n' "$pw" > /run/keystone-bootstrap-password
+            chmod 0600 /run/keystone-bootstrap-password
+
+            printf 'ks-bootstrap:%s\n' "$pw" | ${pkgs.shadow}/bin/chpasswd
+            ${lib.optionalString config.keystone.installer.remote.rootBootstrap ''
+              printf 'root:%s\n' "$pw" | ${pkgs.shadow}/bin/chpasswd
+            ''}
+
+            mkdir -p /run/issue.d
+            cat > /run/issue.d/10-keystone-bootstrap.issue <<EOF
+
+            One-time setup password (this boot only): $pw
+            Use only on a trusted setup network. Enroll and verify an owner key to close password access.
+            EOF
+            chmod 0644 /run/issue.d/10-keystone-bootstrap.issue
+          '';
+        };
+
+    services.getty.helpLine =
+      let
+        pwHint =
+          if installerCfg.bootstrapPassword != null then
+            "password: ${installerCfg.bootstrapPassword}"
+          else
+            "(see per-boot one-time password below)";
+      in
+      ''
+        Keystone OS unified SSH installer
+        Restricted setup SSH: ks-bootstrap@\4  ${pwHint}
+        If no address appears, log in and run: ip -br address
+        Use only on a trusted setup network. Enroll and verify an owner key to close password access.
+      '';
 
     # Disable wpa_supplicant — NetworkManager handles wireless
     networking = {
@@ -143,8 +197,9 @@ in
         tpm2-tools
         # ZFS utilities — use the same package boot.supportedFilesystems selects
         config.boot.zfs.package
-        # Secure Boot key management
+        # Secure Boot key management & QR recovery cards
         sbctl
+        qrencode
       ]
     );
 

@@ -95,3 +95,32 @@ the node closures are built. The first build compiles the ZFS kernel module. `ni
 - The kind builders: `mkServer`, `mkWorkstation`, `mkLaptop` and
   `mkSystemFlake` return evaluated systems, so the twin calls `mkHostModule`
   and repeats each kind's storage type.
+
+## Onboarding, Secure Boot, and TPM 2.0 recovery
+
+[`onboarding-tpm-recovery.nix`](onboarding-tpm-recovery.nix) boots a real
+Keystone OS LUKS2 + Lanzaboote + TPM 2.0 disk image under QEMU/KVM + OVMF
+(UEFI Secure Boot in Setup Mode) + `swtpm` and exercises the post-install
+onboarding and recovery lifecycle across five boots (it does not run the live
+ISO or `keystone-installer` container):
+
+1. Boot 1 (Setup Mode): unlocks with a non-public initial key (asserts
+   `changeme` and `keystone` are rejected and non-root `--status` fails
+   closed), runs `keystone-onboard` pass 1 to generate and verify the per-host
+   recovery key without leaking it to stdout, wipes the bootstrap password
+   slot, verifies Lanzaboote EFI signatures/payloads, and enrolls Secure Boot
+   keys via `sbctl enroll-keys --microsoft` (exit `75`).
+2. Boot 2 (enforced Secure Boot): unlocks with the saved recovery key, verifies
+   `secureBootEnforced == true`, runs `keystone-onboard` pass 2 to bind TPM 2.0
+   to `PCR 1+7`, and verifies `/var/lib/keystone/tpm-enrollment-complete`.
+3. Boot 3 (unattended): verifies TPM 2.0 auto-unlock with zero passphrase
+   input.
+4. Boot 4 (PCR 1 / hardware change): alters RAM + SMBIOS, verifies TPM
+   auto-unlock is blocked and falls back to the recovery key prompt, unlocks
+   with the saved recovery key, and runs `keystone-onboard --re-enroll`.
+5. Boot 5 (unattended restored): verifies TPM 2.0 auto-unlock is restored on
+   the new hardware baseline.
+
+```sh
+nix build -L .#vmTests.onboarding-tpm-recovery
+```

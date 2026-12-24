@@ -5,16 +5,19 @@ description: Getting started with Keystone OS, the Keystone terminal module, and
 
 # Keystone Documentation
 
-Keystone can be adopted in two ways:
+Keystone supports three adoption paths on one shared platform:
 
-- **Keystone OS** for full-machine ownership, including encrypted storage, services, users, and optional desktop tooling
-- **The Keystone terminal module** for a portable developer environment on an existing macOS, Linux, or NixOS system
-
-Most users should think in terms of a **`keystone-config`** repository. That repo is where you declare machines, users, enabled modules, and deployment settings.
+- **Pre-imaged Keystone NAS Appliance (zero-CLI pilot):** Plug in your appliance and open `https://keystone.local` in Chrome or Safari. You do **not** need Git, Nix, SSH, or manual TPM commands.
+- **Keystone OS Fleet / Operator (declarative Git + NixOS):** Full-machine ownership of servers, workstations, and laptops declared in your own `keystone-config` Git repository.
+- **Keystone terminal module:** Portable developer environment on an existing macOS, Linux, or NixOS system.
 
 ## Choose your path
 
-### Keystone OS
+### Pre-imaged Keystone NAS Appliance (Zero-CLI)
+
+If you received a pre-imaged Keystone NAS appliance, **stop here — do not follow the CLI/ISO instructions below.** Connect power and Ethernet, open `https://keystone.local` from your laptop or phone browser, and follow the guided browser pairing flow (currently in external pilot).
+
+### Keystone OS (Fleet / Operator)
 
 Choose Keystone OS when you want Keystone to manage the machine itself.
 
@@ -70,29 +73,28 @@ Start here:
 - [Terminal module overview](https://github.com/keystone-systems/terminal/blob/main/docs/terminal/terminal.md)
 - [Navigation guide](navigation.md)
 
-## Core concept: `keystone-config`
+## Core concept: `keystone-config` (your code vs. upstream)
 
-`keystone-config` is the repo that captures your Keystone setup. It is your flake, your machine definitions, and your configuration history.
+`keystone-config` is **your** private Git repository — it holds your fleet inventory, host configs, SSH keys, and encrypted secrets. Upstream `ks.systems/os` is consumed read-only as a pinned `keystone` flake input; you never edit upstream `ks.systems/os` to configure your machines.
 
-Create a new config repo from the Keystone template:
+Create your config repository under `~/repos/<your-user>/keystone-config`:
 
 ```bash
-nix flake new -t github:keystone-systems/os keystone-config
-cd keystone-config
+mkdir -p ~/repos/<your-user>
+nix flake new -t github:keystone-systems/os ~/repos/<your-user>/keystone-config
+cd ~/repos/<your-user>/keystone-config
+git init -b main && git add . && git commit -m "chore: scaffold keystone-config"
 ```
 
 This template gives you:
 
-- `flake.nix` with Keystone and Home Manager wired in
-- `configuration.nix` with the main Keystone options scaffolded
-- `hardware.nix` for machine-specific hardware settings
-- `README.md` with the post-scaffold checklist
+- `flake.nix` — fleet inventory (`admin`, `defaults`, `shared`, and `hosts`) wired to `keystone.lib.mkSystemFlake`
+- `hosts/<name>/configuration.nix` — per-host roles, desktop/server flags, and overrides
+- `hosts/<name>/hardware.nix` — machine-specific hardware modules, stable disk path, and ZFS `hostId`
+- `secrets/` — sops-encrypted host/service secrets (never commit plaintext keys)
+- `docs/keystone/` — local copy of the onboarding and `mkSystemFlake` guides
 
-Once created, edit the generated files, search for `TODO:`, and choose whether that repo will drive:
-
-- A full Keystone OS machine
-- A desktop-enabled Keystone OS machine
-- A smaller terminal-first setup that still reuses Keystone modules
+Day-2 workflow once installed: edit files in your `keystone-config`, commit, push to your private Git remote, and deploy with `ks --flake "$PWD" switch <host>` (local checkout) or `ks --flake "$PWD" update --lock <host>` (pull, relock inputs, commit, push, and deploy).
 
 ## Recommended decisions
 

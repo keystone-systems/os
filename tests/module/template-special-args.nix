@@ -31,7 +31,7 @@ let
         username = "admin";
         fullName = "Fleet Owner";
         email = "fleet@example.com";
-        initialPassword = "changeme";
+        initialPassword = null;
       };
       defaults = {
         timeZone = "UTC";

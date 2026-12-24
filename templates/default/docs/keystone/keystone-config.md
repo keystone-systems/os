@@ -14,8 +14,22 @@ look like, and that
 package names. Nothing in this doc re-teaches that.
 
 What it does cover: how Keystone's `mkSystemFlake` turns a small declarative
-inventory into a real fleet, and where the convention stops so you can drop
-back to vanilla Nix.
+inventory into a real fleet, where your code lives vs. upstream `ks.systems/os`,
+and where the convention stops so you can drop back to vanilla Nix.
+
+## Your `keystone-config` vs. upstream `ks.systems/os`
+
+You own `keystone-config` as your own private Git repository (typically at
+`~/repos/<your-user>/keystone-config`). Upstream `ks.systems/os` enters only as
+the pinned `keystone` flake input in `flake.nix`. Never edit upstream to
+configure a host — put host definitions, SSH keys, and sops-encrypted secrets in
+your `keystone-config`, commit, push, and deploy with:
+
+```bash
+ks --flake "$PWD" switch <host>        # build + activate local checkout
+ks --flake "$PWD" update <host>        # pull + deploy <host>
+ks --flake "$PWD" update --lock <host> # pull + relock inputs + commit + push + deploy
+```
 
 ## A real fleet, in one file
 
@@ -28,7 +42,7 @@ keystone.lib.mkSystemFlake {
     username = "ada";
     fullName = "Ada Lovelace";
     email = "ada@example.com";
-    initialPassword = "changeme";
+    initialPassword = null;
     sshKeys = [
       "ssh-ed25519 AAAA…ada@workstation"
       "ssh-ed25519 AAAA…ada@laptop"

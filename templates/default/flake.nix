@@ -42,8 +42,12 @@
         username = "keystone"; # TODO: Change to your login username
         fullName = "Your Name"; # TODO: Change to your full name
         email = "admin@example.com"; # TODO: Change to your email
-        initialPassword = "changeme";
-        sshKeys = [ ]; # TODO: Add SSH public keys for remote access
+        # Leave initialPassword null (SSH keys only) or set a local password
+        # post-install with `passwd`. Never commit a public default password.
+        initialPassword = null;
+        # REQUIRED before installing: add at least one SSH public key (the same
+        # key baked into your installer ISO) or you will be locked out of the host.
+        sshKeys = [ ]; # REQUIRED: add your SSH public key(s) before install
       };
       defaults = {
         timeZone = "UTC"; # TODO: Set your default timezone
@@ -71,12 +75,6 @@
           (
             { pkgs, ... }:
             {
-              # The public RC keeps root password SSH available through the
-              # first installed generation so the installer container can run
-              # its health check. Disable this option and deploy a hardened
-              # generation immediately after adoption.
-              keystone.os.releaseBootstrap.enable = true;
-
               environment.systemPackages = with pkgs; [
                 # btop
               ];

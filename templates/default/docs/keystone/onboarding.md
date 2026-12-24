@@ -31,8 +31,9 @@ first boot.
 - The target host installed, booting from its own disk, reachable over SSH.
 - A per-host SSH key generated on the target — your driver's key was only the
   bootstrap.
-- The temporary `changeme` LUKS password and TPM-less unlock replaced with a
-  user-chosen password and TPM auto-unlock.
+- A verified per-host LUKS2 recovery key (printable card + QR code), UEFI
+  Secure Boot (`lanzaboote`) enforced, and TPM 2.0 auto-unlock bound to PCR
+  `1+7` via `keystone-onboard`.
 - (Optional) A sops-encrypted GitHub PAT wired in so `ks update` and
   `nix flake update` don't trip the 60 req/hr anonymous rate limit.
 
@@ -74,7 +75,7 @@ made with `nix flake new`.
 
 ## Step 1 — Fill in owner identity
 
-**Goal:** Replace the `Your Name` / `keystone@example.com` placeholders in
+**Goal:** Replace the `Your Name` / `admin@example.com` placeholders in
 `flake.nix` with your real identity. This is the user that will be created on
 every host.
 
@@ -82,18 +83,21 @@ every host.
 > [`flake.md`](flake.md) for the full argument reference if you want
 > context on what else you could pass.
 
-**Edit:** `flake.nix`. Find the `admin` block (look for `TODO:` markers) and
-set:
+**Edit:** `flake.nix`. Find the `admin` and `defaults` blocks (look for `TODO:`
+markers) and set:
 
-- `username` — your login name (lowercase, no spaces). This is the Linux user
-  account created on the target.
-- `fullName` — your display name.
-- `email` — used for Git commits made on the host.
-- `timeZone` — IANA tz name, e.g. `America/Chicago` or `Europe/Berlin`. See
-  `timedatectl list-timezones` on a Linux box.
+- `admin.username` — your login name (lowercase, no spaces). This is the Linux
+  user account created on the target.
+- `admin.fullName` — your display name.
+- `admin.email` — used for Git commits made on the host.
+- `defaults.timeZone` — IANA tz name, e.g. `America/Chicago` or `Europe/Berlin`.
+  See `timedatectl list-timezones` on a Linux box.
+- In `hosts = { ... }`, delete unused example hosts (for example `server` and
+  `macbook` if you are starting with a single laptop) so fleet-wide `ks update`
+  never tries to deploy unconfigured hosts.
 
-Leave `initialPassword = "changeme"` for now — Step 5 walks through replacing
-it.
+Leave `initialPassword = null` (SSH key authentication only — you can set a local
+console password in Step 6 with `passwd`).
 
 **Run:**
 
@@ -111,11 +115,12 @@ removed a comma.
 
 ---
 
-## Step 2 — Add your driver's SSH key
+## Step 2 — Add your driver's SSH key (REQUIRED before install)
 
-**Goal:** Bake your *current machine's* SSH public key into the installer ISO,
-so that when the target host boots from the USB, you can SSH into the live
-installer from your driver.
+**Goal:** Bake your *current machine's* SSH public key into both the installer
+ISO and the installed administrator account. Because `initialPassword = null`,
+an empty `admin.sshKeys` list will lock you out (the installer refuses to erase
+a disk unless `admin.sshKeys` is non-empty).
 
 This step uses your driver's existing key. You'll generate a new per-host key
 *on the target* later (Step 6).
@@ -138,7 +143,7 @@ admin = {
   username = "...";
   fullName = "...";
   email = "...";
-  initialPassword = "changeme";
+  initialPassword = null;
   sshKeys = [
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... your@driver"
   ];
@@ -234,65 +239,94 @@ Rufus in DD Image mode).
 **Verify:** Plug the USB into the target host. Power on. Select the USB from
 the UEFI boot menu. The Keystone installer banner appears on the screen.
 
-**If it fails:** UEFI won't boot the USB → confirm Secure Boot is *off* in
-firmware for now (you'll enroll keys in Step 7). Wrong key bytes → re-burn,
-maybe the `dd` was interrupted.
+**If it fails:** UEFI won't boot the USB → enter UEFI/BIOS firmware settings and
+clear Secure Boot keys so firmware is in **Setup Mode** (Step 7 requires Setup
+Mode to enroll `lanzaboote` keys). Wrong key bytes → re-burn, maybe the `dd`
+was interrupted.
 
 ---
 
 ## Step 5 — Install the target
 
 **Goal:** Use the release controller's pinned NixOS Anywhere to lay down the OS
-on the target's local disk without installing Nix on the driver.
+on the target's local disk.
 
 **Run:**
 
-The installer auto-DHCPs and starts root password SSH. Read the address on the
-target console. If it is not visible, log in as `root` with password
-`changeme`, then run `ip -br address`.
+The installer auto-DHCPs and accepts your baked-in SSH key for `root`. Read the
+IPv4 address on the target console (or run `ip -br address`). Update
+`hosts/laptop/hardware.nix` with the target's stable `/dev/disk/by-id/...` path
+(replacing `__KEYSTONE_DISK__`) and a unique 8-hex-char `networking.hostId`.
 
-From the root of this repository on your driver:
+From the root of your `keystone-config` repository on your driver (mounting
+your matching SSH private key read-only):
 
 ```bash
 mkdir -p .keystone-install
 docker run --rm -it \
-  -v "$PWD:/workspace:ro" \
+  -v "$PWD:/workspace" \
+  -v "$HOME/.ssh/id_ed25519:/keys/id:ro" \
   -v "$PWD/.keystone-install:/state" \
   ghcr.io/keystone-systems/os-installer:v0.13.0-rc.2 \
-  install --target <installer-ip> --flake /workspace#laptop
+  install --target <installer-ip> --flake /workspace#laptop --ssh-key /keys/id
 ```
 
 The controller:
 
-1. Authenticates to the live ISO as `root` with the public password
-   `changeme` and shows its SSH fingerprint and hardware inventory.
-2. Evaluates the stable disk identifiers in `hosts/laptop/` and requires you
-   to type an exact erase phrase. Stop if any identity or disk is wrong.
-3. Runs NixOS Anywhere and creates root encryption with the temporary
-   password `changeme`.
-4. Reboots. Enter `changeme` at the target's disk-unlock prompt.
-5. Reconnects as `root` with `changeme` and checks the installed revision,
-   root storage health, and failed systemd units.
+1. Authenticates to `root@<installer-ip>` using your SSH key and prints its SSH
+   fingerprint and hardware inventory.
+2. Verifies `luksPasswordFile` is a runtime `/run/*` path and `admin.sshKeys`
+   is non-empty.
+3. Generates a random 256-bit **temporary first-boot disk unlock key** printed
+   to your terminal only (never logged).
+4. Evaluates the stable disk identifiers in `hosts/laptop/` and requires you
+   to type an exact `ERASE ...` phrase.
+5. Runs NixOS Anywhere with `--disk-encryption-keys /run/keystone-disk-unlock`
+   and reboots.
+6. Enter the **temporary first-boot disk unlock key** at the target's console.
+7. Reconnects over SSH as `<username>@<installer-ip>` and checks the installed
+   revision, root storage health, and failed systemd units.
 
-This password is public. Use only a trusted local network and do not expose the
-target to the Internet during bootstrap.
+Use only a trusted local network and do not expose the target to the Internet
+during setup.
 
-**Verify:** The target reboots and boots into the installed system. You can
-SSH in as `root` with `changeme` for the health check, or as your owner user.
-Both are temporary bootstrap accounts in this generation.
-
-**If it fails:** Install errors usually surface in the SSH session.
-`nixos-install` failures are the most common — check disk free space and
-that the disko config matches the target's actual block devices.
+**Verify:** The target boots into the installed system and you can SSH in as
+`<username>@<installer-ip>` with your SSH key.
 
 ---
 
-## Step 6 — First-boot housekeeping (per-host SSH key + password)
+## Step 5.5 — Own your `keystone-config` repository in Git
+
+**Goal:** Put your `keystone-config` under Git so `ks update` and `ks switch`
+can deploy Day-2 changes cleanly. Upstream `ks.systems/os` is only a pinned
+flake input — your host configs live in **your** repository.
+
+**Run:** On your driver (keep `.keystone-install/` and private keys out of Git):
+
+```bash
+git init -b main
+git add flake.nix flake.lock hosts/ secrets/ docs/
+git commit -m "chore: initial keystone-config"
+git remote add origin <your-private-git-url>
+git push -u origin main
+```
+
+Then clone your repository onto the installed host:
+
+```bash
+ssh <username>@<target-ip> \
+  'mkdir -p ~/repos/<username> && git clone <your-private-git-url> ~/repos/<username>/keystone-config'
+```
+
+---
+
+## Step 6 — First-boot housekeeping (per-host SSH key + local password)
 
 **Goal:** Two independent housekeeping tasks on the freshly-installed
 host:
 
-1. Replace the temporary `changeme` user password with one you choose.
+1. Set a local console/sudo password for your owner user (if you want one in
+   addition to SSH key auth).
 2. Generate a per-host SSH key that gives this target its own outbound
    identity — useful once the fleet has more than one host (so it can
    SSH to siblings) and required by Step 8 if you wire up sops
@@ -307,7 +341,7 @@ new target identity alongside it, not as a replacement.
 **Run:** On the target (SSH in as your owner user):
 
 ```bash
-# 1. Replace the changeme user password.
+# 1. Set a local user password (optional on headless servers).
 passwd
 
 # 2. Generate a per-host SSH key (the target's outbound identity).
@@ -341,58 +375,68 @@ repo over, or wait until `ks update` is wired up).
 
 ---
 
-## Step 7 — Enroll TPM unlock + replace the `changeme` LUKS password
+## Step 7 — Guided Secure Boot + TPM 2.0 onboarding (`keystone-onboard`)
 
-**Goal:** Move from "anyone with the literal string `changeme` can unlock your
-disk" to "the TPM unlocks the disk automatically when Secure Boot, kernel, and
-initrd match expected measurements, and a user-chosen password is the fallback."
+**Goal:** Enroll UEFI Secure Boot (`lanzaboote`) and bind TPM 2.0 auto-unlock
+to **PCR 1+7** (firmware config + Secure Boot policy), with your confirmed
+per-host recovery key preserved as the offline fallback.
 
-**Edit:** Nothing in the repo. The enrollment is a one-shot on the target.
+> **Important:** TPM 2.0 auto-unlock is **not** active until you complete this
+> step. Never assume a fresh install is auto-unlocking before running
+> `keystone-onboard`.
+
+**Edit:** Nothing in the repo. Ensure UEFI Secure Boot is in **Setup Mode**
+(clear Secure Boot keys in firmware settings if not already in Setup Mode).
 
 **Run:** On the target, as your owner user:
 
 ```bash
-sudo keystone-enroll-password
+sudo keystone-onboard --wipe-bootstrap-password
 ```
 
-This script:
+This guided command runs three deterministic phases:
 
-1. Prompts you for a new LUKS password (cannot be `changeme`).
-2. Adds your new password to a LUKS keyslot.
-3. Enrolls the TPM with the current PCR measurements so future boots
-   auto-unlock without prompting (unless boot integrity changes).
-4. **Removes the default `changeme` keyslot.**
-
-For TPM-only enrollment (no password fallback — advanced; rescue media required
-if the TPM ever fails) or recovery-key enrollment, see `keystone-enroll-tpm`
-and `keystone-enroll-recovery`.
+1. **Permanent per-host recovery key:** Prompts once for your temporary
+   first-boot unlock key, enrolls a permanent 8×8 `systemd-recovery` token
+   (displaying a printable recovery card and UTF-8 QR code to `/dev/tty`),
+   requires you to confirm `FIRST_BLOCK-LAST_BLOCK`, verifies it unlocks LUKS2,
+   and removes the temporary raw password slot. *(If you omit
+   `--wipe-bootstrap-password`, you can wipe the temporary raw password slot
+   later with `sudo systemd-cryptenroll <device> --wipe-slot=password`.)*
+2. **Secure Boot (`lanzaboote`):** Verifies `/boot/EFI/*` bootloaders, stubs,
+   and detached kernel/initrd payloads are signed by
+   `/var/lib/sbctl/keys/db/db.pem` (signing them first if needed) and enrolls
+   them into UEFI firmware (`sbctl enroll-keys --microsoft`). When firmware was
+   in Setup Mode, `keystone-onboard` exits with code `75` so you can reboot
+   into enforced Secure Boot before TPM binding.
+3. **TPM 2.0 auto-unlock (`PCR 1+7`):** Reboot (`sudo systemctl reboot`),
+   unlock once with your saved **permanent recovery key**, and re-run
+   `sudo keystone-onboard`. It verifies `Secure Boot: enabled`, binds TPM 2.0
+   to `PCR 1+7`, preserves your recovery key, and updates
+   `keystone-trust-collector`.
 
 **Verify:**
 
 ```bash
-# Reboot
+sudo keystone-onboard --status
 sudo systemctl reboot
 ```
 
-After reboot, the disk should unlock without prompting for a password. The
-shell login prompts for your *user* password (set in Step 6), not the LUKS
-password.
+After reboot, the disk unlocks automatically via TPM 2.0 without prompting for
+a passphrase.
 
-To prove the `changeme` slot is gone:
+**Recovery fallback:** If UEFI settings, Secure Boot keys, or hardware change
+(PCR 1 or PCR 7 drift) or you move the disk to a new machine, the initrd
+cleanly falls back to prompting for your saved per-host recovery key. Once
+booted and verified, re-bind TPM 2.0 to the new baseline with:
 
 ```bash
-sudo cryptsetup luksDump /dev/disk/by-partlabel/disk-root-root | grep -A1 'Keyslot'
+sudo keystone-onboard --re-enroll
 ```
 
-Should not show the slot that was tied to `changeme`. (Slot indices differ by
-disko config — the key signal is that `cryptsetup open --test-passphrase` with
-input `changeme` fails.)
-
-**If it fails:** TPM enrollment can fail if the system was booted without
-Secure Boot enabled or with mismatched PCRs. The script tells you which. If
-you can't recover, the `changeme` slot is still active until the script
-explicitly removes it (read the script's output carefully — it confirms before
-deleting).
+**If it fails:** Run `sudo keystone-onboard --status` to see the exact blocker
+(for example, firmware not in Setup Mode or missing `/dev/tpmrm0`). Your
+recovery key remains intact throughout.
 
 ---
 
@@ -423,5 +467,8 @@ more reliable on flaky networks or shared IPs.
   manages only the host and ships no NixOS-native application modules.
 - Desktop environment: `hosts/<name>/configuration.nix` can enable
   `keystone.desktop.enable = true;` for Hyprland + Walker.
-- Day-to-day updates: `ks update` (relocks the consumer flake, rebuilds, and
-  activates).
+- Day-to-day updates (from your `keystone-config` repo):
+  - `ks --flake "$PWD" switch laptop` — build & activate current local checkout (no `git pull`)
+  - `ks --flake "$PWD" update --dry-run laptop` — preview deployment
+  - `ks --flake "$PWD" update laptop` — pull and deploy `laptop`
+  - `ks --flake "$PWD" update --lock laptop` — pull, relock `flake.lock`, commit, push, and deploy `laptop`

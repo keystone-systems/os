@@ -46,9 +46,6 @@ in
     "tpm_crb"
     "tpm_tis"
   ];
-  # Only the runtime path is in the store; the random disk secret is never Nix input.
-  disko.devices.disk.root.content.partitions.root.content.passwordFile =
-    lib.mkForce "/run/keystone-disk-unlock";
   users.users.root.hashedPassword = lib.mkForce "!";
   services.openssh.settings.PasswordAuthentication = lib.mkForce false;
   services.openssh.settings.KbdInteractiveAuthentication = lib.mkForce false;

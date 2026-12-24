@@ -443,9 +443,9 @@ run_e2e_reboot_validation() {
     sleep 30
     e2e_screenshot "03-hyprlock"
 
-    # Stage 4: unlock hyprlock by typing the user password + Enter
-    log_info "E2E: unlocking hyprlock with user password"
-    e2e_sendkeys "changeme"
+    # Stage 4: unlock hyprlock by typing the test fixture user password + Enter
+    log_info "E2E: unlocking hyprlock with fixture user password"
+    e2e_sendkeys "${E2E_USER_PASSWORD:-disposable-vm-fixture-only}"
     echo "sendkey ret" | socat - "UNIX-CONNECT:${E2E_MONITOR_SOCK}" > /dev/null 2>&1
     sleep 10
     e2e_screenshot "04-desktop"
@@ -792,12 +792,12 @@ run_direct_image() {
     # getty login attempts until the feeder is killed at cleanup.
     #
     # Precedence: --luks-passphrase flag > DIRECT_LUKS_PASSPHRASE env >
-    # built-in "changeme" default (the public RC bootstrap credential).
+    # disposable VM fixture credential (matching mkVMImage).
     local luks_passphrase
     if [[ -n "${DIRECT_LUKS_PASS:-}" ]]; then
         luks_passphrase="$DIRECT_LUKS_PASS"
     else
-        luks_passphrase="${DIRECT_LUKS_PASSPHRASE:-changeme}"
+        luks_passphrase="${DIRECT_LUKS_PASSPHRASE:-disposable-vm-fixture-only}"
     fi
     feed_luks_passphrase() {
         local vm_name="$1" pass="$2" pty=""

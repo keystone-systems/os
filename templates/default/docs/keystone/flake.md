@@ -15,10 +15,9 @@ standard flake outputs.
 | Output | Contents |
 |---|---|
 | `nixosConfigurations.<host>` | One entry per Linux host (`kind = "laptop"` / `"workstation"` / `"server"`). Used by `nixos-rebuild`, `ks switch`, the installer. |
-| `homeConfigurations.<host>` | One entry per macOS host (`kind = "macbook"`). Deployed with `home-manager switch --flake .#<username>@<host>`. |
-| `packages.<system>.iso` | A single installer ISO that boots on any declared Linux host. Build with `nix build .#iso`. |
+| `homeConfigurations.<host>` | One entry per macOS host (`kind = "macbook"`). Deployed with `home-manager switch --flake .#<host>`. |
+| `packages.<system>.iso` | A single installer ISO with your `admin.sshKeys` baked in. Build with `nix build .#iso`. |
 | `packages.<system>.vm-image-<host>` | Direct-boot qcow2 images per Linux host — useful for fast VM validation without going through the installer. |
-| `packages.<system>.installerTargetsJson` | Manifest describing each host's storage/disk targets, consumed by `ks install`. |
 
 ## The arguments
 
@@ -34,7 +33,7 @@ admin = {
   username = "ada";
   fullName = "Ada Lovelace";
   email = "ada@example.com";
-  initialPassword = "changeme";   # replaced post-install with `passwd`
+  initialPassword = null;   # SSH keys only; optionally set post-install with `passwd`
   sshKeys = [ "ssh-ed25519 AAAA…" ];
 };
 ```

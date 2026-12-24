@@ -365,6 +365,10 @@
             inherit pkgs lib;
             self = self;
           };
+          onboarding-tpm-recovery = import ./tests/twins/onboarding-tpm-recovery.nix {
+            inherit pkgs lib;
+            self = self;
+          };
           approve-exec-script = approveExecScript;
           polkit-keystone-approve-cache = polkitKeystoneApproveCache;
           polkit-update-session-inhibit = polkitUpdateSessionInhibit;
@@ -414,6 +418,7 @@
       buildTestNames = [ ];
       # NixOS VM tests, which need KVM.
       vmTestNames = [
+        "onboarding-tpm-recovery"
         "operator-fleet-boot"
         "operator-fleet-switch"
         "remote-administration"

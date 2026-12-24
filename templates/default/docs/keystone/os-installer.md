@@ -9,11 +9,11 @@ The v1 release candidate is a matched pair: a bootable ISO for the target and
 an OCI controller image for the computer doing the installation. Docker or
 Podman is the only prerequisite on the controller; host Nix is not required.
 
-> **Release-candidate security boundary:** the live ISO, first installed root
-> account, and root-disk encryption all use the public password `changeme`.
-> Use an isolated or trusted wired network. The controller performs one
-> post-install health check, but the resulting bootstrap generation is not a
-> hardened machine.
+> **Install security boundary:** every live ISO boot generates a unique
+> one-time setup password printed on the target console (there is no hardcoded
+> public default password). Before erasing any disk, the installer generates a
+> unique per-host LUKS2 recovery key, displays a printable/QR card, and
+> requires confirmation. Use an isolated or trusted wired network during setup.
 
 ## Install from the public release
 
@@ -26,37 +26,41 @@ sha256sum --check SHA256SUMS --ignore-missing
 
 Write the ISO to a USB device using the platform-specific instructions below.
 Connect the target to a trusted wired network, boot the USB from its UEFI boot
-menu, and note the IPv4 address printed on the target console. If no address is
-shown, log in as `root` with password `changeme` and run:
+menu, and note the IPv4 address and **one-time per-boot setup password**
+printed on the target console. If no address is shown, run:
 
 ```bash
 ip -br address
 ```
 
-From the controller, open your starter `keystone-config` repository, confirm
-the target host and stable disk identifiers, then run:
+From the controller, open your `keystone-config` repository (with your SSH
+public key in `admin.sshKeys` and baked into `.#iso`), confirm the target host
+and stable disk identifiers, then run:
 
 ```bash
 mkdir -p .keystone-install
 docker run --rm -it \
-  -v "$PWD:/workspace:ro" \
+  -v "$PWD:/workspace" \
+  -v "$HOME/.ssh/id_ed25519:/keys/id:ro" \
   -v "$PWD/.keystone-install:/state" \
   ghcr.io/keystone-systems/os-installer:v0.13.0-rc.2 \
-  install --target 192.0.2.10 --flake /workspace#laptop
+  install --target 192.0.2.10 --flake /workspace#laptop --ssh-key /keys/id
 ```
 
-Replace the example address and host. The controller shows the target's SSH
-fingerprint and hardware inventory, evaluates the declared storage devices,
-and requires an exact interactive erase phrase before NixOS Anywhere can
-touch a disk. When the new host reaches its disk-unlock prompt, enter
-`changeme`. The controller then reconnects as `root`, verifies the installed
-revision, checks root storage, and fails on unexpected failed systemd units.
-Its timestamped log and JSON result remain in `.keystone-install/`.
+Replace the example address, key path, and host. The controller authenticates
+with your SSH key, shows the target's SSH fingerprint and hardware inventory,
+generates a random **temporary first-boot disk unlock key** (printed to
+`/dev/tty` only, never logged), evaluates the declared storage devices, and
+requires an exact interactive `ERASE ...` phrase before NixOS Anywhere touches
+the disk. When the new host reaches its first-boot disk-unlock prompt, enter
+that temporary unlock key. The controller then reconnects over SSH as your
+admin user, verifies the installed revision, checks root storage, and fails on
+unexpected failed systemd units.
 
-After that check, immediately prepare a hardening generation that replaces or
-locks the root password, disables root password SSH, and enrolls durable disk
-unlock. Generation deletion, initial snapshots, and backup enrollment are
-follow-up work and are not automated by this release candidate.
+After that check, SSH into the target and run
+`sudo keystone-onboard --wipe-bootstrap-password` to generate and confirm your
+permanent per-host recovery key (printable card + QR code), enroll UEFI Secure
+Boot (`lanzaboote`), and bind TPM 2.0 auto-unlock (`PCR 1+7`).
 
 ## Build the ISO from source
 
@@ -270,9 +274,9 @@ unmount safely.
 1. Plug the USB into the new host.
 2. Power on, enter UEFI / BIOS setup (vendor-specific — common keys: F2, F10,
    F12, Del).
-3. Disable Secure Boot for now (the keystone installer ISO is not signed
-   with a key your firmware trusts yet — Step 7 of the onboarding doc enrolls
-   keys).
+3. Clear Secure Boot keys in UEFI/BIOS firmware so firmware is in **Setup
+   Mode** (`keystone-onboard` requires Setup Mode to enroll `lanzaboote` keys
+   in Step 7).
 4. Boot from the USB.
 
 The Keystone installer banner appears. Once it auto-DHCPs, the system's IP

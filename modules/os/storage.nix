@@ -298,17 +298,18 @@ in
           };
           options.ashift = "12";
           datasets = {
-            # Credstore: LUKS-encrypted volume for ZFS key storage
+            # Credstore: LUKS-encrypted volume for ZFS key storage.
             #
-            # Public RC password "changeme" enables automated deployments.
-            # TPM2 handles unlock after enrollment. Password fallback available.
+            # Initialized with a per-host recovery key supplied at install time
+            # via cfg.luksPasswordFile (never a hardcoded Nix store passphrase).
+            # TPM2 auto-unlock is enrolled during guided onboarding (`keystone-onboard`).
             credstore = {
               type = "zfs_volume";
               size = cfg.credstore.size;
               content = {
                 type = "luks";
                 name = "credstore";
-                passwordFile = "${./scripts/credstore-password}";
+                passwordFile = cfg.luksPasswordFile;
                 content = {
                   type = "filesystem";
                   format = "ext4";
@@ -417,7 +418,7 @@ in
                 content = {
                   type = "luks";
                   name = "cryptroot";
-                  passwordFile = "${./scripts/credstore-password}";
+                  passwordFile = cfg.luksPasswordFile;
                   content = {
                     type = "lvm_pv";
                     vg = "pool";

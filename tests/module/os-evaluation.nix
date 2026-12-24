@@ -206,14 +206,50 @@ let
 
   assertDiskBootstrapPassword =
     let
-      actual = lib.removeSuffix "\n" (builtins.readFile ../../modules/os/scripts/credstore-password);
+      result = nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          self.nixosModules.operating-system
+          {
+            nixpkgs.overlays = [ self.overlays.default ];
+            system.stateVersion = "25.05";
+            boot.loader.systemd-boot.enable = true;
+            networking.hostId = "12345678";
+            keystone.os = {
+              enable = true;
+              storage = {
+                type = "lvm";
+                devices = [ "/dev/disk/by-id/test-disk" ];
+              };
+            };
+          }
+        ];
+      };
+      actual = result.config.keystone.os.storage.luksPasswordFile;
+      diskoFile = result.config.disko.devices.disk.root.content.partitions.root.content.passwordFile;
+      staticFileGone = !(builtins.pathExists ../../modules/os/scripts/credstore-password);
+      hasOnboard = builtins.any (
+        p: (p.name or "") == "keystone-onboard"
+      ) result.config.environment.systemPackages;
     in
     pkgs.runCommand "disk-bootstrap-password" { } ''
-      if [ ${lib.escapeShellArg actual} != changeme ]; then
-        echo 'FAIL: root-disk bootstrap password is not changeme' >&2
+      if [ ${lib.escapeShellArg actual} != /run/keystone-disk-unlock ]; then
+        echo 'FAIL: luksPasswordFile does not default to /run/keystone-disk-unlock' >&2
         exit 1
       fi
-      echo 'OK: root-disk bootstrap password is changeme'
+      if [ ${lib.escapeShellArg diskoFile} != /run/keystone-disk-unlock ]; then
+        echo 'FAIL: disko LUKS passwordFile does not point to /run/keystone-disk-unlock' >&2
+        exit 1
+      fi
+      ${lib.optionalString (!staticFileGone) ''
+        echo 'FAIL: legacy static modules/os/scripts/credstore-password still exists' >&2
+        exit 1
+      ''}
+      ${lib.optionalString (!hasOnboard) ''
+        echo 'FAIL: keystone-onboard is not installed when TPM is enabled' >&2
+        exit 1
+      ''}
+      echo 'OK: root-disk LUKS passwordFile is runtime /run/keystone-disk-unlock and keystone-onboard is present'
       touch $out
     '';
 
@@ -689,6 +725,7 @@ let
   assertReleaseBootstrap =
     name: enable:
     let
+      fixturePassword = "ephemeral-eval-fixture-only";
       result = nixosSystem {
         system = "x86_64-linux";
         modules = [
@@ -697,19 +734,22 @@ let
           {
             system.stateVersion = "25.05";
             boot.loader.systemd-boot.enable = true;
-            keystone.os.releaseBootstrap.enable = enable;
+            keystone.os.releaseBootstrap = {
+              inherit enable;
+              password = lib.mkIf enable fixturePassword;
+            };
           }
         ];
       };
       root = result.config.users.users.root;
       ssh = result.config.services.openssh.settings;
-      passwordIsBootstrap = (root.initialPassword or null) == "changeme";
+      passwordIsBootstrap = (root.initialPassword or null) == fixturePassword;
       passwordSshEnabled = ssh.PermitRootLogin == "yes" && ssh.PasswordAuthentication;
       ok =
         if enable then
           passwordIsBootstrap && passwordSshEnabled
         else
-          !passwordIsBootstrap && !passwordSshEnabled;
+          (root.initialPassword or null) == null && !passwordSshEnabled;
     in
     pkgs.runCommand "release-bootstrap-${name}" { } ''
       ${lib.optionalString (!ok) ''

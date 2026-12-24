@@ -55,7 +55,7 @@ in
   options.keystone.installer.bootstrapPassword = lib.mkOption {
     type = lib.types.nullOr lib.types.str;
     default = null;
-    description = "Temporary restricted live bootstrap password; null disables password access. The ISO supplies its documented default.";
+    description = "Explicit live bootstrap password override; null generates a unique per-boot one-time password on the ISO.";
   };
   options.keystone.installer.remote = {
     enable = lib.mkEnableOption "unified SSH installer";
