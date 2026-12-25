@@ -14,6 +14,9 @@
     terminal = {
       url = "github:keystone-systems/terminal/52e88f381131d357c5c4c715ecdf81cee143b541";
       inputs.nixpkgs.follows = "nixpkgs";
+      inputs.nixpkgs-x86-darwin.follows = "nixpkgs";
+      inputs.home-manager.follows = "home-manager";
+      inputs.crane.follows = "crane";
     };
     lanzaboote = {
       url = "github:nix-community/lanzaboote";
@@ -26,19 +29,11 @@
     desktop = {
       url = "git+https://git.ncrmro.com/ks.systems/desktop.git?ref=main";
       inputs.nixpkgs.follows = "nixpkgs";
+      inputs.home-manager.follows = "home-manager";
       inputs.terminal.follows = "terminal";
     };
     browser-previews = {
       url = "github:nix-community/browser-previews";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-
-    # Desktop tools
-    # Pinned to stable release tag — tracking `main` ships dev builds
-    # which have segfaulted in real use (2026-06-05 SIGSEGV killed all surfaces).
-    ghostty.url = "github:ghostty-org/ghostty?ref=v1.3.1";
-    yazi = {
-      url = "github:sxyazi/yazi";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
@@ -53,7 +48,10 @@
       url = "github:nix-community/nix-index-database";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    nixos-hardware.url = "github:NixOS/nixos-hardware/master";
+    nixos-hardware = {
+      url = "github:NixOS/nixos-hardware/master";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
 
     # Rust build tooling — splits dependency builds for fast incremental rebuilds
     crane.url = "github:ipetkov/crane";
@@ -71,8 +69,6 @@
       terminal,
       desktop,
       browser-previews,
-      ghostty,
-      yazi,
       sops-nix,
       nix-index-database,
       nixos-hardware,
@@ -480,21 +476,15 @@
       }
       // exampleFleet.nixosConfigurations;
 
-      # Overlay that provides keystone packages
+      # Overlay that provides keystone packages.
+      # desktop.overlays.default already composes terminal.overlays.default.
       overlays.default = nixpkgs.lib.composeManyExtensions [
-        terminal.overlays.default
-        # Desktop packages (write-polkit-theme, hyprpolkitagent,
-        # keystone-dpms-wake) moved to ks.systems/desktop; compose its overlay
-        # so pkgs.keystone-desktop.* resolves wherever keystone's overlay is
-        # applied.
         desktop.overlays.default
         (import ./overlays/default.nix {
           inherit
             self
             crane
             browser-previews
-            ghostty
-            yazi
             ;
         })
         # Name-stability aliases: keystone's packages export (flake.nix
@@ -638,6 +628,28 @@
               find ${self} -name '*.nix' -exec nixfmt --check {} +
               touch $out
             '';
+        flake-lock-hygiene =
+          let
+            lock = builtins.fromJSON (builtins.readFile ./flake.lock);
+            nodes = builtins.attrValues lock.nodes;
+            countRepo =
+              repo: builtins.length (builtins.filter (n: (n.original.repo or n.locked.repo or "") == repo) nodes);
+            nixpkgsCount = countRepo "nixpkgs";
+            hmCount = countRepo "home-manager";
+            craneCount = countRepo "crane";
+          in
+          assert nixpkgs.lib.assertMsg (
+            nixpkgsCount == 1
+          ) "flake.lock must contain exactly 1 nixpkgs node (found ${toString nixpkgsCount})";
+          assert nixpkgs.lib.assertMsg (
+            hmCount <= 1
+          ) "flake.lock must contain at most 1 home-manager node (found ${toString hmCount})";
+          assert nixpkgs.lib.assertMsg (
+            craneCount <= 1
+          ) "flake.lock must contain at most 1 crane node (found ${toString craneCount})";
+          fleetPkgs.runCommand "os-flake-lock-hygiene" { } ''
+            touch $out
+          '';
         pcr-posture-matrix =
           fleetPkgs.runCommand "pcr-posture-matrix-check" { nativeBuildInputs = [ fleetPkgs.nodejs ]; }
             ''

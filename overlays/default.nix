@@ -5,16 +5,12 @@
   self,
   crane,
   browser-previews,
-  ghostty,
-  yazi,
 }:
 let
   # Paths must be captured in `let` BEFORE the overlay function, otherwise they
   # get evaluated in the wrong context when the overlay is applied by a consumer flake
   ks-src = ../packages/ks;
   browser-previews-flake = browser-previews;
-  ghostty-flake = ghostty;
-  yazi-flake = yazi;
 in
 final: prev:
 let
@@ -31,16 +27,10 @@ in
     # final.keystone-desktop.* for name stability.
     # Browsers from browser-previews
     google-chrome = browser-previews-flake.packages.${system}.google-chrome;
-    # Desktop tools from flake inputs
-    yazi = yazi-flake.packages.${system}.default;
+    # Name-stability aliases for stock nixpkgs desktop tools
+    yazi = prev.yazi;
   }
   // final.lib.optionalAttrs final.stdenv.hostPlatform.isLinux {
-    # ghostty only has .default for Linux systems
-    ghostty = ghostty-flake.packages.${system}.default;
+    ghostty = prev.ghostty;
   };
-  # Top-level overrides so programs.ghostty/yazi use flake versions
-  yazi = yazi-flake.packages.${system}.default;
-}
-// prev.lib.optionalAttrs prev.stdenv.hostPlatform.isLinux {
-  ghostty = ghostty-flake.packages.${prev.stdenv.hostPlatform.system}.default;
 }
