@@ -15,10 +15,10 @@ concurrency:
 jobs:
   mirror:
     if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-slim' }}
+    runs-on: ${{ vars.CI_RUNNER }}
     enable-openid-connect: true
-    uses: ks/foundry-actions/.forgejo/workflows/mirror-github.yaml@87a57b5b04ae6fffd1d8f06b19a581a8fab9e529
+    uses: ks/foundry-actions/.forgejo/workflows/mirror-github.yaml@8b314aaf6f02b74868102b8a981f9370585c7e18
     with:
       target_repo: keystone-systems/os
-      runner: ${{ vars.CI_RUNNER || 'ubuntu-slim' }}
+      runner: ${{ vars.CI_RUNNER }}
       openbao_addr: ${{ vars.OPENBAO_ADDR }}
