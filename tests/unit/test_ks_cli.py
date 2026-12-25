@@ -672,5 +672,130 @@ class KsSudoSessionTests(unittest.TestCase):
                 os.waitpid(pid, 0)
 
 
+class KsSecretsCliTests(unittest.TestCase):
+    def test_default_status_runs_without_flake(self) -> None:
+        buf = io.StringIO()
+        with patch("sys.stdout", buf), patch("shutil.which", return_value=None):
+            rc = secrets.cmd_secrets([], lambda: (_ for _ in ()).throw(SystemExit(1)))
+        self.assertEqual(rc, 0)
+        self.assertIn("=== Host:", buf.getvalue())
+        self.assertIn("--- TPM2 & Secure Boot ---", buf.getvalue())
+
+    def test_consumer_integration_dispatch_and_help_without_pycache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            flake = Path(td)
+            integ_dir = flake / "lib/ks_secrets"
+            integ_dir.mkdir(parents=True)
+            (integ_dir / "integration.py").write_text(
+                "KS_SECRETS_API = 1\n"
+                "class Demo:\n"
+                "    openbao_url = 'https://openbao.example.com'\n"
+                "    def subcommands(self):\n"
+                "        return {'reconfigure': 're-apply OpenBao policies'}\n"
+                "    def dispatch(self, sub, args, *, flake, openbao_url):\n"
+                "        print(f'{sub}|{list(args)}|{flake}|{openbao_url}')\n"
+                "        return 0\n"
+                "def get_integration():\n"
+                "    return Demo()\n",
+                encoding="utf-8",
+            )
+            help_buf = io.StringIO()
+            with patch("sys.stdout", help_buf):
+                rc_help = secrets.cmd_secrets(["--help"], lambda: flake)
+            self.assertEqual(rc_help, 0)
+            self.assertIn("reconfigure", help_buf.getvalue())
+            self.assertFalse((integ_dir / "__pycache__").exists())
+
+            out_buf = io.StringIO()
+            with patch("sys.stdout", out_buf):
+                rc = secrets.cmd_secrets(["reconfigure", "--generate-root"], lambda: flake)
+            self.assertEqual(rc, 0)
+            self.assertIn(
+                f"reconfigure|['--generate-root']|{flake}|https://openbao.example.com",
+                out_buf.getvalue(),
+            )
+
+    def test_unknown_command_returns_2(self) -> None:
+        err_buf = io.StringIO()
+        with patch("sys.stderr", err_buf):
+            rc = secrets.cmd_secrets(["nonexistent"], lambda: (_ for _ in ()).throw(SystemExit(1)))
+        self.assertEqual(rc, 2)
+        self.assertIn("unknown command: nonexistent", err_buf.getvalue())
+
+    def test_enroll_tpm_dry_run_reads_meta_and_rejects_nonroot_apply(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            meta = Path(td) / "tpm-secrets.json"
+            meta.write_text(
+                json.dumps(
+                    {
+                        "pcrProfile": "stringent",
+                        "primaryDevice": "/dev/zvol/rpool/credstore",
+                        "luksPcrs": "0+1+2+7",
+                        "stage2Pcrs": "0+1+2+7+15",
+                        "requireTpmPin": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with patch("sys.stdout", buf), patch("shutil.which", return_value=None):
+                rc = secrets.secrets_enroll_tpm([], geteuid=lambda: 1000, tpm_meta_path=meta)
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("profile=stringent, mode=DRY-RUN", out)
+            self.assertIn("--tpm2-pcrs=0+1+2+7 --tpm2-with-pin=yes", out)
+
+            with self.assertRaises(SystemExit) as ctx:
+                secrets.secrets_enroll_tpm(["--apply"], geteuid=lambda: 1000, tpm_meta_path=meta)
+            self.assertEqual(ctx.exception.code, 1)
+
+    def test_seal_share_dry_run_and_nonroot_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            meta = Path(td) / "tpm-secrets.json"
+            meta.write_text(
+                json.dumps(
+                    {
+                        "stage2Pcrs": "0+1+2+7+15",
+                        "openbaoUnseal": {"credentialPath": "/etc/credstore.encrypted/custom.cred"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                rc = secrets.secrets_seal_share([], geteuid=lambda: 1000, tpm_meta_path=meta)
+            self.assertEqual(rc, 0)
+            self.assertIn("Stage-2 PCRs:    0+1+2+7+15", buf.getvalue())
+            self.assertIn("Credential path: /etc/credstore.encrypted/custom.cred", buf.getvalue())
+
+            with self.assertRaises(SystemExit) as ctx:
+                secrets.secrets_seal_share(["--apply"], geteuid=lambda: 1000, tpm_meta_path=meta)
+            self.assertEqual(ctx.exception.code, 1)
+
+    def test_edit_creates_missing_file_with_yubikey_recipients(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            flake = Path(td)
+            (flake / "secrets").mkdir()
+            (flake / "secrets/recipients.nix").write_text(
+                '{ admins = { yk1 = "age1yubikey1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"; }; }\n',
+                encoding="utf-8",
+            )
+            calls: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **kwargs: Any) -> Any:
+                if cmd[0] == "sops":
+                    calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with patch("subprocess.run", side_effect=fake_run):
+                rc = secrets.secrets_edit([], flake)
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "sops")
+            self.assertEqual(calls[0][1], "--age")
+            self.assertIn("age1yubikey1", calls[0][2])
+            self.assertTrue(calls[0][3].endswith("secrets/bootstrap.yaml"))
+
+
 if __name__ == "__main__":
     unittest.main()

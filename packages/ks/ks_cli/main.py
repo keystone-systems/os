@@ -31,11 +31,9 @@ commands:
   activate <STORE_PATH>      activate a pre-built system closure
   approve --reason R -- CMD [ARG ...]
                              run an allowlisted privileged command
-  secrets edit FILE          open a sops-encrypted file
-  secrets sync               regenerate .sops.yaml from hosts.nix and
-                             secrets/recipients.nix
-  secrets rekey              sync, then re-encrypt every file under secrets/
-                             for the new recipient set (needs an admin key)
+  secrets [SUBCMD] [ARGS]    manage SOPS files, TPM2 enrollment/sealing,
+                             OpenBao SSH certs, and flake secrets commands;
+                             run 'ks secrets --help' for all subcommands
   menu update entries|dispatch
                              Walker update provider (inert: emits no entries)
   hardware-key doctor [--host H] [--strict] [--json]
