@@ -245,10 +245,24 @@ cmd_switch() {
 }
 
 cmd_update() {
-  local mode=pull action=switch dry_run=0 hosts='' flake host failures=0
+  if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+    die "do not run 'ks update' with sudo. Run 'ks update${*:+ $*}' as your normal user; it prompts for approval automatically."
+  fi
+  local flake="$FLAKE"
+  if [ -z "$flake" ] && [ -r "$SYSTEM_FLAKE_FILE" ]; then
+    read -r flake <"$SYSTEM_FLAKE_FILE"
+  fi
+  if [ -n "$flake" ] && [ -x "$flake/bin/ks-update" ]; then
+    exec "$flake/bin/ks-update" --flake "$flake" "$@"
+  fi
+  local mode=pull action=switch dry_run=0 hosts='' host failures=0
   local -a HOSTS
   while [ "$#" -gt 0 ]; do
     case "$1" in
+    -h | --help)
+      usage
+      return 0
+      ;;
     --dev)
       mode=dev
       shift

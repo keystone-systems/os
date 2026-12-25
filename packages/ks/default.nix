@@ -21,6 +21,7 @@
   nixos-rebuild,
   openssh,
   pam_u2f,
+  python3,
   sops,
   ssh-to-age,
   yubikey-manager,
@@ -42,6 +43,7 @@ writeShellApplication {
     nixos-rebuild
     openssh
     pam_u2f
+    python3
     sops
     ssh-to-age
     yubikey-manager
