@@ -5,9 +5,9 @@
 # file formats.
 set -euo pipefail
 
-ks_sh="${1:-packages/ks/ks.sh}"
-[[ -r "$ks_sh" ]] || {
-  echo "ks-age-identity: cannot read $ks_sh" >&2
+ks_pkg_dir="${1:-packages/ks}"
+[[ -d "$ks_pkg_dir/ks_cli" ]] || {
+  echo "ks-age-identity: cannot read $ks_pkg_dir/ks_cli" >&2
   exit 1
 }
 
@@ -34,30 +34,28 @@ AGE-PLUGIN-YUBIKEY-BLACKSTUB
 AGE-PLUGIN-YUBIKEY-GREENSTUB
 EOF
 
-# /bin/sh, not /usr/bin/env: the Nix build sandbox provides the former and not
-# the latter, and a mock that cannot exec reads as "no YubiKey connected".
 cat >"$test_root/bin/ykman" <<'EOF'
 #!/bin/sh
 printf '%s\n' ${FAKE_SERIALS:-}
 EOF
 chmod +x "$test_root/bin/ykman"
 
-# Run sops_age_identity with the surrounding script's helpers stubbed out.
 select_for() {
   local serials="$1" identity="$2"
   PATH="$test_root/bin:$PATH" \
     FAKE_SERIALS="$serials" \
     XDG_RUNTIME_DIR="$test_root/run" \
     SOPS_AGE_KEY_FILE="$identity" \
-    bash --noprofile --norc -c '
-      note() { echo "note: $*" >&2; }
-      die() { echo "$*" >&2; exit 1; }
-      eval "$(awk "/^sops_identity_cleanup\\(\\) \\{/,/^\\}\$/" "'"$ks_sh"'")"
-      eval "$(awk "/^sops_age_identity\\(\\) \\{/,/^\\}\$/" "'"$ks_sh"'")"
-      sops_age_identity
-      grep -c "^AGE-PLUGIN-YUBIKEY-" "$SOPS_AGE_KEY_FILE" 2>/dev/null || true
-      grep -o "AGE-PLUGIN-YUBIKEY-[A-Z]*" "$SOPS_AGE_KEY_FILE" 2>/dev/null | tr "\n" " "
-    '
+    PYTHONPATH="$ks_pkg_dir" \
+    python3 -c '
+import pathlib, re
+from ks_cli.secrets import sops_age_identity_env
+with sops_age_identity_env() as env:
+    text = pathlib.Path(env["SOPS_AGE_KEY_FILE"]).read_text(encoding="utf-8")
+    stubs = [ln for ln in text.splitlines() if ln.startswith("AGE-PLUGIN-YUBIKEY-")]
+    print(len(stubs))
+    print(" ".join(re.findall(r"AGE-PLUGIN-YUBIKEY-[A-Z]*", text)))
+'
 }
 
 expect() {
@@ -85,8 +83,6 @@ for identity in keystone-format plugin-format; do
 22222222' "$file")"
 done
 
-# No key connected must not strip the file down to nothing: the operator gets
-# the original list and a note, rather than "no identity matched".
 got="$(select_for '' "$test_root/keystone-format.txt")"
 expect "no key connected keeps every identity" "2" "$got"
 

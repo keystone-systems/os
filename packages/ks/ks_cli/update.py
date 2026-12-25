@@ -1,0 +1,2117 @@
+"""End-to-end `ks update` command orchestrator (stdlib-only Python).
+
+Owns CLI parsing, root guard, repo sync, zero-Nix host/fleet planning,
+preview/review (`--diff`, `--review`), signed operator-fleet 2PC
+(`ks_cli.operator_plan`), upfront held sudo sessions (`ks_cli.sudo_session`),
+and local/remote NixOS activation.
+
+Consumer flakes may optionally provide a narrow integration module at
+`<flake>/lib/ks_update/integration.py` exporting `get_integration()` to plug in
+consumer-specific fingerprinting, signed service bundles, receipt recording,
+preview diffing, CI waiting, and post-activation hooks without duplicating the
+updater or signed workflow.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal, TextIO
+
+from ks_cli import operator_plan
+from ks_cli.sudo_session import SudoSessionManager
+
+UpdateMode = Literal["switch", "boot", "test", "build"]
+ReviewMode = Literal["none", "rules", "llm"]
+
+DEFAULT_OPERATOR_CLIENT = "/run/current-system/sw/bin/ks-operator-fleet"
+SYSTEM_FLAKE_FILE = Path("/run/current-system/keystone-system-flake")
+HOST_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
+STORE_PATH_RE = re.compile(r"^/nix/store/[a-z0-9]{32}-nixos-system-[a-zA-Z0-9._+-]+$")
+
+NIX_OFFLINE_ARGS = (
+    "--offline",
+    "--no-write-lock-file",
+    "--option",
+    "builders",
+    "",
+    "--option",
+    "substitute",
+    "false",
+    "--max-jobs",
+    "0",
+)
+
+REMOTE_ACTIVATE_SCRIPT = """\
+set -euo pipefail
+closure=$1
+mode=$2
+stream_logs=${3:-0}
+"$closure/sw/bin/ks-dotfiles-preflight"
+if [[ -x "$closure/sw/bin/ks-dotfiles-test-guard" ]]; then
+  if [[ $mode == test ]]; then
+    "$closure/sw/bin/ks-dotfiles-test-guard" arm
+  else
+    "$closure/sw/bin/ks-dotfiles-test-guard" disarm
+  fi
+fi
+j_pid=""
+cleanup_journal() {
+  if [[ -n "${j_pid:-}" ]]; then
+    kill "$j_pid" 2>/dev/null || true
+    wait "$j_pid" 2>/dev/null || true
+    j_pid=""
+  fi
+}
+trap cleanup_journal EXIT
+if [[ "$stream_logs" == "1" ]] && command -v journalctl >/dev/null 2>&1; then
+  journalctl -u ks-dev-activation.service -n 0 -f --no-pager -o cat >&2 2>/dev/null &
+  j_pid=$!
+fi
+rc=0
+systemctl reset-failed ks-dev-activation.service 2>/dev/null || true
+systemd-run --unit=ks-dev-activation --collect --wait \
+  --service-type=exec --property=StandardOutput=journal --property=StandardError=journal \
+  --setenv="PATH=$closure/sw/bin:/run/current-system/sw/bin" \
+  "$(command -v nixos-rebuild)" "$mode" --no-reexec --store-path "$closure" || rc=$?
+cleanup_journal
+if [[ "$rc" != 0 ]]; then
+  command -v journalctl >/dev/null 2>&1 &&
+    journalctl -u ks-dev-activation.service -n 40 --no-pager -o cat >&2 2>/dev/null || true
+  if [[ $mode == test && -x "$closure/sw/bin/ks-dotfiles-test-guard" ]]; then
+    "$closure/sw/bin/ks-dotfiles-test-guard" restore
+  fi
+  exit "$rc"
+fi
+"""
+
+USAGE = """\
+Usage: ks update [OPTIONS] [HOSTS...]
+
+Plans OS and optional consumer service layers for each target host, then runs
+only required layers in dependency order (OS first, services second).
+
+Options:
+  --flake PATH        Consumer flake path (default: /run/current-system/keystone-system-flake)
+  --dev               Use the local tree as is: no pull, no lock refresh
+  --lock              Relock inputs for a standalone flake
+  --switch            Override fleet policy and activate immediately
+  --boot              Stage the OS layer for next boot if needed
+  --test              Build and test-activate the OS (never recorded)
+  --build             Build the OS closure only (no activation, no services)
+  --hardware-key-ssh  Require direct FIDO2 SSH for an unenrolled fleet
+  --offline           Sign local main with cached inputs and reachable targets only
+  --prepare           Warm enrolled fleet builds and copies without approval or activation
+  --signed-plan       One signed OS and service approval (default on enrolled fleets)
+  --remote-signature  Read a signed fleet plan signature over fd 3/4 (headless signer)
+  --os-only           Skip service layers and post-activation enrollment hooks
+  --services-only     Apply only pending service changes on the service host, skipping OS
+  --sudo              Use normal SSH and upfront sudo instead of signed/FIDO2 paths
+  --wait-ci           Wait for an in-flight CI build before building locally
+  --local-build       Skip waiting for an in-flight CI build on HEAD
+  --check-auth        Check the selected access path without building or deploying
+  --dry-run           Print the plan per host; mutates nothing and runs no Nix
+  --diff              Preview closure, unit, and service changes without switching
+  --review            With --diff, run non-blocking deterministic security review
+  --review-llm        With --diff, also request advisory LLM review over sanitized facts
+  --force             Run every layer even if unchanged
+  --verbose, -v       Show Nix evaluation warnings (hidden by default)
+  --dirty             Accepted for compatibility
+  --store-path PATH   Activate a pre-built closure (recovery; skips pull and services)
+  -h, --help          Show this help
+  -- EXTRA_ARGS...    Extra arguments forwarded to `nix build`
+
+HOSTS may be comma-separated (host1,host2), space-separated, or `fleet`.
+Default: pull origin/main and update enrolled hosts using fleet-trust.json modes
+with hardware-signed approval. Use --switch or --boot to override.
+--dev, --test and --store-path default to the local host.
+--dry-run and --diff use the current checkout without pulling.
+"""
+
+
+class CliUsageError(Exception):
+    """Raised on invalid CLI flags or flag combinations (exit code 2)."""
+
+    def __init__(self, message: str, exit_code: int = 2) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+class CliHelpRequested(Exception):
+    """Raised when -h/--help is passed (exit code 0)."""
+
+
+@dataclass(frozen=True, slots=True)
+class HostPlan:
+    os_needed: bool
+    os_reason: str
+    os_fingerprint: str = ""
+    svc_supported: bool = False
+    svc_components: tuple[str, ...] = ()
+    svc_tree: str | None = None
+    svc_fingerprints: Mapping[str, str] = field(default_factory=dict)
+    svc_reasons: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class Config:
+    flake: Path | None
+    mode: UpdateMode
+    explicit_switch: bool
+    dev_mode: bool
+    relock: bool
+    dry_run: bool
+    check_auth: bool
+    prepare_only: bool
+    hardware_key_ssh: bool
+    explicit_fido: bool
+    ordinary_ssh: bool
+    os_only: bool
+    services_only: bool
+    signed_plan: bool
+    remote_signature: bool
+    offline: bool
+    local_build: bool
+    wait_ci: bool
+    preview: bool
+    review_mode: ReviewMode
+    force: bool
+    verbose: bool
+    store_path: str
+    raw_hosts: tuple[str, ...]
+    extra_args: tuple[str, ...]
+    headless_fallback_notice: bool = False
+
+
+class DefaultIntegration:
+    """Host-agnostic default integration for flakes without consumer extensions."""
+
+    fleet: str | None = None
+    service_host: str | None = None
+    nix_cache_args: tuple[str, ...] = ()
+
+    def plan_hosts(
+        self,
+        repo_root: Path,
+        targets: Sequence[tuple[str, str, str, str]],
+        *,
+        os_only: bool,
+        services_only: bool,
+        force: bool,
+        store_path: str,
+        state_dir: str | None,
+    ) -> dict[str, HostPlan]:
+        del repo_root, os_only, state_dir
+        plans: dict[str, HostPlan] = {}
+        for host, mode, _current, _staged in targets:
+            if services_only:
+                plans[host] = HostPlan(os_needed=False, os_reason="services-only")
+            elif store_path:
+                plans[host] = HostPlan(os_needed=True, os_reason="store-path")
+            elif force:
+                plans[host] = HostPlan(os_needed=True, os_reason="forced")
+            elif mode in ("build", "test"):
+                plans[host] = HostPlan(os_needed=True, os_reason=f"{mode}-mode")
+            else:
+                plans[host] = HostPlan(os_needed=True, os_reason="default")
+        return plans
+
+    def record_os(
+        self,
+        repo_root: Path,
+        host: str,
+        *,
+        fingerprint: str,
+        mode: str,
+        closure: str,
+        state_dir: str | None,
+    ) -> None:
+        del repo_root, host, fingerprint, mode, closure, state_dir
+
+    def forget_os(self, host: str, *, state_dir: str | None) -> None:
+        del host, state_dir
+
+    def package_services(self, repo_root: Path, revision: str) -> list[Any]:
+        del repo_root, revision
+        raise operator_plan.OperatorPlanError(
+            "ks: signed services require a consumer service bundle provider"
+        )
+
+    def on_signed_applied(
+        self,
+        repo_root: Path,
+        host: str,
+        target: operator_plan.HostTarget,
+        closure: str | None,
+        *,
+        plan: HostPlan,
+        state_dir: str | None,
+        stderr: TextIO,
+    ) -> None:
+        del repo_root, host, target, closure, plan, state_dir, stderr
+
+    def apply_service_component(
+        self,
+        repo_root: Path,
+        host: str,
+        component: str,
+        *,
+        fingerprint: str,
+        force: bool,
+        state_dir: str | None,
+    ) -> None:
+        del repo_root, host, component, fingerprint, force, state_dir
+        raise RuntimeError("ks: service component apply requires a consumer service integration")
+
+    def preview_services(
+        self,
+        repo_root: Path,
+        host: str,
+        components: Sequence[str],
+        *,
+        force: bool,
+        run_cmd: Callable[[Sequence[str]], int],
+    ) -> int:
+        del repo_root, host, components, force, run_cmd
+        return 0
+
+    def review_preview(
+        self,
+        repo_root: Path,
+        capture_path: Path,
+        exit_code: int,
+        *,
+        review_mode: str,
+    ) -> int:
+        del repo_root, capture_path, exit_code, review_mode
+        return 0
+
+    def wait_for_ci(self, repo_root: Path, revision: str) -> int:
+        del repo_root, revision
+        return 0
+
+    def progress_helper(self, repo_root: Path) -> Path | None:
+        del repo_root
+        return None
+
+    def pre_remote_activate(
+        self,
+        repo_root: Path,
+        host: str,
+        target: str,
+        ssh_opts: Sequence[str],
+    ) -> None:
+        del repo_root, host, target, ssh_opts
+
+    def post_update(
+        self,
+        repo_root: Path,
+        *,
+        local_host: str,
+        local_mode: str,
+        switched_local: bool,
+        ran_local: bool,
+        dry_run: bool,
+        force: bool,
+        os_only: bool,
+    ) -> None:
+        del repo_root, local_host, local_mode, switched_local, ran_local, force
+        if not os_only and not dry_run:
+            print_flux_status()
+
+
+def print_flux_status() -> None:
+    """Print read-only Flux status on clusters where `flux` is installed."""
+    if shutil.which("flux") is None:
+        return
+    print("\nCluster · Flux Read-Only Status", flush=True)
+    try:
+        oci = subprocess.run(
+            ["flux", "get", "sources", "oci", "-A", "--no-header"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        ks_out = subprocess.run(
+            ["flux", "get", "kustomizations", "-A", "--no-header"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if oci.returncode == 0 and ks_out.returncode == 0:
+            if oci.stdout.strip():
+                print(oci.stdout.rstrip(), flush=True)
+            if ks_out.stdout.strip():
+                print(ks_out.stdout.rstrip(), flush=True)
+        else:
+            print("  (flux status unavailable)", flush=True)
+    except subprocess.TimeoutExpired:
+        print("  (flux status unavailable)", flush=True)
+
+
+class _IntegrationAdapter:
+    """Forwards defined hooks to a consumer integration, falling back to defaults."""
+
+    def __init__(self, inner: Any, fallback: DefaultIntegration) -> None:
+        self._inner = inner
+        self._fallback = fallback
+
+    def __getattr__(self, name: str) -> Any:
+        if hasattr(self._inner, name):
+            return getattr(self._inner, name)
+        return getattr(self._fallback, name)
+
+
+def load_integration(repo_root: Path) -> Any:
+    """Load optional narrow consumer integration from `<repo>/lib/ks_update/integration.py`."""
+    default = DefaultIntegration()
+    integration_file = repo_root / "lib/ks_update/integration.py"
+    if not integration_file.is_file():
+        return default
+    # Never write __pycache__ into the consumer checkout (clean-main invariant).
+    prev_dont_write = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "_ks_consumer_integration", str(integration_file)
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"ks: failed to load consumer integration: {integration_file}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        if getattr(module, "KS_UPDATE_API", None) != 1:
+            raise RuntimeError(f"ks: incompatible update integration in {integration_file}. Use the flake's pinned ks.")
+        factory = getattr(module, "get_integration", None)
+        if callable(factory):
+            return _IntegrationAdapter(factory(), default)
+        raise RuntimeError(f"ks: {integration_file} must define get_integration()")
+    finally:
+        sys.dont_write_bytecode = prev_dont_write
+
+
+def resolve_flake_path(explicit: Path | None) -> Path:
+    if explicit is not None:
+        return explicit.resolve() if explicit.exists() else explicit
+    if SYSTEM_FLAKE_FILE.is_file():
+        try:
+            text = SYSTEM_FLAKE_FILE.read_text(encoding="utf-8").strip()
+            if text:
+                p = Path(text)
+                return p.resolve() if p.exists() else p
+        except OSError:
+            pass
+    raise CliUsageError("ks: no consumer flake found. Pass --flake PATH.", exit_code=1)
+
+
+def parse_args(
+    argv: Sequence[str],
+    *,
+    explicit_flake: str | None = None,
+    env: Mapping[str, str] | None = None,
+    stdin_isatty: bool | None = None,
+    system_name: str | None = None,
+    geteuid: Callable[[], int] = os.geteuid,
+) -> Config:
+    """Parse and validate `ks update` CLI arguments into an immutable Config."""
+    env_map = os.environ if env is None else env
+    if stdin_isatty is None:
+        try:
+            stdin_isatty = sys.stdin.isatty()
+        except Exception:
+            stdin_isatty = False
+    sys_name = platform.system() if system_name is None else system_name
+
+    flake: Path | None = Path(explicit_flake) if explicit_flake else None
+    mode: UpdateMode = "switch"
+    explicit_switch = False
+    dev_mode = False
+    relock = False
+    dry_run = False
+    check_auth = False
+    prepare_only = False
+    hardware_key_ssh = False
+    explicit_fido = False
+    ordinary_ssh = False
+    os_only = False
+    services_only = False
+    signed_plan = False
+    remote_signature = False
+    offline = False
+    local_build = False
+    wait_ci = False
+    preview = False
+    review_mode: ReviewMode = "none"
+    force = False
+    verbose = False
+    store_path = ""
+    raw_hosts: list[str] = []
+    extra_args: list[str] = []
+
+    i = 0
+    n = len(argv)
+    while i < n:
+        arg = argv[i]
+        if arg in ("-h", "--help"):
+            raise CliHelpRequested()
+        elif arg == "--flake":
+            if i + 1 >= n:
+                raise CliUsageError("ks: --flake requires a path")
+            flake = Path(argv[i + 1])
+            i += 2
+            continue
+        elif arg == "--dev":
+            dev_mode = True
+            relock = False
+        elif arg == "--lock":
+            dev_mode = False
+            relock = True
+        elif arg == "--build":
+            mode = "build"
+        elif arg == "--boot":
+            mode = "boot"
+        elif arg == "--switch":
+            explicit_switch = True
+            mode = "switch"
+        elif arg == "--test":
+            mode = "test"
+        elif arg == "--dry-run":
+            dry_run = True
+        elif arg == "--check-auth":
+            check_auth = True
+        elif arg == "--prepare":
+            prepare_only = True
+            signed_plan = True
+        elif arg == "--hardware-key-ssh":
+            hardware_key_ssh = True
+            explicit_fido = True
+        elif arg == "--sudo":
+            ordinary_ssh = True
+        elif arg == "--wait-ci":
+            wait_ci = True
+        elif arg == "--local-build":
+            local_build = True
+        elif arg == "--os-only":
+            os_only = True
+        elif arg == "--services-only":
+            services_only = True
+        elif arg == "--signed-plan":
+            signed_plan = True
+        elif arg == "--remote-signature":
+            remote_signature = True
+            signed_plan = True
+        elif arg == "--offline":
+            offline = True
+            signed_plan = True
+        elif arg == "--diff":
+            preview = True
+        elif arg == "--review":
+            review_mode = "rules"
+        elif arg == "--review-llm":
+            review_mode = "llm"
+        elif arg == "--force":
+            force = True
+        elif arg in ("--verbose", "-v"):
+            verbose = True
+        elif arg == "--dirty":
+            pass  # Compatibility only. Local edits require --dev.
+        elif arg == "--store-path":
+            if i + 1 >= n:
+                raise CliUsageError("ks: --store-path requires a path")
+            store_path = argv[i + 1]
+            i += 2
+            continue
+        elif arg == "--":
+            extra_args.extend(argv[i + 1 :])
+            break
+        elif arg.startswith("-"):
+            raise CliUsageError(
+                f"ks: unknown option: {arg} (pass nix build flags after --)"
+            )
+        else:
+            raw_hosts.append(arg)
+        i += 1
+
+    # Fail closed: never allow running `ks update` directly as root (no root bypass).
+    if geteuid() == 0:
+        raise CliUsageError(
+            "ks: do not run 'ks update' as root or with sudo. "
+            "Run as your normal user; it prompts for approval automatically.",
+            exit_code=1,
+        )
+
+    # Auto-detect interactive remote SSH or headless Linux terminals (e.g. mobile SSH)
+    # where no local USB security key is attached, unless hardware-key/signed-plan
+    # mode or --dev was explicitly requested.
+    headless_fallback_notice = False
+    is_remote_ssh = bool(
+        env_map.get("SSH_CONNECTION") or env_map.get("SSH_TTY") or env_map.get("SSH_CLIENT")
+    )
+    is_headless_linux = sys_name == "Linux" and not (
+        env_map.get("DISPLAY") or env_map.get("WAYLAND_DISPLAY")
+    )
+    if (
+        not ordinary_ssh
+        and not explicit_fido
+        and not signed_plan
+        and not prepare_only
+        and not offline
+        and not remote_signature
+        and not dev_mode
+        and stdin_isatty
+        and (is_remote_ssh or is_headless_linux)
+    ):
+        ordinary_ssh = True
+        headless_fallback_notice = True
+
+    if prepare_only:
+        if (
+            check_auth
+            or wait_ci
+            or remote_signature
+            or dry_run
+            or offline
+            or ordinary_ssh
+            or hardware_key_ssh
+            or preview
+            or dev_mode
+            or os_only
+            or services_only
+            or mode != "switch"
+            or explicit_switch
+            or bool(store_path)
+            or bool(extra_args)
+        ):
+            raise CliUsageError("ks: use --prepare alone with optional targets")
+
+    if os_only:
+        if dev_mode:
+            raise CliUsageError("ks: --os-only requires the locked configuration")
+        if not ordinary_ssh:
+            if (
+                hardware_key_ssh
+                or mode != "switch"
+                or explicit_switch
+                or preview
+                or bool(store_path)
+                or bool(extra_args)
+            ):
+                raise CliUsageError(
+                    "ks: signed --os-only requires default switch mode without "
+                    "--hardware-key-ssh, --boot, --build, --test, --diff, --store-path or extra flags"
+                )
+            signed_plan = True
+
+    if services_only:
+        if (
+            os_only
+            or check_auth
+            or offline
+            or hardware_key_ssh
+            or local_build
+            or mode != "switch"
+            or explicit_switch
+            or preview
+            or bool(store_path)
+            or bool(extra_args)
+            or dev_mode
+            or len(raw_hosts) > 1
+        ):
+            raise CliUsageError(
+                "ks: --services-only targets the service host alone in default switch mode (signed or --sudo)"
+            )
+        if not ordinary_ssh:
+            signed_plan = True
+
+    if signed_plan and not prepare_only and not offline:
+        if (
+            ordinary_ssh
+            or hardware_key_ssh
+            or mode != "switch"
+            or explicit_switch
+            or preview
+            or bool(store_path)
+            or dev_mode
+            or bool(extra_args)
+        ):
+            raise CliUsageError(
+                "ks: signed plans require default switch mode on main without "
+                "--sudo, --hardware-key-ssh, --boot, --build, --test, --diff, --store-path or extra flags"
+            )
+
+    if hardware_key_ssh and ordinary_ssh:
+        raise CliUsageError("ks: choose either --hardware-key-ssh or --sudo")
+
+    if check_auth:
+        if (
+            dry_run
+            or wait_ci
+            or preview
+            or local_build
+            or bool(store_path)
+            or mode != "switch"
+            or bool(extra_args)
+        ):
+            raise CliUsageError("ks: use --check-auth alone with optional targets")
+        force = True
+
+    if review_mode != "none" and not preview:
+        raise CliUsageError("ks: --review/--review-llm requires --diff")
+
+    if preview:
+        if dry_run or mode != "switch" or bool(store_path) or bool(extra_args):
+            raise CliUsageError(
+                "ks: --diff requires switch mode without --dry-run, --store-path or extra build flags"
+            )
+        dry_run = True
+        extra_args = ["--no-write-lock-file"]
+
+    if offline:
+        if (
+            dev_mode
+            or wait_ci
+            or ordinary_ssh
+            or local_build
+            or hardware_key_ssh
+            or mode != "switch"
+            or explicit_switch
+            or preview
+            or dry_run
+            or bool(store_path)
+            or bool(extra_args)
+        ):
+            raise CliUsageError(
+                "ks: --offline requires a signed OS update or authentication check"
+            )
+
+    return Config(
+        flake=flake,
+        mode=mode,
+        explicit_switch=explicit_switch,
+        dev_mode=dev_mode,
+        relock=relock,
+        dry_run=dry_run,
+        check_auth=check_auth,
+        prepare_only=prepare_only,
+        hardware_key_ssh=hardware_key_ssh,
+        explicit_fido=explicit_fido,
+        ordinary_ssh=ordinary_ssh,
+        os_only=os_only,
+        services_only=services_only,
+        signed_plan=signed_plan,
+        remote_signature=remote_signature,
+        offline=offline,
+        local_build=local_build,
+        wait_ci=wait_ci,
+        preview=preview,
+        review_mode=review_mode,
+        force=force,
+        verbose=verbose,
+        store_path=store_path,
+        raw_hosts=tuple(raw_hosts),
+        extra_args=tuple(extra_args),
+        headless_fallback_notice=headless_fallback_notice,
+    )
+
+
+def warn(msg: str) -> None:
+    print(f"Warning: {msg}", file=sys.stderr, flush=True)
+
+
+def _local_hostname() -> str:
+    env_host = os.environ.get("HOSTNAME")
+    if env_host:
+        return env_host
+    try:
+        res = subprocess.run(["hostname"], capture_output=True, text=True, check=False)
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except OSError:
+        pass
+    return socket.gethostname()
+
+
+def _coerce_host_plan(raw: Any) -> HostPlan:
+    if isinstance(raw, HostPlan):
+        return raw
+    if isinstance(raw, Mapping):
+        return HostPlan(
+            os_needed=bool(raw.get("os_needed", True)),
+            os_reason=str(raw.get("os_reason", "default")),
+            os_fingerprint=str(raw.get("os_fingerprint", "")),
+            svc_supported=bool(raw.get("svc_supported", False)),
+            svc_components=tuple(raw.get("svc_components") or ()),
+            svc_tree=raw.get("svc_tree"),
+            svc_fingerprints=dict(raw.get("svc_fingerprints") or {}),
+            svc_reasons=dict(raw.get("svc_reasons") or {}),
+        )
+    raise TypeError(f"ks: invalid host plan object from integration: {type(raw)!r}")
+
+
+class UpdateRunner:
+    """Stateful execution engine for a single `ks update` invocation."""
+
+    def __init__(
+        self,
+        cfg: Config,
+        *,
+        local_host: str | None = None,
+        integration: Any | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.repo_root = resolve_flake_path(cfg.flake)
+        self.operator_client = os.environ.get("KS_OPERATOR_CLIENT") or DEFAULT_OPERATOR_CLIENT
+        self.state_dir = os.environ.get("KS_UPDATE_STATE_DIR") or None
+        self.local_host = local_host or _local_hostname()
+        self._explicit_integration = integration
+        self.integration: Any = integration if integration is not None else DefaultIntegration()
+        self._inventory: dict[str, dict[str, Any]] | None = None
+        self.fleet = False
+        self.signed_plan = cfg.signed_plan
+        self.hardware_key_ssh = cfg.hardware_key_ssh
+        self.fido_identity = ""
+        self.hosts: list[str] = []
+        self.modes: dict[str, str] = {}
+        self.plans: dict[str, HostPlan] = {}
+        self.current_systems: dict[str, str] = {}
+        self.closures: dict[str, str] = {}
+        self.revision = ""
+        self.fleet_name = ""
+
+        self.sudo = SudoSessionManager()
+        self._socket_dir: Path | None = None
+        self._socket_targets: dict[str, str] = {}
+        self._build_dir: Path | None = None
+        self._journal_proc: subprocess.Popen[bytes] | None = None
+        self._temp_dirs: list[Path] = []
+        self._nix_args: list[str] = []
+
+    def cleanup(self) -> None:
+        self._stop_journal_follower()
+        self.sudo.close_owned()
+        if self._socket_dir is not None:
+            for host, target in list(self._socket_targets.items()):
+                subprocess.run(
+                    ["ssh", "-S", str(self._socket_dir / f"{host}.sock"), "-O", "exit", target],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            shutil.rmtree(self._socket_dir, ignore_errors=True)
+            self._socket_dir = None
+        if self._build_dir is not None:
+            shutil.rmtree(self._build_dir, ignore_errors=True)
+            self._build_dir = None
+        for td in self._temp_dirs:
+            shutil.rmtree(td, ignore_errors=True)
+        self._temp_dirs.clear()
+
+    def _stop_journal_follower(self) -> None:
+        if self._journal_proc is not None:
+            try:
+                self._journal_proc.terminate()
+                self._journal_proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    self._journal_proc.kill()
+                except OSError:
+                    pass
+            self._journal_proc = None
+
+    def _host_inventory(self) -> dict[str, dict[str, Any]]:
+        if self._inventory is None:
+            inventory = getattr(self.integration, "host_inventory", None)
+            hosts_file = self.repo_root / "hosts.nix"
+            if inventory is not None:
+                self._inventory = inventory(self.repo_root)
+            elif hosts_file.is_file():
+                command = [
+                    "nix", "eval", "--json", "--impure", "--file", str(hosts_file), "--apply",
+                    'builtins.mapAttrs (_: host: builtins.intersectAttrs '
+                    '{ deploy = null; hostPublicKey = null; sshTarget = null; hostname = null; } host)',
+                ]
+                if self.cfg.offline:
+                    command.append("--offline")
+                self._inventory = json.loads(subprocess.check_output(command, text=True))
+            else:
+                self._inventory = {}
+        return self._inventory
+
+    def _load_fleet_trust(self) -> dict[str, Any]:
+        trust_path = self.repo_root / "fleet-trust.json"
+        try:
+            data = json.loads(trust_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"ks: cannot read fleet trust policy {trust_path}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise RuntimeError(f"ks: fleet trust policy must be a JSON object: {trust_path}")
+        return data
+
+    def _sync_repo(self) -> None:
+        cfg = self.cfg
+        if cfg.offline or cfg.store_path or cfg.dev_mode or cfg.dry_run:
+            return
+        branch = subprocess.check_output(
+            ["git", "-C", str(self.repo_root), "branch", "--show-current"], text=True
+        ).strip()
+        status = subprocess.check_output(
+            ["git", "-C", str(self.repo_root), "status", "--porcelain"], text=True
+        )
+        if branch != "main" or status.strip():
+            print(
+                "ks: expected a clean main checkout; use --dev for local changes",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        print(f"Pulling {self.repo_root}", flush=True)
+        pull = subprocess.run(
+            ["git", "-C", str(self.repo_root), "pull", "--ff-only", "--quiet", "origin", "main"],
+            check=False,
+        )
+        head = subprocess.check_output(
+            ["git", "-C", str(self.repo_root), "rev-parse", "HEAD"], text=True
+        ).strip()
+        fetch_head_res = subprocess.run(
+            ["git", "-C", str(self.repo_root), "rev-parse", "FETCH_HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if (
+            pull.returncode != 0
+            or fetch_head_res.returncode != 0
+            or head != fetch_head_res.stdout.strip()
+        ):
+            print(
+                f"ks: could not fast-forward {self.repo_root}; "
+                "commit/stash changes or pass --dev for local state",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+    def _resolve_targets_and_modes(self) -> None:
+        cfg = self.cfg
+        service_host = getattr(self.integration, "service_host", None)
+
+        raw_hosts = list(cfg.raw_hosts)
+        if cfg.services_only:
+            if not service_host:
+                print("ks: --services-only is not supported by this flake", file=sys.stderr)
+                sys.exit(2)
+            if raw_hosts and raw_hosts[0] != service_host:
+                print(
+                    f"ks: --services-only targets {service_host} alone in default switch mode (signed or --sudo)",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            raw_hosts = [service_host]
+        elif not raw_hosts:
+            if cfg.dev_mode or cfg.mode == "test" or cfg.store_path:
+                raw_hosts = [self.local_host]
+            else:
+                raw_hosts = ["fleet"]
+
+        hosts: list[str] = []
+        for token in raw_hosts:
+            if token.startswith(",") or token.endswith(",") or ",," in token:
+                print(f"ks: malformed host list: {token}", file=sys.stderr)
+                sys.exit(2)
+            for part in token.split(","):
+                if not part:
+                    continue
+                if part == "fleet":
+                    self.fleet = True
+                    inventory = self._host_inventory()
+                    if inventory or (self.repo_root / "hosts.nix").is_file():
+                        requires_pin = getattr(self.integration, "require_fleet_host_pin", False)
+                        hosts.extend(
+                            name for name, host in sorted(inventory.items())
+                            if host.get("deploy", True) and (not requires_pin or host.get("hostPublicKey"))
+                        )
+                    elif cfg.offline:
+                        raise RuntimeError("ks: no local fleet inventory for offline update")
+                    else:
+                        out = subprocess.check_output(
+                            [
+                                "nix",
+                                "eval",
+                                "--no-write-lock-file",
+                                "--json",
+                                f"{self.repo_root}#nixosConfigurations",
+                                "--apply",
+                                "builtins.attrNames",
+                            ],
+                            text=True,
+                        )
+                        hosts.extend(json.loads(out))
+                else:
+                    hosts.append(part)
+
+        if not hosts or (cfg.store_path and (self.fleet or len(hosts) != 1)):
+            print(
+                "ks: no targets or ambiguous recovery closure (specify one host)",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        self.hosts = hosts
+
+        trust = self._load_fleet_trust()
+        trust_modes = trust.get("modes") if isinstance(trust.get("modes"), dict) else {}
+        enrolled = trust.get("operatorApproval") is True
+        self.fleet_name = str(
+            trust.get("fleet") or getattr(self.integration, "fleet", None) or self.repo_root.name
+        )
+
+        if self.signed_plan:
+            self.fleet = True
+        if (
+            (not cfg.ordinary_ssh or cfg.headless_fallback_notice)
+            and not self.hardware_key_ssh
+            and not cfg.dev_mode
+            and cfg.mode == "switch"
+            and not cfg.explicit_switch
+            and not cfg.preview
+            and not cfg.store_path
+            and not cfg.extra_args
+            and enrolled
+        ):
+            missing_modes = [h for h in self.hosts if trust_modes.get(h) not in ("switch", "boot")]
+            if missing_modes:
+                raise RuntimeError(f"ks: missing or invalid fleet modes for {', '.join(missing_modes)}")
+            self.fleet = True
+            self.signed_plan = True
+
+        if self.signed_plan:
+            client_ok = cfg.dry_run or (
+                os.path.isfile(self.operator_client) and os.access(self.operator_client, os.X_OK)
+            )
+            if (
+                cfg.store_path
+                or not self.fleet
+                or (cfg.ordinary_ssh and not cfg.headless_fallback_notice)
+                or self.hardware_key_ssh
+                or cfg.dev_mode
+                or cfg.mode != "switch"
+                or cfg.explicit_switch
+                or cfg.preview
+                or cfg.extra_args
+                or not client_ok
+                or trust.get("operatorApproval") is not True
+            ):
+                print(
+                    "ks: signed OS plans require an enrolled fleet, main checkout and configured modes. "
+                    "Use --sudo explicitly for operator recovery.",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            print("Signed fleet plan. Review the selected changes before approval.", file=sys.stderr)
+            self.revision = subprocess.check_output(
+                ["git", "-C", str(self.repo_root), "rev-parse", "HEAD"], text=True
+            ).strip()
+        elif enrolled and not (cfg.dry_run or cfg.check_auth or cfg.mode == "build"):
+            if not cfg.ordinary_ssh or cfg.headless_fallback_notice:
+                raise RuntimeError("ks: unsigned activation on an enrolled fleet requires explicit --sudo. Remove --hardware-key-ssh if set.")
+        elif self.fleet and trust_modes and not cfg.ordinary_ssh:
+            self.hardware_key_ssh = True
+
+        for host in self.hosts:
+            if not HOST_NAME_RE.fullmatch(host) or host in self.modes:
+                print(f"ks: invalid or duplicate host {host}", file=sys.stderr)
+                sys.exit(2)
+            self.modes[host] = cfg.mode
+            if cfg.mode == "switch" and not cfg.explicit_switch:
+                if host in trust_modes:
+                    tm = trust_modes[host]
+                    if tm in ("switch", "boot"):
+                        self.modes[host] = tm
+                    else:
+                        print(f"ks: invalid fleet mode '{tm}' for {host}", file=sys.stderr)
+                        sys.exit(1)
+                elif self.fleet and (trust_modes or self.signed_plan):
+                    print(f"ks: missing fleet mode for {host}", file=sys.stderr)
+                    sys.exit(1)
+
+    def select_operator_key(self, *, announce: bool = False) -> str:
+        """Select the single connected Keystone FIDO2 SSH key handle via `ssh -G`."""
+        if not self.fido_identity:
+            self.fido_identity = operator_plan.select_connected_operator_key()
+            if announce:
+                print(
+                    f"ks: using connected key {Path(self.fido_identity).name}. Follow PIN and touch prompts.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        return self.fido_identity
+
+    def _ssh_setup(self, host: str) -> tuple[str, list[str]]:
+        parsed = self._host_inventory().get(host, {})
+        target = str(parsed.get("sshTarget") or parsed.get("hostname") or host)
+        host_key = str(parsed.get("hostPublicKey") or "")
+
+        if self._socket_dir is None:
+            self._socket_dir = Path(tempfile.mkdtemp(prefix="ks-ssh."))
+        self._socket_targets[host] = target
+        ssh_opts = [
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            f"ControlPath={self._socket_dir / f'{host}.sock'}",
+            "-o",
+            "ControlPersist=4h",
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "ServerAliveCountMax=6",
+        ]
+        if self.signed_plan:
+            if not host_key:
+                raise RuntimeError(f"ks: missing host pin for {host}")
+            ssh_opts.extend(
+                [
+                    "-o",
+                    "ForwardAgent=no",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "PreferredAuthentications=publickey",
+                    "-o",
+                    "PubkeyAcceptedAlgorithms=ssh-ed25519,ecdsa-sha2-nistp256",
+                ]
+            )
+        if self.hardware_key_ssh:
+            if not host_key:
+                raise RuntimeError(f"ks: missing pinned SSH host key for {host}")
+            if not self.cfg.explicit_fido:
+                self.select_operator_key(announce=True)
+            ssh_opts.extend(
+                [
+                    "-o",
+                    "IdentityAgent=none",
+                    "-o",
+                    "IdentitiesOnly=yes",
+                    "-o",
+                    "PreferredAuthentications=publickey",
+                    "-o",
+                    "PubkeyAcceptedAlgorithms=sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com",
+                    "-o",
+                    "ForwardAgent=no",
+                ]
+            )
+            if self.fido_identity:
+                ssh_opts.extend(["-i", self.fido_identity])
+        if host_key:
+            known_hosts = self._socket_dir / f"{host}.known_hosts"
+            known_hosts.write_text(f"{target} {host_key}\n", encoding="utf-8")
+            ssh_opts.extend(
+                [
+                    "-o",
+                    "StrictHostKeyChecking=yes",
+                    "-o",
+                    f"UserKnownHostsFile={known_hosts}",
+                    "-o",
+                    "GlobalKnownHostsFile=/dev/null",
+                ]
+            )
+        return target, ssh_opts
+
+    def _read_current_system(self, host: str) -> str:
+        if host == self.local_host:
+            link = os.environ.get("KS_CURRENT_SYSTEM_LINK") or "/run/current-system"
+            try:
+                res = os.path.realpath(link) if os.path.exists(link) or os.path.islink(link) else ""
+                if os.path.islink(link):
+                    res = subprocess.run(
+                        ["readlink", "-f", link], capture_output=True, text=True, check=False
+                    ).stdout.strip()
+            except OSError:
+                res = ""
+            return res or "unknown"
+        target, ssh_opts = self._ssh_setup(host)
+        strict = self.hardware_key_ssh or self.signed_plan
+        proc = subprocess.run(
+            ["ssh", *ssh_opts, target, "readlink", "-f", "/run/current-system"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if strict and proc.returncode != 0:
+            sys.exit(1)
+        return proc.stdout.strip() or "unknown"
+
+    def _read_staged_system(self, host: str) -> str:
+        if host == self.local_host:
+            link = os.environ.get("KS_SYSTEM_PROFILE_LINK") or "/nix/var/nix/profiles/system"
+            proc = subprocess.run(
+                ["readlink", "-e", link], capture_output=True, text=True, check=False
+            )
+            return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unknown"
+        target, ssh_opts = self._ssh_setup(host)
+        strict = self.hardware_key_ssh or self.signed_plan
+        proc = subprocess.run(
+            ["ssh", *ssh_opts, target, "readlink", "-e", "/nix/var/nix/profiles/system"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if strict and proc.returncode != 0:
+            sys.exit(1)
+        return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unknown"
+
+    def _compute_plans(self) -> None:
+        cfg = self.cfg
+        targets_info: list[tuple[str, str, str, str]] = []
+        for host in self.hosts:
+            mode = self.modes[host]
+            current_sys = ""
+            staged_sys = ""
+            if not cfg.services_only and (mode == "switch" or cfg.preview) and not cfg.store_path:
+                current_sys = self._read_current_system(host)
+            if not cfg.services_only and mode == "boot" and not cfg.store_path:
+                staged_sys = self._read_staged_system(host)
+            self.current_systems[host] = current_sys
+            targets_info.append((host, mode, current_sys or "unknown", staged_sys or "unknown"))
+
+        raw_plans = self.integration.plan_hosts(
+            self.repo_root,
+            targets_info,
+            os_only=cfg.os_only,
+            services_only=cfg.services_only,
+            force=cfg.force,
+            store_path=cfg.store_path,
+            state_dir=self.state_dir,
+        )
+
+        for host, mode, _cur, _stg in targets_info:
+            plan = _coerce_host_plan(raw_plans[host])
+            os_needed = plan.os_needed
+            os_reason = plan.os_reason
+            svc_supported = plan.svc_supported
+            svc_components = tuple(plan.svc_components)
+
+            if cfg.services_only:
+                os_needed = False
+                os_reason = "services-only"
+            if cfg.store_path:
+                os_needed = True
+                os_reason = "store-path"
+            if cfg.os_only or cfg.check_auth or cfg.offline:
+                svc_supported = False
+            if (
+                cfg.os_only
+                or cfg.check_auth
+                or cfg.offline
+                or cfg.store_path
+                or mode in ("build", "test")
+            ):
+                svc_components = ()
+
+            eff_plan = HostPlan(
+                os_needed=os_needed,
+                os_reason=os_reason,
+                os_fingerprint=plan.os_fingerprint,
+                svc_supported=svc_supported,
+                svc_components=svc_components,
+                svc_tree=plan.svc_tree,
+                svc_fingerprints=plan.svc_fingerprints,
+                svc_reasons=plan.svc_reasons,
+            )
+            self.plans[host] = eff_plan
+
+            os_summary = (
+                f"{mode} ({eff_plan.os_reason})"
+                if eff_plan.os_needed
+                else f"skip ({eff_plan.os_reason})"
+            )
+            summary = f"os={os_summary}"
+            if eff_plan.svc_supported:
+                svc_str = (
+                    f"apply ({','.join(eff_plan.svc_components)})"
+                    if eff_plan.svc_components
+                    else "skip"
+                )
+                summary += f", services={svc_str}"
+            if cfg.check_auth:
+                summary = "checking authentication only"
+            print(f"=== {host}: {summary} ===", file=sys.stderr, flush=True)
+            if (
+                cfg.dry_run
+                and not cfg.preview
+                and not cfg.check_auth
+                and eff_plan.svc_supported
+                and eff_plan.svc_components
+            ):
+                reasons_str = ", ".join(
+                    f"{c}: {eff_plan.svc_reasons.get(c, 'unknown')}"
+                    for c in eff_plan.svc_components
+                )
+                print(f"  service reasons: {reasons_str}", file=sys.stderr, flush=True)
+
+    def _build_host(self, host: str) -> str:
+        cmd = [
+            "nix",
+            "build",
+            "--no-link",
+            "--print-out-paths",
+            "--no-write-lock-file",
+            f"{self.repo_root}#nixosConfigurations.{host}.config.system.build.toplevel",
+            *self._nix_args,
+            *self.cfg.extra_args,
+        ]
+        print(f"{host}: building OS closure...", file=sys.stderr, flush=True)
+        if self.cfg.verbose:
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, check=False)
+            if res.returncode != 0:
+                sys.exit(res.returncode)
+            return res.stdout.strip().splitlines()[-1]
+
+        is_tty = sys.stderr.isatty() and not os.environ.get("CI") and os.environ.get("TERM") != "dumb"
+        progress_helper = self.integration.progress_helper(self.repo_root)
+        if is_tty and progress_helper is not None and progress_helper.is_file():
+            proc = subprocess.Popen(
+                [*cmd, "--log-format", "internal-json"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            prog = subprocess.Popen(
+                [sys.executable, str(progress_helper), "--label", f"Evaluating & building {host}"],
+                stdin=proc.stderr,
+                stdout=sys.stderr,
+                stderr=sys.stderr,
+            )
+            assert proc.stderr is not None
+            proc.stderr.close()
+            out_bytes, _ = proc.communicate()
+            prog.wait()
+            if proc.returncode != 0:
+                sys.exit(proc.returncode)
+            return out_bytes.decode("utf-8").strip().splitlines()[-1]
+
+        # Non-TTY: filter Nix evaluation warnings from stderr.
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert proc.stderr is not None
+
+        def _filter_err() -> None:
+            skip = False
+            assert proc.stderr is not None
+            for line in proc.stderr:
+                if line.startswith("evaluation warning:"):
+                    skip = True
+                    continue
+                if skip and line[:1].isspace():
+                    continue
+                skip = False
+                sys.stderr.write(line)
+                sys.stderr.flush()
+
+        t = threading.Thread(target=_filter_err, daemon=True)
+        t.start()
+        assert proc.stdout is not None
+        out = proc.stdout.read()
+        proc.wait()
+        t.join(timeout=5)
+        if proc.returncode != 0:
+            sys.exit(proc.returncode)
+        lines = [ln for ln in out.strip().splitlines() if ln.strip()]
+        return lines[-1] if lines else ""
+
+    def _build_changed_fleet(self, changed_os: Sequence[str] | None = None) -> dict[str, str]:
+        if changed_os is None:
+            changed_os = [h for h in self.hosts if self.plans[h].os_needed]
+        if len(changed_os) <= 1:
+            return {}
+        self._build_dir = Path(tempfile.mkdtemp(prefix="ks-build."))
+        cache_build = getattr(self.integration, "cache_build", None)
+        cache_build_path = cache_build(self.repo_root) if cache_build else None
+        derivations: dict[str, str] = {}
+        drvs: list[str] = []
+        for h in changed_os:
+            print(f"{h}: evaluating OS closure...", file=sys.stderr, flush=True)
+            path_info_cmd = (
+                [str(cache_build_path), "path-info"]
+                if cache_build_path is not None
+                else ["nix", "path-info"]
+            )
+            drv = subprocess.check_output(
+                [
+                    *path_info_cmd,
+                    "--derivation",
+                    "--no-update-lock-file",
+                    *self._nix_args,
+                    f"{self.repo_root}#nixosConfigurations.{h}.config.system.build.toplevel",
+                ],
+                text=True,
+            ).strip()
+            subprocess.run(
+                ["nix", "build", "--out-link", str(self._build_dir / f"{h}.drv"), drv],
+                stdout=subprocess.DEVNULL,
+                check=True,
+            )
+            derivations[h] = drv
+            drvs.append(f"{drv}^out")
+
+        print(f"Building {len(changed_os)} changed fleet closures...", file=sys.stderr, flush=True)
+        build_cmd = [str(cache_build_path)] if cache_build_path is not None else ["nix", "build"]
+        raw_results = subprocess.check_output(
+            [
+                *build_cmd,
+                "--json",
+                "--out-link",
+                str(self._build_dir / "fleet"),
+                *self._nix_args,
+                *drvs,
+            ],
+            text=True,
+        )
+        items = json.loads(raw_results)
+        built: dict[str, str] = {}
+        for h in changed_os:
+            drv = derivations[h]
+            matches = [
+                item.get("outputs", {}).get("out")
+                for item in items
+                if isinstance(item, dict) and item.get("drvPath") == drv
+            ]
+            if (
+                len(matches) != 1
+                or not isinstance(matches[0], str)
+                or not matches[0].startswith("/nix/store/")
+            ):
+                raise RuntimeError(f"ks: incomplete build result for {h}")
+            built[h] = matches[0]
+            self.closures[h] = matches[0]
+        return built
+
+    def _wait_for_ci_if_needed(self) -> None:
+        cfg = self.cfg
+        if (
+            not cfg.wait_ci
+            or cfg.dry_run
+            or cfg.check_auth
+            or cfg.offline
+            or cfg.dev_mode
+            or cfg.local_build
+            or cfg.services_only
+            or cfg.store_path
+        ):
+            return
+        if not any(self.plans[h].os_needed for h in self.hosts):
+            return
+        res = subprocess.run(
+            ["git", "-C", str(self.repo_root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        head_sha = res.stdout.strip() if res.returncode == 0 else ""
+        if head_sha:
+            rc = self.integration.wait_for_ci(self.repo_root, head_sha)
+            if rc == 130:
+                sys.exit(130)
+
+    def _run_preview(self) -> int:
+        cfg = self.cfg
+        preview_rc = 0
+        capture_failed = False
+        capture_dir: Path | None = None
+        preview_stdout: Path | None = None
+        preview_stderr: Path | None = None
+        preview_capture: Path | None = None
+
+        if cfg.review_mode != "none":
+            try:
+                capture_dir = Path(tempfile.mkdtemp(prefix="ks-preview."))
+                os.chmod(capture_dir, 0o700)
+                self._temp_dirs.append(capture_dir)
+                preview_stdout = capture_dir / "stdout.log"
+                preview_stderr = capture_dir / "stderr.log"
+                preview_capture = capture_dir / "combined.log"
+                for p in (preview_stdout, preview_stderr):
+                    p.write_bytes(b"")
+                    os.chmod(p, 0o600)
+            except OSError:
+                warn("could not create temporary capture directory; skipping advisory preview review")
+                capture_dir = None
+                preview_stdout = None
+                preview_stderr = None
+                preview_capture = None
+
+        def _run_captured(fn: Callable[[int | None, int | None], int]) -> int:
+            nonlocal capture_failed
+            if preview_stdout is None or preview_stderr is None:
+                return fn(None, None)
+            try:
+                out_fd = os.open(preview_stdout, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                err_fd = os.open(preview_stderr, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            except OSError:
+                capture_failed = True
+                return fn(None, None)
+            try:
+                rc = fn(out_fd, err_fd)
+                try:
+                    os.write(out_fd, b"\n")
+                    os.write(err_fd, b"\n")
+                except OSError:
+                    capture_failed = True
+                return rc
+            finally:
+                os.close(out_fd)
+                os.close(err_fd)
+
+        def _spawn_tee(
+            cmd: Sequence[str],
+            out_cap: int | None,
+            err_cap: int | None,
+            *,
+            env: dict[str, str] | None = None,
+        ) -> int:
+            nonlocal capture_failed
+            if out_cap is None or err_cap is None:
+                return subprocess.run(cmd, env=env, check=False).returncode
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            assert proc.stdout is not None and proc.stderr is not None
+
+            def _pump(src_fd: int, dest_fd: int, cap_fd: int) -> None:
+                nonlocal capture_failed
+                dest_open = True
+                while True:
+                    chunk = os.read(src_fd, 65536)
+                    if not chunk:
+                        break
+                    if dest_open:
+                        view = memoryview(chunk)
+                        try:
+                            while view:
+                                n = os.write(dest_fd, view)
+                                view = view[n:]
+                        except BrokenPipeError:
+                            dest_open = False
+                    if not capture_failed:
+                        view = memoryview(chunk)
+                        try:
+                            while view:
+                                n = os.write(cap_fd, view)
+                                view = view[n:]
+                        except OSError:
+                            capture_failed = True
+
+            t1 = threading.Thread(target=_pump, args=(proc.stdout.fileno(), 1, out_cap), daemon=True)
+            t2 = threading.Thread(target=_pump, args=(proc.stderr.fileno(), 2, err_cap), daemon=True)
+            t1.start()
+            t2.start()
+            rc = proc.wait()
+            t1.join()
+            t2.join()
+            proc.stdout.close()
+            proc.stderr.close()
+            return rc
+
+        def _preview_os(host: str, current: str, out_cap: int | None, err_cap: int | None) -> int:
+            if not STORE_PATH_RE.fullmatch(current):
+                msg = f"{host}: running closure unavailable, cannot preview\n"
+                sys.stderr.write(msg)
+                sys.stderr.flush()
+                if err_cap is not None:
+                    try:
+                        os.write(err_cap, msg.encode("utf-8"))
+                    except OSError:
+                        pass
+                return 1
+            try:
+                closure = self._build_host(host)
+            except SystemExit as exc:
+                return int(exc.code) if isinstance(exc.code, int) else 1
+            if not STORE_PATH_RE.fullmatch(closure):
+                return 1
+            if closure == current:
+                msg = f"{host}: running closure matches\n"
+                sys.stdout.write(msg)
+                sys.stdout.flush()
+                if out_cap is not None:
+                    try:
+                        os.write(out_cap, msg.encode("utf-8"))
+                    except OSError:
+                        pass
+                return 0
+            if host == self.local_host:
+                rc = _spawn_tee(["nix", "store", "diff-closures", current, closure], out_cap, err_cap)
+                if rc != 0:
+                    return rc
+                return _spawn_tee(
+                    ["sudo", f"{closure}/bin/switch-to-configuration", "dry-activate"],
+                    out_cap,
+                    err_cap,
+                )
+            target, ssh_opts = self._ssh_setup(host)
+            copy_env = {**os.environ, "NIX_SSHOPTS": shlex.join(ssh_opts)}
+            rc = _spawn_tee(
+                ["nix", "copy", "--to", f"ssh-ng://{target}", closure], out_cap, err_cap, env=copy_env
+            )
+            if rc != 0:
+                return rc
+            remote_cmd = (
+                f"test \"$(readlink -f /run/current-system)\" = '{current}' "
+                f"&& nix store diff-closures '{current}' '{closure}' "
+                f"&& sudo '{closure}/bin/switch-to-configuration' dry-activate"
+            )
+            return _spawn_tee(["ssh", "-t", *ssh_opts, target, remote_cmd], out_cap, err_cap)
+
+        for host in self.hosts:
+            plan = self.plans[host]
+            if plan.os_needed:
+                preview_rc = _run_captured(
+                    lambda oc, ec, h=host: _preview_os(h, self.current_systems[h], oc, ec)
+                )
+                if preview_rc != 0:
+                    break
+            if plan.svc_supported:
+                preview_rc = _run_captured(
+                    lambda oc, ec, h=host, comps=plan.svc_components: self.integration.preview_services(
+                        self.repo_root,
+                        h,
+                        comps,
+                        force=cfg.force,
+                        run_cmd=lambda cmd: _spawn_tee(cmd, oc, ec),
+                    )
+                )
+                if preview_rc != 0:
+                    break
+
+        if (
+            preview_capture is not None
+            and preview_stdout is not None
+            and preview_stderr is not None
+            and not capture_failed
+        ):
+            try:
+                combined = preview_stderr.read_bytes() + b"\n" + preview_stdout.read_bytes()
+                preview_capture.write_bytes(combined)
+                os.chmod(preview_capture, 0o600)
+            except OSError:
+                capture_failed = True
+
+        if preview_capture is not None and capture_failed:
+            warn("preview capture was incomplete; skipping advisory preview review")
+        elif preview_capture is not None:
+            rc = self.integration.review_preview(
+                self.repo_root,
+                preview_capture,
+                preview_rc,
+                review_mode=cfg.review_mode,
+            )
+            if rc != 0:
+                warn("advisory preview review failed (non-blocking)")
+        return preview_rc
+
+    def _run_signed_plan(self) -> int:
+        def _op_request(host: str, payload: Any) -> dict[str, Any]:
+            raw_in = json.dumps(payload, separators=(",", ":"))
+            if host == self.local_host:
+                res = subprocess.run(
+                    [self.operator_client, "request"],
+                    input=raw_in,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            else:
+                target, ssh_opts = self._ssh_setup(host)
+                res = subprocess.run(
+                    ["ssh", *ssh_opts, target, "/run/current-system/sw/bin/ks-operator-fleet", "request"],
+                    input=raw_in,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            if res.returncode != 0:
+                if res.stderr:
+                    sys.stderr.write(res.stderr)
+                    sys.stderr.flush()
+                raise RuntimeError(f"operator request failed on {host} (rc={res.returncode})")
+            try:
+                return json.loads(res.stdout)
+            except ValueError as exc:
+                raise operator_plan.OperatorPlanError("ks: invalid JSON from fleet operator") from exc
+
+        def _sign_plan(identity: str, plan_obj: Any) -> dict[str, Any]:
+            res = subprocess.run(
+                [self.operator_client, "sign", identity],
+                input=json.dumps(plan_obj, separators=(",", ":")),
+                stdout=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0:
+                raise operator_plan.OperatorPlanError("ks: signing failed or cancelled")
+            try:
+                return json.loads(res.stdout)
+            except ValueError as exc:
+                raise operator_plan.OperatorPlanError("ks: invalid JSON from fleet operator") from exc
+
+        def _digest_closure(path: str) -> str:
+            return subprocess.check_output(
+                [self.operator_client, "digest", path], text=True
+            ).strip()
+
+        def _copy_closure(host: str, path: str, offline: bool) -> None:
+            target, ssh_opts = self._ssh_setup(host)
+            copy_opts = ["--offline", "--option", "substitute", "false"] if offline else []
+            env = {**os.environ, "NIX_SSHOPTS": shlex.join(ssh_opts)}
+            subprocess.run(
+                ["nix", "copy", *copy_opts, "--no-check-sigs", "--to", f"ssh-ng://{target}", path],
+                env=env,
+                check=True,
+            )
+
+        def _on_applied(host: str, target: operator_plan.HostTarget, closure: str | None) -> None:
+            self.integration.on_signed_applied(
+                self.repo_root,
+                host,
+                target,
+                closure,
+                plan=self.plans[host],
+                state_dir=self.state_dir,
+                stderr=sys.stderr,
+            )
+
+        targets = {
+            h: operator_plan.HostTarget(
+                mode=self.modes[h],
+                os_needed=self.plans[h].os_needed,
+                svc_components=self.plans[h].svc_components,
+                svc_tree=self.plans[h].svc_tree,
+            )
+            for h in self.hosts
+        }
+        service_host = getattr(self.integration, "service_host", None)
+        ctx = operator_plan.OperatorContext(
+            repo_root=self.repo_root,
+            fleet=self.fleet_name,
+            revision=self.revision,
+            local_host=self.local_host,
+            hosts=self.hosts,
+            targets=targets,
+            dry_run=self.cfg.dry_run,
+            offline=self.cfg.offline,
+            check_auth=self.cfg.check_auth,
+            prepare_only=self.cfg.prepare_only,
+            remote_signature=self.cfg.remote_signature,
+            operator_request=_op_request,
+            select_operator_key=lambda: self.select_operator_key(announce=False),
+            sign_plan=_sign_plan,
+            digest_closure=_digest_closure,
+            build_changed_fleet=self._build_changed_fleet,
+            build_host=self._build_host,
+            copy_closure=_copy_closure,
+            service_host=service_host,
+            package_services=self.integration.package_services if service_host else None,
+            on_applied=_on_applied,
+        )
+        try:
+            return operator_plan.operator_update(ctx)
+        except operator_plan.OperatorPlanError as exc:
+            print(str(exc), file=sys.stderr, flush=True)
+            return 1
+
+    def _acquire_sudo(self) -> None:
+        cfg = self.cfg
+        if cfg.mode == "build":
+            return
+        need_local = False
+        self.sudo.prompt_begin()
+        try:
+            for host in self.hosts:
+                plan = self.plans[host]
+                if not plan.os_needed and not plan.svc_components:
+                    continue
+                if plan.svc_components:
+                    need_local = True
+                if host == self.local_host:
+                    need_local = True
+                    continue
+                if not plan.os_needed:
+                    continue
+                target, ssh_opts = self._ssh_setup(host)
+                assert self._socket_dir is not None
+                rc = self.sudo.open(
+                    host,
+                    target,
+                    ssh_opts,
+                    master=str(self._socket_dir / f"{host}.sock"),
+                )
+                if rc == 1 or (
+                    rc != 0 and (self.fleet or cfg.check_auth or self.hardware_key_ssh)
+                ):
+                    print(
+                        f"ks: sudo authentication failed on {host}; nothing was changed",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                if rc != 0:
+                    warn(f"no upfront sudo session on {host}; it will prompt at activation")
+        finally:
+            self.sudo.prompt_end()
+
+        if need_local:
+            rc = self.sudo.hold_local()
+            if rc == 1 or (rc != 0 and (self.fleet or cfg.check_auth)):
+                print(
+                    f"ks: sudo authentication failed on {self.local_host}; nothing was changed",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            if rc != 0:
+                warn(
+                    f"no terminal for upfront sudo on {self.local_host}; it will prompt when needed"
+                )
+
+    def _activate_local(self, closure: str, mode: str) -> None:
+        sudo_cmd = ["sudo"]
+        if os.environ.get("SSH_AUTH_SOCK"):
+            sudo_cmd.append("--preserve-env=SSH_AUTH_SOCK")
+        print(f"{self.local_host}: activating OS ({mode})...", file=sys.stderr, flush=True)
+        subprocess.run([*sudo_cmd, f"{closure}/sw/bin/ks-dotfiles-preflight"], check=True)
+        guard = Path(closure) / "sw/bin/ks-dotfiles-test-guard"
+        has_guard = guard.is_file() or not Path(closure).exists()
+        if has_guard:
+            guard_action = "arm" if mode == "test" else "disarm"
+            subprocess.run([*sudo_cmd, str(guard), guard_action], check=True)
+
+        rebuild_bin = shutil.which("nixos-rebuild") or "nixos-rebuild"
+        systemd_run = shutil.which("systemd-run")
+        if systemd_run:
+            journalctl = shutil.which("journalctl")
+            if sys.stderr.isatty() and journalctl:
+                self._journal_proc = subprocess.Popen(
+                    [
+                        journalctl,
+                        "-u",
+                        "ks-dev-activation.service",
+                        "-n",
+                        "0",
+                        "-f",
+                        "--no-pager",
+                        "-o",
+                        "cat",
+                    ],
+                    stdout=sys.stderr,
+                    stderr=subprocess.DEVNULL,
+                )
+            else:
+                print(
+                    "Activation log: journalctl -u ks-dev-activation.service -f",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+            subprocess.run(
+                [*sudo_cmd, "systemctl", "reset-failed", "ks-dev-activation.service"],
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            res = subprocess.run(
+                [
+                    *sudo_cmd,
+                    "systemd-run",
+                    "--unit=ks-dev-activation",
+                    "--collect",
+                    "--wait",
+                    "--service-type=exec",
+                    "--property=StandardOutput=journal",
+                    "--property=StandardError=journal",
+                    f"--setenv=PATH={closure}/sw/bin:/run/current-system/sw/bin",
+                    rebuild_bin,
+                    mode,
+                    "--no-reexec",
+                    "--store-path",
+                    closure,
+                ],
+                check=False,
+            )
+            self._stop_journal_follower()
+            if res.returncode != 0 and journalctl:
+                subprocess.run(
+                    [
+                        journalctl,
+                        "-u",
+                        "ks-dev-activation.service",
+                        "-n",
+                        "40",
+                        "--no-pager",
+                        "-o",
+                        "cat",
+                    ],
+                    stdout=sys.stderr,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+        else:
+            res = subprocess.run(
+                [*sudo_cmd, rebuild_bin, mode, "--no-reexec", "--store-path", closure],
+                check=False,
+            )
+
+        if res.returncode != 0:
+            if mode == "test" and has_guard:
+                subprocess.run([*sudo_cmd, str(guard), "restore"], check=False)
+            sys.exit(res.returncode)
+
+    def _activate_remote(self, host: str, closure: str, mode: str) -> None:
+        stream_logs = "1" if sys.stderr.isatty() else "0"
+        target, ssh_opts = self._ssh_setup(host)
+        inherited = "" if self.hardware_key_ssh else os.environ.get("NIX_SSHOPTS", "")
+        copy_env = {**os.environ, "NIX_SSHOPTS": f"{shlex.join(ssh_opts)} {inherited}".strip()}
+        print(f"{host}: copying closure to {target}...", file=sys.stderr, flush=True)
+        subprocess.run(
+            ["nix", "copy", "--no-check-sigs", "--to", f"ssh-ng://{target}", closure],
+            env=copy_env,
+            check=True,
+        )
+
+        self.integration.pre_remote_activate(self.repo_root, host, target, ssh_opts)
+
+        print(f"{host}: activating OS ({mode})...", file=sys.stderr, flush=True)
+        if self.fleet or self.sudo.has(host):
+            rc, out = self.sudo.run(
+                host, f"exec 1>&2\n{REMOTE_ACTIVATE_SCRIPT}", closure, mode, stream_logs
+            )
+            if out:
+                sys.stderr.write(out)
+                sys.stderr.flush()
+            if rc != 0:
+                sys.exit(rc)
+        else:
+            remote_cmd = " ".join(
+                shlex.quote(a)
+                for a in ("sudo", "bash", "-c", REMOTE_ACTIVATE_SCRIPT, "--", closure, mode, stream_logs)
+            )
+            res = subprocess.run(["ssh", "-tt", *ssh_opts, target, remote_cmd], check=False)
+            if res.returncode != 0:
+                sys.exit(res.returncode)
+
+    def run(self) -> int:
+        cfg = self.cfg
+        if cfg.offline:
+            print(
+                "OFFLINE recovery: remote main freshness unknown. Verify the local revision before signing.",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        self._sync_repo()
+        if (
+            not cfg.relock
+            or cfg.dry_run or cfg.offline or cfg.store_path
+            or (self.repo_root / "lib/ks_update/integration.py").is_file()
+        ):
+            return self._run_update()
+        if cfg.check_auth or cfg.prepare_only:
+            raise RuntimeError("ks: --lock requires an update run")
+        if cfg.signed_plan or self._load_fleet_trust().get("operatorApproval") is True:
+            raise RuntimeError("ks: relock enrolled fleets through a reviewed flake.lock change")
+
+        git = ["git", "-C", str(self.repo_root)]
+        lock = self.repo_root / "flake.lock"
+        original = lock.read_bytes() if lock.exists() else None
+        try:
+            subprocess.run(["nix", "flake", "update", "--flake", str(self.repo_root)], check=True)
+            result = self._run_update()
+        except BaseException:
+            self._restore_lock(lock, original)
+            raise
+        if result:
+            self._restore_lock(lock, original)
+        elif lock.read_bytes() != original:
+            subprocess.run([*git, "add", "--", "flake.lock"], check=True)
+            subprocess.run([*git, "commit", "-m", "chore(flake): relock inputs", "--", "flake.lock"], check=True)
+            subprocess.run([*git, "push"], check=True)
+        return result
+
+    @staticmethod
+    def _restore_lock(lock: Path, original: bytes | None) -> None:
+        if original is None:
+            lock.unlink(missing_ok=True)
+        else:
+            lock.write_bytes(original)
+
+    def _run_update(self) -> int:
+        cfg = self.cfg
+        # Load consumer integration AFTER repo sync so a fast-forwarded checkout
+        # takes effect immediately in-process without needing to re-exec.
+        if self._explicit_integration is None:
+            self.integration = load_integration(self.repo_root)
+        nix_cache_args = tuple(getattr(self.integration, "nix_cache_args", ()) or ())
+        self._nix_args = list(NIX_OFFLINE_ARGS if cfg.offline else nix_cache_args)
+
+        self._resolve_targets_and_modes()
+        if cfg.headless_fallback_notice and not self.signed_plan:
+            print(
+                "ks: headless/remote terminal detected (no local USB security key); using --sudo.",
+                file=sys.stderr,
+                flush=True,
+            )
+        self._compute_plans()
+
+        if cfg.preview:
+            return self._run_preview()
+
+        self._wait_for_ci_if_needed()
+
+        if self.signed_plan:
+            return self._run_signed_plan()
+
+        if not cfg.dry_run:
+            self._acquire_sudo()
+            if cfg.check_auth:
+                for host in self.hosts:
+                    if host != self.local_host:
+                        rc, out = self.sudo.run(host, "id -u")
+                        if rc != 0 or out.strip() != "0":
+                            return 1
+                    print(f"{host}: sudo verified", flush=True)
+                return 0
+            if self.fleet and not cfg.extra_args:
+                self._build_changed_fleet()
+
+        switched_local = False
+        ran_local = False
+        for host in self.hosts:
+            if cfg.dry_run:
+                continue
+            if host == self.local_host:
+                ran_local = True
+            plan = self.plans[host]
+            mode = self.modes[host]
+            current_sys = self.current_systems[host]
+            if not plan.os_needed and not plan.svc_components:
+                print(f"{host}: up to date", flush=True)
+                continue
+
+            # Layer 1: OS
+            if plan.os_needed:
+                if cfg.store_path:
+                    closure = cfg.store_path
+                elif host in self.closures:
+                    closure = self.closures[host]
+                else:
+                    closure = self._build_host(host)
+                if mode == "build":
+                    print(closure, flush=True)
+                    continue
+                staged_sys = "unknown"
+                if mode == "boot" and not cfg.store_path and not cfg.force:
+                    staged_sys = self._read_staged_system(host)
+                if mode == "switch" and closure == current_sys:
+                    print(f"{host}: {closure} is already active", flush=True)
+                elif (
+                    mode == "boot"
+                    and not cfg.store_path
+                    and not cfg.force
+                    and closure
+                    and closure == staged_sys
+                ):
+                    print(f"{host}: {closure} is already staged", flush=True)
+                elif host == self.local_host:
+                    self._activate_local(closure, mode)
+                    switched_local = True
+                else:
+                    self._activate_remote(host, closure, mode)
+                print(f"{host}: os {mode} done ({closure})", flush=True)
+
+                if cfg.store_path:
+                    self.integration.forget_os(host, state_dir=self.state_dir)
+                elif mode in ("switch", "boot"):
+                    self.integration.record_os(
+                        self.repo_root,
+                        host,
+                        fingerprint=plan.os_fingerprint,
+                        mode=mode,
+                        closure=closure,
+                        state_dir=self.state_dir,
+                    )
+
+            # Layer 2: Consumer service components
+            for comp in plan.svc_components:
+                self.integration.apply_service_component(
+                    self.repo_root,
+                    host,
+                    comp,
+                    fingerprint=plan.svc_fingerprints.get(comp, ""),
+                    force=cfg.force,
+                    state_dir=self.state_dir,
+                )
+
+        self.integration.post_update(
+            self.repo_root,
+            local_host=self.local_host,
+            local_mode=self.modes.get(self.local_host, cfg.mode),
+            switched_local=switched_local,
+            ran_local=ran_local,
+            dry_run=cfg.dry_run,
+            force=cfg.force,
+            os_only=cfg.os_only,
+        )
+        return 0
+
+
+def cmd_update(
+    args: Sequence[str],
+    explicit_flake: str | None,
+    local_host: str,
+    *,
+    geteuid: Callable[[], int] = os.geteuid,
+) -> int:
+    """Entrypoint for `ks update`."""
+
+    def _on_sigint(_signum: int, _frame: Any) -> None:
+        raise SystemExit(130)
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        raise SystemExit(143)
+
+    prev_int = signal.signal(signal.SIGINT, _on_sigint)
+    prev_term = signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        try:
+            cfg = parse_args(args, explicit_flake=explicit_flake, geteuid=geteuid)
+        except CliHelpRequested:
+            sys.stdout.write(USAGE)
+            return 0
+        except CliUsageError as exc:
+            print(str(exc), file=sys.stderr, flush=True)
+            return exc.exit_code
+
+        try:
+            runner = UpdateRunner(cfg, local_host=local_host)
+        except CliUsageError as exc:
+            print(str(exc), file=sys.stderr, flush=True)
+            return exc.exit_code
+
+        try:
+            return runner.run()
+        except subprocess.CalledProcessError as exc:
+            return exc.returncode or 1
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr, flush=True)
+            return 1
+        finally:
+            runner.cleanup()
+    finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)

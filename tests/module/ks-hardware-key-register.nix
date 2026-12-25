@@ -15,10 +15,9 @@ in
 pkgs.runCommand "test-ks-hardware-key-register"
   {
     nativeBuildInputs = [
-      pkgs.bash
       pkgs.coreutils
       pkgs.gnugrep
-      pkgs.gnused
+      pkgs.python3
     ];
   }
   ''
@@ -32,9 +31,10 @@ pkgs.runCommand "test-ks-hardware-key-register"
       > "$TMPDIR/consumer/hardware-keys/yubi-test.pub"
 
     PATH="${agePluginMock}/bin:${pamU2fMock}/bin:$PATH" \
+    PYTHONPATH="${../../packages/ks}" \
     USER=alice \
     HOSTNAME=hardware-key-test \
-      ${pkgs.bash}/bin/bash ${../../packages/ks/ks.sh} \
+      ${pkgs.python3}/bin/python3 ${../../packages/ks/ks.py} \
         hardware-key register yubi-test \
         --serial 12345 \
         --owner alice \

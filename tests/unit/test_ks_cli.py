@@ -1,0 +1,676 @@
+#!/usr/bin/env python3
+"""Unit tests for the stdlib Python `ks` CLI (`packages/ks/ks_cli/`)."""
+
+from __future__ import annotations
+
+import fcntl
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "packages/ks"))
+
+from ks_cli import main as ks_main  # noqa: E402
+from ks_cli import operator_plan, secrets, sudo_session, update  # noqa: E402
+
+
+class KsCliCoreTests(unittest.TestCase):
+    def test_split_hosts_defaults_and_rejects_malformed(self) -> None:
+        self.assertEqual(ks_main.split_hosts(None, "ocean"), ["ocean"])
+        self.assertEqual(ks_main.split_hosts("a,b", "ocean"), ["a", "b"])
+        for bad in (",a", "a,", "a,,b"):
+            with self.assertRaises(SystemExit):
+                ks_main.split_hosts(bad, "ocean")
+
+    def test_update_rejects_root_and_never_execs_legacy_bin_ks_update(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            flake = Path(td)
+            hook = flake / "bin/ks-update"
+            hook.parent.mkdir(parents=True)
+            hook.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+            hook.chmod(0o755)
+            rc = ks_main.cmd_update(["--dry-run"], str(flake), "host", geteuid=lambda: 0)
+            self.assertEqual(rc, 1)
+
+            # Even as a normal user, ks owns `update` directly and ignores legacy bin/ks-update.
+            rc_user = ks_main.cmd_update(
+                ["--dev", "--dry-run", "host"], str(flake), "host", geteuid=lambda: 1000
+            )
+            self.assertEqual(rc_user, 0)
+
+    def test_activate_rejects_path_outside_nix_store(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            evil = Path(td) / "evil"
+            evil.mkdir()
+            with self.assertRaises(SystemExit) as ctx:
+                ks_main.cmd_activate([str(evil)])
+            self.assertEqual(ctx.exception.code, 1)
+
+    def test_menu_update_entries(self) -> None:
+        buf = io.StringIO()
+        old_stdout = sys.stdout
+        sys.stdout = buf
+        try:
+            rc = ks_main.cmd_menu(["update", "entries"])
+        finally:
+            sys.stdout = old_stdout
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue().strip(), "[]")
+
+    def test_secrets_filter_rejects_unattributed_stub(self) -> None:
+        bad = "# serial:11111111\nAGE-PLUGIN-YUBIKEY-ONE\nAGE-PLUGIN-YUBIKEY-TWO\n"
+        self.assertIsNone(secrets.filter_yubikey_identities(bad, ["11111111"]))
+
+    def test_secrets_filter_keeps_only_connected_serial(self) -> None:
+        text = (
+            "#       Serial: 11111111, Slot: 1\n"
+            "AGE-PLUGIN-YUBIKEY-ONE\n"
+            "# serial:22222222\n"
+            "AGE-PLUGIN-YUBIKEY-TWO\n"
+        )
+        filtered = secrets.filter_yubikey_identities(text, ["22222222"])
+        assert filtered is not None
+        self.assertNotIn("AGE-PLUGIN-YUBIKEY-ONE", filtered)
+        self.assertIn("AGE-PLUGIN-YUBIKEY-TWO", filtered)
+
+
+class KsUpdateCliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _parse(self, argv: list[str], **kwargs: object) -> update.Config:
+        kwargs.setdefault("explicit_flake", str(self.tmp))
+        kwargs.setdefault("env", {})
+        kwargs.setdefault("stdin_isatty", False)
+        kwargs.setdefault("system_name", "Linux")
+        kwargs.setdefault("geteuid", lambda: 1000)
+        return update.parse_args(argv, **kwargs)  # type: ignore[arg-type]
+
+    def test_help_advertises_remote_signature(self) -> None:
+        with self.assertRaises(update.CliHelpRequested):
+            self._parse(["--help"])
+        self.assertIn("--remote-signature", update.USAGE)
+
+    def test_rejects_root_euid(self) -> None:
+        with self.assertRaises(update.CliUsageError) as ctx:
+            self._parse([], geteuid=lambda: 0)
+        self.assertEqual(ctx.exception.exit_code, 1)
+        self.assertIn("do not run 'ks update' as root", str(ctx.exception))
+
+    def test_failed_relock_restores_checkout_without_committing(self) -> None:
+        lock = self.tmp / "flake.lock"
+        lock.write_text("original")
+        runner = update.UpdateRunner(self._parse(["--lock"]), local_host="nas")
+
+        def relock(command, *, check):
+            self.assertEqual(command[:3], ["nix", "flake", "update"])
+            lock.write_text("updated")
+
+        with (
+            patch.object(runner, "_sync_repo"),
+            patch.object(runner, "_run_update", side_effect=RuntimeError("activation failed")),
+            patch.object(update.subprocess, "run", side_effect=relock) as command,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "activation failed"):
+                runner.run()
+            self.assertEqual(command.call_count, 1)
+        self.assertEqual(lock.read_text(), "original")
+
+    def test_enrolled_unsigned_activation_requires_explicit_sudo(self) -> None:
+        (self.tmp / "fleet-trust.json").write_text(json.dumps({
+            "operatorApproval": True, "modes": {"nas": "switch"},
+        }))
+        runner = update.UpdateRunner(self._parse(["--dev", "nas"]), local_host="nas")
+        with self.assertRaisesRegex(RuntimeError, "requires explicit --sudo"):
+            runner._resolve_targets_and_modes()
+
+    def test_unknown_option_rejected_before_double_dash(self) -> None:
+        with self.assertRaises(update.CliUsageError) as ctx:
+            self._parse(["--bogus-flag", "ocean"])
+        self.assertEqual(ctx.exception.exit_code, 2)
+        self.assertIn("unknown option: --bogus-flag", str(ctx.exception))
+
+    def test_extra_args_forwarded_after_double_dash(self) -> None:
+        cfg = self._parse(["--dev", "ocean", "--", "--show-trace", "--option", "foo", "bar"])
+        self.assertTrue(cfg.dev_mode)
+        self.assertEqual(cfg.raw_hosts, ("ocean",))
+        self.assertEqual(cfg.extra_args, ("--show-trace", "--option", "foo", "bar"))
+
+    def test_headless_ssh_terminal_falls_back_to_sudo(self) -> None:
+        cfg = self._parse(
+            ["ocean"],
+            env={"SSH_CONNECTION": "10.0.0.1 1234 10.0.0.2 22"},
+            stdin_isatty=True,
+        )
+        self.assertTrue(cfg.ordinary_ssh)
+        self.assertTrue(cfg.headless_fallback_notice)
+
+    def test_headless_does_not_override_explicit_signed_plan_or_dev(self) -> None:
+        cfg_signed = self._parse(
+            ["--signed-plan", "ocean"],
+            env={"SSH_CONNECTION": "10.0.0.1 1234 10.0.0.2 22"},
+            stdin_isatty=True,
+        )
+        self.assertFalse(cfg_signed.ordinary_ssh)
+        self.assertTrue(cfg_signed.signed_plan)
+        self.assertFalse(cfg_signed.headless_fallback_notice)
+
+        cfg_dev = self._parse(
+            ["--dev", "ocean"],
+            env={"SSH_CONNECTION": "10.0.0.1 1234 10.0.0.2 22"},
+            stdin_isatty=True,
+        )
+        self.assertFalse(cfg_dev.ordinary_ssh)
+        self.assertFalse(cfg_dev.headless_fallback_notice)
+
+    def test_services_only_defaults_to_signed_and_respects_sudo(self) -> None:
+        cfg = self._parse(["--services-only"])
+        self.assertTrue(cfg.signed_plan)
+        self.assertTrue(cfg.services_only)
+
+        cfg_sudo = self._parse(["--services-only", "--sudo", "ocean"])
+        self.assertFalse(cfg_sudo.signed_plan)
+        self.assertTrue(cfg_sudo.ordinary_ssh)
+
+    def test_prepare_rejects_incompatible_flags(self) -> None:
+        for flag in ("--dry-run", "--sudo", "--dev", "--boot", "--os-only", "--services-only", "--offline"):
+            with self.subTest(flag=flag):
+                with self.assertRaises(update.CliUsageError):
+                    self._parse(["--prepare", flag])
+
+    def test_review_requires_diff(self) -> None:
+        with self.assertRaises(update.CliUsageError):
+            self._parse(["--review", "ocean"])
+
+    def test_diff_sets_dry_run_and_no_write_lock_file(self) -> None:
+        cfg = self._parse(["--diff", "--review", "ocean"])
+        self.assertTrue(cfg.preview)
+        self.assertTrue(cfg.dry_run)
+        self.assertEqual(cfg.review_mode, "rules")
+        self.assertEqual(cfg.extra_args, ("--no-write-lock-file",))
+
+
+class KsUpdateIntegrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_load_integration_does_not_write_pycache(self) -> None:
+        integ_dir = self.tmp / "lib/ks_update"
+        integ_dir.mkdir(parents=True)
+        (integ_dir / "integration.py").write_text(
+            "KS_UPDATE_API = 1\n"
+            "class Custom:\n"
+            "    fleet = 'example/custom'\n"
+            "    service_host = 'nas'\n"
+            "    nix_cache_args = ()\n"
+            "    def plan_hosts(self, repo_root, targets, **kw):\n"
+            "        return {h: {'os_needed': False, 'os_reason': 'unchanged', 'svc_supported': h == 'nas', 'svc_components': ('core',) if h == 'nas' else ()} for h, *_ in targets}\n"
+            "def get_integration():\n"
+            "    return Custom()\n",
+            encoding="utf-8",
+        )
+        integ = update.load_integration(self.tmp)
+        self.assertEqual(integ.fleet, "example/custom")
+        self.assertEqual(integ.service_host, "nas")
+        self.assertFalse((integ_dir / "__pycache__").exists())
+
+    def test_services_only_rejects_non_service_host_and_defaults_to_service_host(self) -> None:
+        (self.tmp / "fleet-trust.json").write_text(
+            json.dumps({"operatorApproval": True, "modes": {"nas": "switch", "edge": "switch"}}),
+            encoding="utf-8",
+        )
+        integ_dir = self.tmp / "lib/ks_update"
+        integ_dir.mkdir(parents=True)
+        (integ_dir / "integration.py").write_text(
+            "KS_UPDATE_API = 1\n"
+            "class Custom:\n"
+            "    fleet = 'example/custom'\n"
+            "    service_host = 'nas'\n"
+            "    nix_cache_args = ()\n"
+            "    def plan_hosts(self, repo_root, targets, **kw):\n"
+            "        return {h: {'os_needed': False, 'os_reason': 'services-only', 'svc_supported': True, 'svc_components': ('core',), 'svc_reasons': {'core': 'forced'}} for h, *_ in targets}\n"
+            "def get_integration():\n"
+            "    return Custom()\n",
+            encoding="utf-8",
+        )
+        # Wrong host rejected with exit 2.
+        cfg_bad = update.parse_args(
+            ["--services-only", "--sudo", "--dry-run", "edge"],
+            explicit_flake=str(self.tmp),
+            stdin_isatty=False,
+            geteuid=lambda: 1000,
+        )
+        runner_bad = update.UpdateRunner(cfg_bad, local_host="nas")
+        try:
+            with self.assertRaises(SystemExit) as ctx:
+                runner_bad.run()
+            self.assertEqual(ctx.exception.code, 2)
+        finally:
+            runner_bad.cleanup()
+
+        # Default host resolves to service_host (`nas`).
+        cfg_ok = update.parse_args(
+            ["--services-only", "--sudo", "--dry-run"],
+            explicit_flake=str(self.tmp),
+            stdin_isatty=False,
+            geteuid=lambda: 1000,
+        )
+        runner_ok = update.UpdateRunner(cfg_ok, local_host="nas")
+        try:
+            self.assertEqual(runner_ok.run(), 0)
+            self.assertEqual(runner_ok.hosts, ["nas"])
+            self.assertFalse(runner_ok.plans["nas"].os_needed)
+            self.assertEqual(runner_ok.plans["nas"].svc_components, ("core",))
+        finally:
+            runner_ok.cleanup()
+
+
+class KsOperatorPlanTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.repo)], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(self.repo),
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "baseline",
+            ],
+            check=True,
+        )
+        self.revision = subprocess.check_output(
+            ["git", "-C", str(self.repo), "rev-parse", "HEAD"], text=True
+        ).strip()
+        subprocess.run(
+            ["git", "-C", str(self.repo), "update-ref", "refs/remotes/origin/main", self.revision],
+            check=True,
+        )
+        self.closures: dict[str, Path] = {}
+        for h in ("server", "client"):
+            cdir = self.tmp / h
+            (cdir / "etc/keystone").mkdir(parents=True)
+            self._write_policy(
+                cdir,
+                {
+                    "revision": self.revision,
+                    "name": h,
+                    "fleet": "example/fleet",
+                    "mode": "boot" if h == "client" else "switch",
+                    "enrollment": "a" * 64,
+                    "datasets": {},
+                },
+            )
+            self.closures[h] = cdir
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    @staticmethod
+    def _write_policy(closure: Path, data: dict[str, Any]) -> None:
+        (closure / "etc/keystone/operator-fleet.json").write_text(
+            json.dumps(data), encoding="utf-8"
+        )
+
+    def _make_ctx(
+        self,
+        log: list[str],
+        *,
+        hosts: tuple[str, ...] = ("server", "client"),
+        os_needed: dict[str, bool] | None = None,
+        svc_components: dict[str, tuple[str, ...]] | None = None,
+        service_host: str | None = None,
+        offline: bool = False,
+        check_auth: bool = False,
+        prepare_only: bool = False,
+        remote_signature: bool = False,
+        fail_on: str | None = None,
+        bad_service_receipt: bool = False,
+        installed_policies: dict[str, dict[str, Any]] | None = None,
+    ) -> operator_plan.OperatorContext:
+        needed = os_needed if os_needed is not None else {h: True for h in hosts}
+        svcs = svc_components or {}
+        targets = {
+            h: operator_plan.HostTarget(
+                mode="boot" if h == "client" else "switch",
+                os_needed=needed.get(h, True),
+                svc_components=svcs.get(h, ()),
+                svc_tree=("f" * 64) if svcs.get(h) else None,
+            )
+            for h in hosts
+        }
+
+        def op_req(h: str, payload: Any) -> dict[str, Any]:
+            op = payload["op"]
+            log.append(f"{op} {h}")
+            if f"{op} {h}" == fail_on:
+                raise RuntimeError("injected failure")
+            mode = "boot" if h == "client" else "switch"
+            if op in ("status", "prepare", "probe"):
+                res: dict[str, Any] = {
+                    "name": h,
+                    "mode": mode,
+                    "enrollment": "a" * 64,
+                    "datasets": {},
+                    "current": "old",
+                    "staged": "old",
+                    "booted": "old",
+                    "fleet": "example/fleet",
+                    "protocol": "keystone-operator-os-v1",
+                }
+                if service_host is not None:
+                    res["updates"] = operator_plan.PROTOCOL_UPDATE
+                    if h == service_host:
+                        res["services"] = True
+                if op != "status":
+                    res["nonce"] = h
+                return res
+            if op == "check":
+                return {"authenticated": h}
+            if op == "verify":
+                return {"verified": h}
+            if op == "apply":
+                p = str(self.closures[h]) if targets[h].os_needed else "old"
+                receipt: dict[str, Any] = {"applied": h, "mode": mode, "staged": p, "current": p}
+                if h == service_host and targets[h].svc_components:
+                    if bad_service_receipt:
+                        receipt["services"] = {"tree": "0" * 64, "components": []}
+                    else:
+                        receipt["services"] = {
+                            "tree": targets[h].svc_tree,
+                            "components": list(targets[h].svc_components),
+                        }
+                return receipt
+            raise AssertionError(op)
+
+        return operator_plan.OperatorContext(
+            repo_root=self.repo,
+            fleet="example/fleet",
+            revision=self.revision,
+            local_host="client",
+            hosts=hosts,
+            targets=targets,
+            offline=offline,
+            check_auth=check_auth,
+            prepare_only=prepare_only,
+            remote_signature=remote_signature,
+            operator_request=op_req,
+            select_operator_key=lambda: (log.append("select_key") or "/home/test/.ssh/id_ed25519_sk_test"),
+            sign_plan=lambda _k, p: (log.append("sign") or {"message": json.dumps(p, indent=2) + "\n", "signature": "sig"}),
+            digest_closure=lambda _p: "0" * 64,
+            build_changed_fleet=lambda hs: (log.append(f"batch_build {','.join(hs)}") or {h: str(self.closures[h]) for h in hs}),
+            build_host=lambda h: (log.append(f"build {h}") or str(self.closures[h])),
+            copy_closure=lambda h, _p, off: log.append(f"copy {h} offline={off}"),
+            clean_head=lambda _r, _rev, _o: True,
+            read_installed_policy=(lambda h: (installed_policies or {}).get(h)) if installed_policies else None,
+            service_host=service_host,
+            package_services=(lambda _r, _rev: [["k8s-cluster/app.yaml", "100644", ""]]) if service_host else None,
+            on_applied=lambda h, t, _c: log.append(f"applied {h} os={t.os_needed} svc={','.join(t.svc_components)}"),
+            now_fn=lambda: 1_700_000_000,
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+
+    def test_key_selection_deferred_until_after_build_and_copy(self) -> None:
+        log: list[str] = []
+        ctx = self._make_ctx(log)
+        self.assertEqual(operator_plan.operator_update(ctx), 0)
+        self.assertEqual(
+            log,
+            [
+                "status server",
+                "status client",
+                "batch_build server,client",
+                "copy server offline=False",
+                "select_key",
+                "prepare server",
+                "prepare client",
+                "sign",
+                "verify server",
+                "verify client",
+                "apply server",
+                "applied server os=True svc=",
+                "apply client",
+                "applied client os=True svc=",
+            ],
+        )
+
+    def test_up_to_date_fleet_never_selects_key(self) -> None:
+        log: list[str] = []
+        ctx = self._make_ctx(log, os_needed={"server": False, "client": False})
+        self.assertEqual(operator_plan.operator_update(ctx), 0)
+        self.assertEqual(log, ["status server", "status client"])
+
+    def test_enrollment_change_fails_closed_with_migration_guidance(self) -> None:
+        old_h = "/nix/store/11111111111111111111111111111111-svc"
+        new_h = "/nix/store/22222222222222222222222222222222-svc"
+        self._write_policy(
+            self.closures["server"],
+            {
+                "revision": self.revision,
+                "name": "server",
+                "fleet": "example/fleet",
+                "mode": "switch",
+                "enrollment": "b" * 64,
+                "serviceHandler": new_h,
+                "datasets": {},
+            },
+        )
+        log: list[str] = []
+        ctx = self._make_ctx(log, installed_policies={"server": {"serviceHandler": old_h}})
+        with self.assertRaises(operator_plan.EnrollmentMismatchError) as exc:
+            operator_plan.operator_update(ctx)
+        msg = str(exc.exception)
+        self.assertIn("ks: fleet enrollment changed on: server", msg)
+        self.assertIn(f"serviceHandler changed ({old_h} -> {new_h})", msg)
+        self.assertIn("ks update --sudo --os-only server", msg)
+        self.assertNotIn("select_key", log)
+        self.assertNotIn("sign", log)
+        self.assertNotIn("copy server offline=False", log)
+
+    def test_missing_candidate_enrollment_fails_closed(self) -> None:
+        self._write_policy(
+            self.closures["server"],
+            {
+                "revision": self.revision,
+                "name": "server",
+                "fleet": "example/fleet",
+                "mode": "switch",
+                "datasets": {},
+            },
+        )
+        log: list[str] = []
+        ctx = self._make_ctx(log)
+        with self.assertRaises(operator_plan.EnrollmentMismatchError) as exc:
+            operator_plan.operator_update(ctx)
+        self.assertIn("ks update --sudo --os-only server", str(exc.exception))
+        self.assertNotIn("select_key", log)
+
+    def test_service_host_ordered_last_and_service_only_skips_builds(self) -> None:
+        # Combined OS + services: server (service_host) is ordered after client.
+        log: list[str] = []
+        ctx = self._make_ctx(
+            log,
+            hosts=("server", "client"),
+            os_needed={"server": True, "client": True},
+            svc_components={"server": ("core", "development")},
+            service_host="server",
+        )
+        self.assertEqual(operator_plan.operator_update(ctx), 0)
+        self.assertLess(log.index("apply client"), log.index("apply server"))
+        self.assertIn("applied server os=True svc=core,development", log)
+
+        # Service-only: zero builds, zero copies, receipt verified.
+        svc_log: list[str] = []
+        svc_ctx = self._make_ctx(
+            svc_log,
+            hosts=("server",),
+            os_needed={"server": False},
+            svc_components={"server": ("core",)},
+            service_host="server",
+        )
+        self.assertEqual(operator_plan.operator_update(svc_ctx), 0)
+        self.assertFalse(any(e.startswith(("build", "batch_build", "copy")) for e in svc_log))
+        self.assertIn("applied server os=False svc=core", svc_log)
+
+        # Bad services receipt fails closed before on_applied.
+        bad_log: list[str] = []
+        bad_ctx = self._make_ctx(
+            bad_log,
+            hosts=("server",),
+            os_needed={"server": False},
+            svc_components={"server": ("core",)},
+            service_host="server",
+            bad_service_receipt=True,
+        )
+        with self.assertRaises(operator_plan.OperatorPlanError):
+            operator_plan.operator_update(bad_ctx)
+        self.assertFalse(any(e.startswith("applied ") for e in bad_log))
+
+    def test_prepare_only_and_offline_and_fail_before_apply(self) -> None:
+        log: list[str] = []
+        ctx = self._make_ctx(log, prepare_only=True)
+        self.assertEqual(operator_plan.operator_update(ctx), 0)
+        self.assertNotIn("select_key", log)
+        self.assertNotIn("sign", log)
+
+        off_log: list[str] = []
+        off_ctx = self._make_ctx(off_log, offline=True)
+        self.assertEqual(operator_plan.operator_update(off_ctx), 0)
+        self.assertIn("copy server offline=True", off_log)
+        self.assertFalse(any(e.startswith("batch_build") for e in off_log))
+
+        for fail_on in ("status client", "prepare client", "verify client"):
+            with self.subTest(fail_on=fail_on):
+                f_log: list[str] = []
+                f_ctx = self._make_ctx(f_log, fail_on=fail_on)
+                with self.assertRaises(operator_plan.OperatorPlanError):
+                    operator_plan.operator_update(f_ctx)
+                self.assertFalse(any(e.startswith("apply ") for e in f_log))
+
+        partial_log: list[str] = []
+        partial_ctx = self._make_ctx(partial_log, fail_on="apply client")
+        with self.assertRaises(operator_plan.OperatorPlanError):
+            operator_plan.operator_update(partial_ctx)
+        self.assertIn("applied server os=True svc=", partial_log)
+        self.assertNotIn("applied client os=True svc=", partial_log)
+
+    def test_concurrent_flock_blocks_before_status(self) -> None:
+        log: list[str] = []
+        ctx = self._make_ctx(log)
+        fd = os.open(str(self.repo), os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(operator_plan.OperatorPlanError):
+                operator_plan.operator_update(ctx)
+            self.assertEqual(log, [])
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def test_remote_signature_transport_valid_and_invalid(self) -> None:
+        plan_r, plan_w = os.pipe()
+        sig_r, sig_w = os.pipe()
+
+        def signer() -> None:
+            with os.fdopen(plan_r, "rb") as f:
+                raw = f.readline()
+            self.assertTrue(raw.endswith(b"\n"))
+            os.write(sig_w, (json.dumps("-----BEGIN SSH SIGNATURE-----ok") + "\n").encode("utf-8"))
+            os.close(sig_w)
+
+        t = threading.Thread(target=signer, daemon=True)
+        t.start()
+        log: list[str] = []
+        ctx = self._make_ctx(log, check_auth=True, remote_signature=True)
+        ctx.remote_plan_fd = plan_w
+        ctx.remote_sig_fd = sig_r
+        try:
+            self.assertEqual(operator_plan.operator_update(ctx), 0)
+            self.assertNotIn("select_key", log)
+            self.assertIn("check server", log)
+            self.assertIn("check client", log)
+        finally:
+            os.close(plan_w)
+            os.close(sig_r)
+            t.join(timeout=2)
+
+        for bad in (b"", b'{"message":"sub","signature":"x"}\n', b'"not-an-ssh-sig"\n'):
+            with self.subTest(bad=bad):
+                p_r, p_w = os.pipe()
+                s_r, s_w = os.pipe()
+                os.write(s_w, bad)
+                os.close(s_w)
+                bad_log: list[str] = []
+                bad_ctx = self._make_ctx(bad_log, check_auth=True, remote_signature=True)
+                bad_ctx.remote_plan_fd = p_w
+                bad_ctx.remote_sig_fd = s_r
+                try:
+                    with self.assertRaises(operator_plan.OperatorPlanError):
+                        operator_plan.operator_update(bad_ctx)
+                    self.assertFalse(
+                        any(e.startswith(("check ", "verify ", "apply ")) for e in bad_log)
+                    )
+                finally:
+                    os.close(p_r)
+                    os.close(p_w)
+                    os.close(s_r)
+
+
+class KsSudoSessionTests(unittest.TestCase):
+    def test_zombie_session_is_rejected_without_hanging(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "host"
+            d.mkdir()
+            os.mkfifo(d / "in")
+            os.mkfifo(d / "out")
+            (d / "ready").touch()
+            pid = os.fork()
+            if pid == 0:
+                os._exit(0)
+            try:
+                os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+                (d / "pid").write_text(f"{pid}\n", encoding="utf-8")
+                old = os.environ.get("KS_SUDO_DIR")
+                os.environ["KS_SUDO_DIR"] = td
+                try:
+                    mgr = sudo_session.SudoSessionManager()
+                    self.assertFalse(mgr.has("host"))
+                    rc, out = mgr.run("host", "true")
+                    self.assertEqual(rc, 125)
+                    self.assertEqual(out, "")
+                finally:
+                    if old is None:
+                        os.environ.pop("KS_SUDO_DIR", None)
+                    else:
+                        os.environ["KS_SUDO_DIR"] = old
+            finally:
+                os.waitpid(pid, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

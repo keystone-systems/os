@@ -1,5 +1,9 @@
 { pkgs }:
 pkgs.testers.runNixOSTest {
+  # Forgejo runners can run these checks through QEMU software emulation.
+  requiredFeatures.kvm = false;
+  # Render root-owned store paths inside guests on rootless CI runners.
+  defaults.virtualisation.useNixStoreImage = true;
   name = "keystone-unified-ssh-installer";
   nodes.machine = { pkgs, ... }: {
     imports = [ ../modules/installer-ssh.nix ];

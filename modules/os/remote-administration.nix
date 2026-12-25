@@ -9,8 +9,11 @@ let
   commands = builtins.filter (
     c: builtins.elem c.name cfg.actions
   ) config.keystone.security.privilegedApproval.commands;
-  dispatcher = pkgs.writeShellScriptBin "keystone-admin" ''
-    exec ${pkgs.python3}/bin/python3 -I ${./scripts/remote-admin.py} --config /etc/keystone/remote-administration.json "$@"
+  # NixOS requires ELF executables as security.wrappers targets.
+  dispatcher = pkgs.runCommand "keystone-admin" { nativeBuildInputs = [ pkgs.makeBinaryWrapper ]; } ''
+    mkdir -p "$out/bin"
+    makeBinaryWrapper "${pkgs.python3}/bin/python3" "$out/bin/keystone-admin" \
+      --add-flags "-I ${./scripts/remote-admin.py} --config /etc/keystone/remote-administration.json"
   '';
   actions = map (c: {
     id = c.name;

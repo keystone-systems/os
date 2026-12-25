@@ -3,6 +3,10 @@
   pkgs ? import <nixpkgs> { },
 }:
 pkgs.testers.runNixOSTest {
+  # Forgejo runners can run these checks through QEMU software emulation.
+  requiredFeatures.kvm = false;
+  # Render root-owned store paths inside guests on rootless CI runners.
+  defaults.virtualisation.useNixStoreImage = true;
   name = "operator-fleet-${mode}";
   nodes.machine = { ... }: {
     imports = [ ../../modules/os/operator-fleet.nix ];

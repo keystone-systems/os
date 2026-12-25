@@ -395,6 +395,18 @@
             python3 ${./tests/module/test-ks-systest.py} ${./bin/ks-systest} ${./dashboards/keystone-dashboard-systest.yaml}
             touch "$out"
           '';
+          ks-cli =
+            pkgs.runCommand "ks-cli-unit-tests"
+              {
+                nativeBuildInputs = [
+                  pkgs.python3
+                  pkgs.git
+                ];
+              }
+              ''
+                PYTHONPATH=${./packages/ks} python3 ${./tests/unit/test_ks_cli.py} -v
+                touch "$out"
+              '';
           theme-hook-transaction = themeHookTransaction;
           ks-hardware-key-register = ksHardwareKeyRegister;
           ks-age-identity = ksAgeIdentity;

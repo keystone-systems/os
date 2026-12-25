@@ -1,22 +1,18 @@
-# ks — Keystone CLI, a shell front end over nixos-rebuild, ks-fleet,
-# keystone-approve-exec, and the hardware-key tools.
+# ks — Keystone CLI, a stdlib-only Python front end over nixos-rebuild,
+# ks-fleet, ks-operator-fleet, keystone-approve-exec, and the hardware-key tools.
 #
-# The CLI was a 35k-line Rust crate until 2026-08-02. It grew subcommands
-# for photos, screenshots, tasks, projects, and notifications that no
-# module ever wired up, and every one of them cost a Rust toolchain in CI.
-# What the fleet actually invokes is small enough to read in one sitting,
-# so it lives in ks.sh now. Add a subcommand here only when a module, a
-# desktop menu, or the contributor workflow calls it.
+# The CLI was a 35k-line Rust crate until 2026-08-02, then a bash+jq script.
+# Moving it to stdlib Python removes jq/awk/sed glue while keeping zero
+# third-party Python dependencies and fast CI builds. Add a subcommand here
+# only when a module, a desktop menu, or the contributor workflow calls it.
 {
   lib,
-  writeShellApplication,
+  stdenvNoCC,
+  makeWrapper,
   age-plugin-yubikey,
   coreutils,
   git,
-  gnugrep,
-  gnused,
   hostname,
-  jq,
   nix,
   nixos-rebuild,
   openssh,
@@ -26,19 +22,12 @@
   ssh-to-age,
   yubikey-manager,
 }:
-writeShellApplication {
-  name = "ks";
-
-  runtimeInputs = [
+let
+  runtimePath = lib.makeBinPath [
     age-plugin-yubikey
     coreutils
     git
-    gnugrep
-    gnused
     hostname
-    # `secrets sync` parses nix eval --json and derives age recipients from
-    # each host's ssh key.
-    jq
     nix
     nixos-rebuild
     openssh
@@ -48,8 +37,28 @@ writeShellApplication {
     ssh-to-age
     yubikey-manager
   ];
+in
+stdenvNoCC.mkDerivation {
+  pname = "ks";
+  version = "0.2.0";
 
-  text = builtins.readFile ./ks.sh;
+  src = ./.;
+
+  nativeBuildInputs = [ makeWrapper ];
+
+  dontBuild = true;
+
+  installPhase = ''
+    runHook preInstall
+    mkdir -p "$out/bin" "$out/lib/ks"
+    cp -r ks_cli "$out/lib/ks/ks_cli"
+    find "$out/lib/ks" -name '__pycache__' -type d -exec rm -rf {} +
+    install -m 0755 ks.py "$out/lib/ks/ks.py"
+    makeWrapper "${python3}/bin/python3" "$out/bin/ks" \
+      --add-flags "$out/lib/ks/ks.py" \
+      --prefix PATH : "${runtimePath}"
+    runHook postInstall
+  '';
 
   meta = with lib; {
     description = "Keystone CLI for building, deploying, and enrolling hardware keys";
