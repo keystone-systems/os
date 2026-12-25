@@ -239,6 +239,9 @@
           smartEnduranceEvaluation = import ./tests/module/smart-endurance-evaluation.nix {
             inherit pkgs lib self;
           };
+          airplayEvaluation = import ./tests/module/airplay-evaluation.nix {
+            inherit pkgs lib self;
+          };
           sshCaEvaluation = import ./tests/module/ssh-ca-evaluation.nix {
             inherit pkgs lib self;
           };
@@ -304,6 +307,7 @@
           encrypted-pools-evaluation = encryptedPoolsEvaluation;
           trust-collector-evaluation = trustCollectorEvaluation;
           smart-endurance-evaluation = smartEnduranceEvaluation;
+          airplay-evaluation = airplayEvaluation;
           ssh-ca-evaluation = sshCaEvaluation;
           template-evaluation = templateEvaluation;
           template-update-channel = templateUpdateChannel;
