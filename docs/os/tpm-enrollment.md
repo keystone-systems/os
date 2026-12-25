@@ -14,6 +14,8 @@ TPM 2.0 automatic unlock is **never** active before explicit onboarding. After
 first boot, run `sudo keystone-onboard` on the target host to complete the
 guided, deterministic enrollment flow.
 
+> **Trust boundary:** Secure Boot verifies the boot chain, and TPM enrollment permits disk unlock under the configured platform policy. Neither authenticates an administrator nor authorizes a deployment. Retain and test an independent disk recovery method. This guide is for host operators; pre-imaged NAS appliance owners use the browser setup flow documented in [Keystone Services: Product Onboarding](https://git.ncrmro.com/ks/services/src/branch/main/docs/onboarding-and-test-contract.md).
+
 ## Quick Start
 
 On a freshly installed host, login prints an onboarding reminder until

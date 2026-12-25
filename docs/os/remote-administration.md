@@ -13,7 +13,7 @@ keystone.security.privilegedApproval.commands = lib.mkAfter [{
   displayName = "Read service status";
   reason = "Inspect server health";
   match = "exact";
-  argv = [ "${pkgs.systemd}/bin/systemctl" "show" "k3s.service" "--property=ActiveState,SubState,MainPID" ];
+  argv = [ "${pkgs.systemd}/bin/systemctl" "show" "sshd.service" "--property=ActiveState,SubState,MainPID" ];
 }];
 ```
 
@@ -66,7 +66,9 @@ The server generates the instance identifier, starts only that declared template
 
 OpenSSH VERBOSE logging records the authenticated public-key fingerprint. The dispatcher reads OpenSSH's ExposeAuthInfo data for request audit and records credential account, host, operation, action, timestamp and reported client metadata. Root helpers record registered key fingerprint and action start/finish status. No stdin bodies, command output, private key or recovery material is logged. App/version/agent fields are explicitly client-reported.
 
-Apple clients use Secure Enclave P-256 SSH keys; Android clients should use hardware-backed Android Keystore/StrongBox where supported; YubiKey clients can use OpenSSH FIDO2 `-sk` credentials. Enroll each independently. Actual client/OS/device combinations need physical verification. A separate recovery administrator credential should be enrolled before depending on a single device. Kubernetes authorization remains separate RBAC; this feature distributes no cluster-admin kubeconfig.
+Apple clients use Secure Enclave P-256 SSH keys; Android clients should use hardware-backed Android Keystore/StrongBox where supported; YubiKey clients can use OpenSSH FIDO2 `-sk` credentials. Enroll each independently. Actual client/OS/device combinations need physical verification. A separate recovery administrator credential should be enrolled before depending on a single device.
+
+SSH authenticates an enrolled administrator credential. The host dispatcher permits only configured actions, and an enrolled host independently verifies a signed deployment plan before activation. A successful SSH login grants neither a deployment signature nor application credentials. See [Keystone Services: Identity, Access, and Secret Architecture](https://git.ncrmro.com/ks/services/src/branch/main/docs/identity-and-access.md) for application sign-in, OIDC, and brokered secret issuance.
 
 ## Deferred remote disk unlock
 

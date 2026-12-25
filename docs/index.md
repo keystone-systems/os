@@ -7,7 +7,7 @@ description: Getting started with Keystone OS, the Keystone terminal module, and
 
 Keystone supports three adoption paths on one shared platform:
 
-- **Pre-imaged Keystone NAS Appliance (zero-CLI pilot):** Plug in your appliance and open `https://keystone.local` in Chrome or Safari. You do **not** need Git, Nix, SSH, or manual TPM commands.
+- **Pre-imaged Keystone NAS Appliance (zero-CLI pilot):** Plug in your appliance and open the setup address supplied with the device in Chrome or Safari. You do **not** need Git, Nix, SSH, a hardware security key, or manual TPM commands.
 - **Keystone OS Fleet / Operator (declarative Git + NixOS):** Full-machine ownership of servers, workstations, and laptops declared in your own `keystone-config` Git repository.
 - **Keystone terminal module:** Portable developer environment on an existing macOS, Linux, or NixOS system.
 
@@ -15,7 +15,7 @@ Keystone supports three adoption paths on one shared platform:
 
 ### Pre-imaged Keystone NAS Appliance (Zero-CLI)
 
-If you received a pre-imaged Keystone NAS appliance, **stop here — do not follow the CLI/ISO instructions below.** Connect power and Ethernet, open `https://keystone.local` from your laptop or phone browser, and follow the guided browser pairing flow (currently in external pilot).
+If you received a pre-imaged Keystone NAS appliance, **stop here — do not follow the CLI/ISO instructions below.** Connect power and Ethernet, open the setup address supplied with the appliance from your laptop or phone browser, and follow the guided browser pairing and passkey enrollment flow (no terminal or hardware security key required). See the [Keystone Services appliance onboarding contract](https://git.ncrmro.com/ks/services/src/branch/main/docs/onboarding-and-test-contract.md) for pilot requirements.
 
 ### Keystone OS (Fleet / Operator)
 
@@ -48,6 +48,7 @@ Reference and advanced installation guides:
 - [Installer cache warming](os/installer-cache.md)
 - [Keystone OS install](os/installation.md)
 - [Power management diagnostics](os/power-management.md)
+- Host authentication and trust boundaries: [TPM 2.0 & Secure Boot](os/tpm-enrollment.md), [Hardware keys](os/hardware-keys.md), and [Hardware-backed remote administration](os/remote-administration.md) (for cluster OIDC, passkeys, and secret brokering, see [Keystone Services: Identity, Access, and Secret Architecture](https://git.ncrmro.com/ks/services/src/branch/main/docs/identity-and-access.md))
 
 ### Keystone terminal module
 

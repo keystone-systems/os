@@ -7,14 +7,16 @@ description: Using hardware security keys for SSH authentication, GPG signing, a
 
 This guide covers using hardware security keys (YubiKey, SoloKey, etc.) with Keystone for SSH authentication, GPG signing, and secrets management.
 
+> **Credential boundaries:** A hardware key can hold independent credentials for SSH, signed deployment plans, disk recovery, and browser WebAuthn sign-in. Enroll and recover each credential separately, and keep a tested recovery method before depending on a single device. Pre-imaged NAS appliance owners can complete browser onboarding with a platform passkey without a hardware security key; see [Keystone Services: Identity, Access, and Secret Architecture](https://git.ncrmro.com/ks/services/src/branch/main/docs/identity-and-access.md) for browser and service authentication.
+
 ## Prerequisites
 
 Enable each hardware key by its stable name and numeric serial:
 
 ```nix
 keystone.hardwareKeys = {
-  yubi-black = "36854515";
-  yubi-green = "36862273";
+  yubi-black = "12345678";
+  yubi-green = "87654321";
 };
 ```
 
@@ -28,10 +30,10 @@ This enables:
 
 Use two YubiKeys: a **primary** for daily carry and a **second** that is always available — either stored securely off-site as a backup, or kept at the workstation as a deskside key. Pick deliberately; the two have different threat models (see the note under the table). Distinguish them with color stickers (YubiKey sells sticker packs) and use color names throughout your configuration.
 
-| Key Name     | Role                   | Storage        | Color           | Serial     |
-| ------------ | ---------------------- | -------------- | --------------- | ---------- |
-| `yubi-black` | Primary - daily carry  | Keychain       | Black (default) | `36854515` |
-| `yubi-green` | Deskside - stays put   | At workstation | Green sticker   | `36862273` |
+| Key Name     | Role                   | Storage        | Color           | Example Serial |
+| ------------ | ---------------------- | -------------- | --------------- | -------------- |
+| `yubi-black` | Primary - daily carry  | Keychain       | Black (default) | `12345678`     |
+| `yubi-green` | Deskside - stays put   | At workstation | Green sticker   | `87654321`     |
 
 `yubi-green` is a deskside key, not an off-site backup: it stays at the
 workstation rather than living in a safe. That keeps a second key always within
@@ -41,13 +43,12 @@ disk unlock it is closer to a convenience factor than an independent one. If you
 want a true lost-both-keys recovery path, it has to be something other than
 these two (recovery passphrase, or a third key stored elsewhere).
 
-Both of ncrmro's keys are physically identical — YubiKey 5C NFC, firmware
-5.7.4, form factor Keychain (USB-C), AAGUID
-`d7781e5d-e353-46aa-afe2-3ca49f13332a` (verified 2026-08-02). The connector is
-therefore useless for telling them apart: rely on the sticker physically and on
-the serial in tooling. Note that USB does not expose the serial in its
-descriptors, so `/sys/bus/usb/devices/*/serial` is empty for both and a
-`hidraw` path cannot be mapped back to a serial — enroll one key at a time.
+If two keys are physically identical (for example, two YubiKey 5C NFC keys of
+the same firmware and form factor), the connector cannot tell them apart: rely
+on a color sticker physically and on the serial in tooling. Note that USB often
+does not expose the serial in its descriptors, so `/sys/bus/usb/devices/*/serial`
+may be empty and a `hidraw` path cannot be mapped back to a serial — enroll one
+key at a time.
 
 Both keys should be enrolled for SSH, age encryption, and authorized on all hosts. If the primary is lost, the second key can decrypt all secrets and re-key without downtime.
 
@@ -56,8 +57,8 @@ Both keys should be enrolled for SSH, age encryption, and authorized on all host
 Use `yubi-<color>` as the key name everywhere:
 
 - NixOS module: `keystone.hardwareKeys.yubi-black`, `keystone.hardwareKeys.yubi-green`
-- SSH application: `-O application=ssh:ncrmro-yubi-black`, `-O application=ssh:ncrmro-yubi-green`
-- SSH comment: `-C "ncrmro-yubi-black"`, `-C "ncrmro-yubi-green"`
+- SSH application: `-O application=ssh:operator-yubi-black`, `-O application=ssh:operator-yubi-green`
+- SSH comment: `-C "operator-yubi-black"`, `-C "operator-yubi-green"`
 - Age identity labels in config comments: `# Serial: XXXXX, yubi-black`
 
 ## New YubiKey Setup
@@ -116,8 +117,8 @@ Run these commands from the consumer configuration repository:
 ```bash
 mkdir -p hardware-keys
 ssh-keygen -t ed25519-sk -O resident \
-  -O application=ssh:ncrmro-yubi-green \
-  -C "ncrmro-yubi-green" \
+  -O application=ssh:operator-yubi-green \
+  -C "operator-yubi-green" \
   -f hardware-keys/yubi-green
 ```
 
@@ -190,7 +191,7 @@ For Keystone-side validation of the registered inventory and runtime wiring, run
 
 ```bash
 ks hardware-key doctor
-ks hardware-key doctor ncrmro/yubi-green --json
+ks hardware-key doctor operator/yubi-green --json
 ```
 
 ## Adding a YubiKey to NixOS Configuration
@@ -203,19 +204,19 @@ The serial enables the key. The public registration authorizes root access.
 The key registry supplies the local OpenSSH handle.
 
 ```nix
-keystone.hardwareKeys.yubi-green = "36862273";
+keystone.hardwareKeys.yubi-green = "87654321";
 
 keystone.hardwareKeyRegistrations.yubi-green = {
-  owner = "ncrmro";
+  owner = "operator";
   sshPublicKeys = [
-    "sk-ssh-ed25519@openssh.com AAAAGnNr... ncrmro-yubi-green"
+    "sk-ssh-ed25519@openssh.com AAAAGnNr... operator-yubi-green"
   ];
 };
 
 # In modules/keys.nix:
-keystone.keys.ncrmro.hardwareKeys.yubi-green = {
-  description = "Deskside YubiKey 5C NFC, serial 36862273";
-  publicKey = "sk-ssh-ed25519@openssh.com AAAAGnNr... ncrmro-yubi-green";
+keystone.keys.operator.hardwareKeys.yubi-green = {
+  description = "Deskside YubiKey 5C NFC, serial 87654321";
+  publicKey = "sk-ssh-ed25519@openssh.com AAAAGnNr... operator-yubi-green";
   handleSource = ../hardware-keys/yubi-green;
 };
 ```
@@ -232,10 +233,10 @@ Admin recipients live in the consumer repo's `secrets/recipients.nix` (see
 
 ```nix
 admins = {
-  yubi-black = "age1yubikey1q...";  # Serial: 36854515
-  yubi-green = "age1yubikey1q...";  # Serial: 36862273
-  ncrmro-laptop = "ssh-ed25519 AAAA...";
-  ncrmro-workstation = "ssh-ed25519 AAAA...";
+  yubi-black = "age1yubikey1q...";  # Serial: 12345678
+  yubi-green = "age1yubikey1q...";  # Serial: 87654321
+  operator-laptop = "ssh-ed25519 AAAA...";
+  operator-workstation = "ssh-ed25519 AAAA...";
 };
 ```
 
@@ -245,8 +246,8 @@ admins = {
 keystone.terminal.ageYubikey = {
   enable = true;
   identities = [
-    "AGE-PLUGIN-YUBIKEY-17DDRYQ..."  # Serial: 36854515, Slot: 1 (yubi-black)
-    "AGE-PLUGIN-YUBIKEY-1A2B3C4..."  # Serial: 36862273, Slot: 1 (yubi-green)
+    "AGE-PLUGIN-YUBIKEY-17DDRYQ..."  # Serial: 12345678, Slot: 1 (yubi-black)
+    "AGE-PLUGIN-YUBIKEY-1A2B3C4..."  # Serial: 87654321, Slot: 1 (yubi-green)
   ];
 };
 ```
@@ -274,7 +275,7 @@ git add modules/keys.nix modules/hardware-keys.nix \
 git commit -m "enroll new YubiKey: <serial>"
 
 # Deploy from the primary consumer clone
-cd ~/repos/ncrmro/ks-config
+cd ~/repos/<your-user>/keystone-config
 ks-dev HOST
 ```
 
@@ -367,10 +368,10 @@ For older YubiKeys (firmware < 5.2.3) or backup keys. The "private key" file is 
 
 ```bash
 # Firmware 5.2.3+ (preferred)
-ssh-keygen -t ed25519-sk -O application=ssh:ncrmro-yubi-black -C "ncrmro-yubi-black" -f hardware-keys/yubi-black
+ssh-keygen -t ed25519-sk -O application=ssh:operator-yubi-black -C "operator-yubi-black" -f hardware-keys/yubi-black
 
 # Firmware 5.0+ (use if ed25519-sk fails)
-ssh-keygen -t ecdsa-sk -O application=ssh:ncrmro-yubi-black -C "ncrmro-yubi-black" -f hardware-keys/yubi-black
+ssh-keygen -t ecdsa-sk -O application=ssh:operator-yubi-black -C "operator-yubi-black" -f hardware-keys/yubi-black
 ```
 
 Use the same `handleSource` option for a non-resident key. The signing secret
