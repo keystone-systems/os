@@ -523,7 +523,7 @@ def secrets_enroll_tpm(
     else:
         print(
             f'      printf \'%s\' "$SHARE" | sudo systemd-creds encrypt '
-            f"--with-key=tpm2 --tpm2-pcrs={stage2_pcrs} - /etc/credstore.encrypted/openbao-share.cred"
+            f"--name=openbao-share --with-key=tpm2 --tpm2-pcrs={stage2_pcrs} - /etc/credstore.encrypted/openbao-share.cred"
         )
 
     if not apply:
@@ -652,6 +652,7 @@ def secrets_seal_share(
             [
                 "systemd-creds",
                 "encrypt",
+                f"--name={cred_name}",
                 "--with-key=tpm2",
                 f"--tpm2-pcrs={stage2_pcrs}",
                 "-",

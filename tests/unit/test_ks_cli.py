@@ -772,6 +772,59 @@ class KsSecretsCliTests(unittest.TestCase):
                 secrets.secrets_seal_share(["--apply"], geteuid=lambda: 1000, tpm_meta_path=meta)
             self.assertEqual(ctx.exception.code, 1)
 
+    def test_seal_share_apply_embeds_stem_name_in_primary_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cred_path = root / "openbao-share.cred"
+            meta = root / "tpm-secrets.json"
+            meta.write_text(
+                json.dumps(
+                    {
+                        "stage2Pcrs": "7+15",
+                        "openbaoUnseal": {"credentialPath": str(cred_path)},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Primary path: keystone-seal-credential receives stem "openbao-share".
+            primary_calls: list[list[str]] = []
+
+            def fake_primary(cmd: list[str], **kwargs: Any) -> Any:
+                primary_calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                patch("shutil.which", return_value="/run/current-system/sw/bin/keystone-seal-credential"),
+                patch("sys.stdin", io.StringIO("synthetic-share-value\n")),
+                patch("subprocess.run", side_effect=fake_primary),
+            ):
+                rc = secrets.secrets_seal_share(["--apply"], geteuid=lambda: 0, tpm_meta_path=meta)
+            self.assertEqual(rc, 0)
+            seal_cmds = [c for c in primary_calls if c[0] == "keystone-seal-credential"]
+            self.assertEqual(len(seal_cmds), 1)
+            self.assertEqual(seal_cmds[0][1], "openbao-share")
+
+            # Fallback path: systemd-creds encrypt MUST also embed --name=openbao-share.
+            fallback_calls: list[list[str]] = []
+
+            def fake_fallback(cmd: list[str], **kwargs: Any) -> Any:
+                fallback_calls.append(cmd)
+                if cmd[0] == "systemd-creds":
+                    cred_path.write_bytes(b"sealed")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                patch("shutil.which", return_value=None),
+                patch("sys.stdin", io.StringIO("synthetic-share-value\n")),
+                patch("subprocess.run", side_effect=fake_fallback),
+            ):
+                rc = secrets.secrets_seal_share(["--apply"], geteuid=lambda: 0, tpm_meta_path=meta)
+            self.assertEqual(rc, 0)
+            creds_cmds = [c for c in fallback_calls if c[0] == "systemd-creds"]
+            self.assertEqual(len(creds_cmds), 1)
+            self.assertIn("--name=openbao-share", creds_cmds[0])
+
     def test_edit_creates_missing_file_with_yubikey_recipients(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             flake = Path(td)
