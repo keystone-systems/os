@@ -106,6 +106,42 @@ Lower-level / compatibility commands:
 - `keystone-seal-credential` — seal Stage-2 `systemd-creds` secrets to TPM 2.0 (`7+15`).
 - `keystone-enroll-recovery` and `keystone-enroll-tpm` — deprecated compatibility shims delegating to `keystone-onboard`.
 
+## Stage-2 TPM Credentials (`systemd-creds`)
+
+Stage-2 service secrets (such as an OpenBao Shamir share) are sealed to TPM 2.0
+PCRs via `ks secrets seal-share --apply` or `keystone-seal-credential`. By
+default `ks secrets seal-share` seals to PCRs `7+15` (or reads `stage2Pcrs` and
+`openbaoUnseal.credentialPath` from `/etc/keystone/tpm-secrets.json` when
+present); pass `--pcrs <spec>` to `keystone-seal-credential` to override PCRs
+directly.
+
+Both tools embed the same **logical credential name** inside the encrypted file:
+
+- `keystone-seal-credential <name>` takes a bare logical name (for example
+  `openbao-share`) and writes `<dir>/<name>.cred` with `--name=<name>`.
+- `ks secrets seal-share` derives `<name>` by stripping any trailing `.cred`
+  suffix from the target path (`/etc/credstore.encrypted/openbao-share.cred` ->
+  `openbao-share`).
+
+Because the `systemd-creds decrypt` CLI otherwise infers the full filename
+(`openbao-share.cred`) and refuses on a name mismatch, `systemd-creds decrypt`
+callers MUST pass `--name=<stem>` explicitly (`LoadCredentialEncrypted=`
+consumers match by credential ID).
+
+To test whether a host's TPM can decrypt its sealed share after a reboot without
+printing the secret:
+
+```bash
+sudo systemd-creds --name=openbao-share decrypt \
+  /etc/credstore.encrypted/openbao-share.cred - >/dev/null \
+  && echo "TPM share decrypted successfully"
+```
+
+If this check fails after a firmware, Secure Boot, or LUKS credstore change,
+re-seal from your offline break-glass/recovery copy with
+`sudo ks secrets seal-share --apply` (prompts interactively or reads one line
+from stdin).
+
 ## Post-Install Digital Twin Verification
 
 Post-install onboarding, Secure Boot signing/enforcement, TPM 2.0 `1+7`
