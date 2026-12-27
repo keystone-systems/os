@@ -3,6 +3,7 @@
 # Verifies role validation, suite ordering (`requiresSuites`), nodeNumber
 # collision detection, hyphenated node names, manifest structure, `withSuites`,
 # and real host-builder + `lib.mkTwin` Disko remapping without booting QEMU.
+# Also covers the two-bay NAS fixtures (`tests/fixtures/nas`) and their twin.
 {
   pkgs,
   lib,
@@ -12,6 +13,14 @@ let
   fixture = import ../fixtures/fleet { inherit pkgs lib self; };
   suites = import ../twins/suites;
   standardFleet = import ../twins/standard-fleet.nix { inherit pkgs lib self; };
+  nasFixture = import ../fixtures/nas { inherit pkgs lib self; };
+  nasTwin = import ../twins/nas-2bay.nix { inherit pkgs lib self; };
+  nasNode = nasTwin.evalNodes.nas.config;
+  nasBootDriveTwin = self.lib.mkTwin { nixosConfiguration = nasFixture.hosts.bootDrive; };
+  # What the twin's initrd runs to create the root pool.
+  nasCreatePool = nasNode.boot.initrd.systemd.services.twin-create-rpool.script;
+  standardCreatePool =
+    standardFleet.evalNodes.workstation.config.boot.initrd.systemd.services.twin-create-rpool.script;
 
   bootOnly = standardFleet.withSuites [ suites.boot ];
 
@@ -161,6 +170,48 @@ let
     {
       name = "fixture mercury has headscale enabled";
       ok = evalNodes.mercury.config.services.headscale.enable;
+    }
+    {
+      name = "NAS fixture built via mkServer declares both bays as one mirrored root pool";
+      ok =
+        nasFixture.hosts.mirror.config.keystone.os.hostKind == "server"
+        && nasFixture.hosts.mirror.config.keystone.os.storage.mode == "mirror"
+        && nasFixture.hosts.mirror.config.keystone.os.storage.devices == nasFixture.bays
+        && nasFixture.hosts.mirror.config.disko.devices.zpool.rpool.mode == "mirror";
+    }
+    {
+      name = "NAS twin keeps the mirror and maps one VM disk per bay";
+      ok =
+        nasNode.keystone.os.twin.enable
+        && nasNode.disko.devices.zpool.rpool.mode == "mirror"
+        && nasNode.disko.devices.disk.disk0.device == "/dev/vda"
+        && nasNode.disko.devices.disk.disk1.device == "/dev/vdb"
+        && builtins.length nasNode.virtualisation.emptyDiskImages == 1;
+    }
+    {
+      name = "NAS twin creates its root pool as a mirror of both VM disks";
+      ok = lib.hasInfix "rpool mirror /dev/vda /dev/vdb\n" nasCreatePool;
+    }
+    {
+      name = "a twin with fewer VM disks than devices still gets a one-disk pool";
+      ok = lib.hasInfix "rpool  /dev/vda\n" standardCreatePool;
+    }
+    {
+      name = "NAS twin runs the bay-failure suite after the ZFS root suite";
+      ok =
+        nasTwin.manifest.suites == [
+          "boot"
+          "zfs-root"
+          "zfs-bay-failure"
+        ];
+    }
+    {
+      name = "NAS boot-drive fixture keeps the bays as a mirrored data pool across mkTwin";
+      ok =
+        nasFixture.hosts.bootDrive.config.keystone.os.storage.mode == "single"
+        && nasBootDriveTwin.config.disko.devices.zpool.tank.mode == "mirror"
+        && nasBootDriveTwin.config.disko.devices.zpool.rpool.mode == ""
+        && builtins.length (builtins.attrNames nasBootDriveTwin.config.disko.devices.disk) == 3;
     }
   ];
 

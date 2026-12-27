@@ -96,6 +96,52 @@ the node closures are built. The first build compiles the ZFS kernel module. `ni
   `mkSystemFlake` return evaluated systems, so the twin calls `mkHostModule`
   and repeats each kind's storage type.
 
+## Two-bay NAS
+
+[`nas-2bay.nix`](nas-2bay.nix) boots one `mkServer` host whose two drive bays
+are a single mirrored root pool ([`tests/fixtures/nas`](../fixtures/nas)). The
+VM has one disk per bay, and the initrd creates `rpool` as a mirror of both.
+
+### What it asserts
+
+1. The host reaches `multi-user.target`, `/` and `/var` are
+   `rpool/crypt/system` datasets, and the pool is healthy.
+2. `rpool` is one mirror of two members, both `ONLINE`.
+3. One bay fails: the member is taken offline and its ZFS labels and partition
+   table are erased. The pool is `DEGRADED`, data written earlier reads back
+   unchanged, and new data can be written.
+4. The host reboots on the remaining bay with the pool still `DEGRADED` and
+   both files unchanged.
+5. A blank drive replaces the failed one: the pool resilvers, a scrub finds no
+   errors, both members are `ONLINE`, and both files are unchanged.
+
+### Running
+
+```sh
+nix build -L .#vmTests.nas-2bay
+```
+
+The reboot on one bay spends about a minute in the initrd: NixOS waits up to
+60 seconds for every pool member before it imports a degraded pool.
+
+### Overridden for the VM
+
+- The installer and Disko do not run; see the standard fleet above. The pool
+  is not encrypted.
+- The bays are two virtio disks of 4 GiB.
+- The failed bay is the same virtual disk, erased. Nothing is unplugged.
+
+### Not covered yet
+
+- The boot loader: the VM boots its kernel directly, so this does not show
+  that the remaining bay carries a bootable ESP.
+- Installing this layout from the ISO: the app-driven installer takes one
+  disk.
+- The other two-bay layout in the fixture, `bootDrive` (an internal root drive
+  and the bays as a mirrored data pool). It is evaluated in
+  `tests/module/fleet-twin.nix` and not booted.
+- K3s and the NAS services stack.
+
 ## Onboarding, Secure Boot, and TPM 2.0 recovery
 
 [`onboarding-tpm-recovery.nix`](onboarding-tpm-recovery.nix) boots a real

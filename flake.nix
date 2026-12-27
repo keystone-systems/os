@@ -369,6 +369,10 @@
             inherit pkgs lib;
             self = self;
           };
+          nas-2bay = import ./tests/twins/nas-2bay.nix {
+            inherit pkgs lib;
+            self = self;
+          };
           approve-exec-script = approveExecScript;
           polkit-keystone-approve-cache = polkitKeystoneApproveCache;
           polkit-update-session-inhibit = polkitUpdateSessionInhibit;
@@ -430,6 +434,7 @@
       buildTestNames = [ ];
       # NixOS VM tests, which need KVM.
       vmTestNames = [
+        "nas-2bay"
         "onboarding-tpm-recovery"
         "operator-fleet-boot"
         "operator-fleet-switch"
