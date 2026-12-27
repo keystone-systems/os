@@ -1023,5 +1023,201 @@ class KsSecretsCliTests(unittest.TestCase):
             self.assertTrue(calls[0][3].endswith("secrets/bootstrap.yaml"))
 
 
+class HeartbeatAndQuietTests(unittest.TestCase):
+    def test_parse_probe_filters_bogus_temps_and_marks_vps_na(self) -> None:
+        from ks_cli import heartbeat
+
+        raw_workstation = "\n".join(
+            [
+                "CUR=/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-system-ncrmro-workstation-26.11",
+                "STG=/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nixos-system-ncrmro-workstation-26.11",
+                "STG_LINK=system-103-link",
+                'POLICY_CUR={"revision":"1111111111111111111111111111111111111111"}',
+                'POLICY_STG={"revision":"9470e634796c979a0a89eb2fd9b772177b3fcf59"}',
+                "SVC_ACTIVE=79",
+                "HWMON=gigabyte_wmi|temp2_input|-55000",
+                "HWMON=k10temp|Tctl|91250",
+                "HWMON=nvme|Composite|51850",
+                'SMART=smartctl_device_temperature_celsius{device="nvme0",protocol="nvme"} 51',
+                'SMART=smartctl_device_temperature_celsius{device="nvme1",protocol="nvme"} 52',
+                "SMART=smartctl_scrape_timestamp_seconds 1700000000",
+            ]
+        )
+        ws = heartbeat.parse_probe_output(
+            raw_workstation,
+            host="ncrmro-workstation",
+            region="office",
+            mode="boot",
+            now_ts=1700000100,
+        )
+        self.assertEqual(ws.region, "office")
+        self.assertEqual(ws.cpu_temp_c, 91.2)
+        self.assertEqual(ws.disk_max_temp_c, 52.0)
+        self.assertFalse(ws.disk_stale)
+        self.assertEqual(ws.staged_generation, 103)
+        self.assertEqual(ws.services_active, 79)
+        self.assertEqual(ws.services_failed, 0)
+
+        # Stale SMART timestamp must set disk_stale=True.
+        ws_stale = heartbeat.parse_probe_output(
+            raw_workstation,
+            host="ncrmro-workstation",
+            region="office",
+            mode="boot",
+            now_ts=1700010000,
+        )
+        self.assertTrue(ws_stale.disk_stale)
+
+        # Sensorless VPS (mercury) must report None (rendered as N/A), never fake 0.
+        raw_vps = "\n".join(
+            [
+                "CUR=/nix/store/cccccccccccccccccccccccccccccccc-nixos-system-mercury-26.11",
+                "STG=/nix/store/cccccccccccccccccccccccccccccccc-nixos-system-mercury-26.11",
+                "SVC_ACTIVE=53",
+            ]
+        )
+        vps = heartbeat.parse_probe_output(raw_vps, host="mercury", region="fleet", mode="switch")
+        self.assertIsNone(vps.cpu_temp_c)
+        self.assertIsNone(vps.disk_max_temp_c)
+        self.assertEqual(vps.services_active, 53)
+        self.assertEqual(vps.services_failed, 0)
+
+    def test_render_heartbeat_delta_groups_by_region_and_highlights_service_changes(self) -> None:
+        from ks_cli import heartbeat
+
+        before = {
+            "ocean": heartbeat.HostHeartbeat(
+                host="ocean",
+                region="home",
+                mode="switch",
+                current_system="/nix/store/" + "1" * 32 + "-nixos-system-ocean-26.11",
+                staged_system="/nix/store/" + "1" * 32 + "-nixos-system-ocean-26.11",
+                current_revision="aaaaaaa000000000000000000000000000000000",
+                cpu_temp_c=68.0,
+                disk_max_temp_c=57.0,
+                services_active=81,
+                services_failed=1,
+                failed_units=("old-broken.service",),
+            ),
+            "ncrmro-laptop": heartbeat.HostHeartbeat(
+                host="ncrmro-laptop",
+                region="office",
+                mode="boot",
+                current_system="/nix/store/" + "2" * 32 + "-nixos-system-ncrmro-laptop-26.11",
+                staged_system="/nix/store/" + "2" * 32 + "-nixos-system-ncrmro-laptop-26.11",
+                staged_generation=66,
+                cpu_temp_c=84.8,
+                disk_max_temp_c=40.0,
+                services_active=79,
+                services_failed=0,
+                failed_units=(),
+            ),
+            "mercury": heartbeat.HostHeartbeat(
+                host="mercury",
+                region="fleet",
+                mode="switch",
+                current_system="/nix/store/" + "3" * 32 + "-nixos-system-mercury-26.11",
+                staged_system="/nix/store/" + "3" * 32 + "-nixos-system-mercury-26.11",
+                current_revision="aaaaaaa000000000000000000000000000000000",
+                cpu_temp_c=None,
+                disk_max_temp_c=None,
+                services_active=53,
+                services_failed=0,
+            ),
+        }
+        after = {
+            "ocean": heartbeat.HostHeartbeat(
+                host="ocean",
+                region="home",
+                mode="switch",
+                current_system="/nix/store/" + "4" * 32 + "-nixos-system-ocean-26.11",
+                staged_system="/nix/store/" + "4" * 32 + "-nixos-system-ocean-26.11",
+                current_revision="9470e63400000000000000000000000000000000",
+                cpu_temp_c=66.0,
+                disk_max_temp_c=56.0,
+                services_active=82,
+                services_failed=0,
+                failed_units=(),
+            ),
+            "ncrmro-laptop": heartbeat.HostHeartbeat(
+                host="ncrmro-laptop",
+                region="office",
+                mode="boot",
+                current_system="/nix/store/" + "2" * 32 + "-nixos-system-ncrmro-laptop-26.11",
+                staged_system="/nix/store/" + "5" * 32 + "-nixos-system-ncrmro-laptop-26.11",
+                staged_generation=67,
+                cpu_temp_c=72.0,
+                disk_max_temp_c=40.0,
+                services_active=78,
+                services_failed=1,
+                failed_units=("automatic-timezoned.service",),
+            ),
+            "mercury": heartbeat.HostHeartbeat(
+                host="mercury",
+                region="fleet",
+                mode="switch",
+                current_system="/nix/store/" + "3" * 32 + "-nixos-system-mercury-26.11",
+                staged_system="/nix/store/" + "3" * 32 + "-nixos-system-mercury-26.11",
+                current_revision="aaaaaaa000000000000000000000000000000000",
+                cpu_temp_c=None,
+                disk_max_temp_c=None,
+                services_active=53,
+                services_failed=0,
+            ),
+        }
+        table = heartbeat.render_heartbeat_delta(before, after, host_order=["mercury", "ncrmro-laptop", "ocean"])
+        self.assertLess(table.index("Region: home"), table.index("Region: office"))
+        self.assertLess(table.index("Region: office"), table.index("Region: fleet"))
+        self.assertIn("N/A → N/A", table)
+        self.assertIn("[-recovered: old-broken.service]", table)
+        self.assertIn("[+failed: automatic-timezoned.service]", table)
+        self.assertIn("gen 66 → gen 67*", table)
+        self.assertIn("Totals: 3 hosts · active 213 → 213 · failed 1 → 1 (new: 1, recovered: 1)", table)
+
+        # Unreachable after must not emit false -recovered; unreachable before must not emit false +failed.
+        unreach_before = {
+            "ocean": before["ocean"],
+            "mercury": heartbeat.HostHeartbeat(host="mercury", region="fleet", mode="switch", reachable=False),
+        }
+        unreach_after = {
+            "ocean": heartbeat.HostHeartbeat(host="ocean", region="home", mode="switch", reachable=False),
+            "mercury": heartbeat.HostHeartbeat(
+                host="mercury",
+                region="fleet",
+                mode="switch",
+                reachable=True,
+                services_active=50,
+                services_failed=1,
+                failed_units=("preexisting.service",),
+            ),
+        }
+        unreach_table = heartbeat.render_heartbeat_delta(unreach_before, unreach_after)
+        self.assertNotIn("-recovered:", unreach_table)
+        self.assertNotIn("+failed:", unreach_table)
+        self.assertIn("[failed: preexisting.service]", unreach_table)
+        self.assertIn("(new: 0, recovered: 0)", unreach_table)
+
+    def test_signed_plan_ssh_opts_allow_ssh_certs_without_raw_sk(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = update.parse_args(["--flake", td, "--signed-plan", "ocean"], explicit_flake=None)
+            runner = update.UpdateRunner(cfg, local_host="ncrmro-workstation")
+            runner._inventory = {
+                "ocean": {
+                    "hostname": "ocean",
+                    "sshTarget": "ocean.mercury",
+                    "hostPublicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITEST",
+                    "region": "home",
+                }
+            }
+            try:
+                _target, ssh_opts = runner._ssh_setup("ocean")
+                alg_opt = next(o for o in ssh_opts if o.startswith("PubkeyAcceptedAlgorithms="))
+                self.assertIn("ssh-ed25519-cert-v01@openssh.com", alg_opt)
+                self.assertIn("ecdsa-sha2-nistp256-cert-v01@openssh.com", alg_opt)
+                self.assertNotIn("sk-ssh-ed25519@openssh.com", alg_opt)
+            finally:
+                runner.cleanup()
+
+
 if __name__ == "__main__":
     unittest.main()

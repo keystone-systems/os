@@ -459,8 +459,10 @@ test("enrollment must be present and unchanged", () => {
 });
 
 import {
+  pinCandidateClosure,
   serviceInput,
   serviceWorker,
+  unpinCandidateClosure,
   update,
 } from "../modules/os/scripts/operator-fleet.mjs";
 
@@ -561,4 +563,27 @@ test("service worker orders OS first, rechecks generation and expiry, propagates
     assert.throws(() => exec());
     assert.equal(calls.filter((x) => x === "services").length, 1);
   }
+});
+
+test("pinCandidateClosure and unpinCandidateClosure manage GC root symlink atomically", (t) => {
+  const dir = mkdtempSync(tmpdir() + "/operator-gcroot-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const gcroot = dir + "/ks-operator-fleet-candidate";
+  const targetA = "/nix/store/" + "a".repeat(32) + "-nixos-system-laptop-26.11";
+  const targetB = "/nix/store/" + "b".repeat(32) + "-nixos-system-laptop-26.11";
+  assert.equal(pinCandidateClosure(targetA, gcroot), true);
+  assert.equal(
+    execFileSync("readlink", [gcroot], { encoding: "utf8" }).trim(),
+    targetA,
+  );
+  // Replacing an existing pin must succeed atomically.
+  assert.equal(pinCandidateClosure(targetB, gcroot), true);
+  assert.equal(
+    execFileSync("readlink", [gcroot], { encoding: "utf8" }).trim(),
+    targetB,
+  );
+  unpinCandidateClosure(gcroot);
+  assert.throws(() => execFileSync("readlink", [gcroot]));
+  // Calling unpin twice must be idempotent.
+  unpinCandidateClosure(gcroot);
 });

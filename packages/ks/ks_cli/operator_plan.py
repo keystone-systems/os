@@ -373,6 +373,7 @@ class OperatorContext:
     evaluate_closures: Callable[[Sequence[str]], Mapping[str, str]] | None = None
     local_signer_supports_deferred: Callable[[], bool] | None = None
     remote_signer_supports_deferred: bool = False
+    verbose: bool = False
 
 
 def _compact_json(obj: Any) -> str:
@@ -451,12 +452,14 @@ def _build_and_verify_closures(
             enrollment_changes.append(enroll_change)
             continue
 
-        print(
-            f"{h}: declared ZFS policy changes (live backup freshness unknown)",
-            file=ctx.stderr,
-            flush=True,
-        )
-        print(_compact_json(zfs_diff), file=ctx.stderr, flush=True)
+        has_zfs_changes = bool(zfs_diff and zfs_diff.get("changes"))
+        if ctx.verbose or has_zfs_changes:
+            print(
+                f"{h}: declared ZFS policy changes (live backup freshness unknown)",
+                file=ctx.stderr,
+                flush=True,
+            )
+            print(_compact_json(zfs_diff), file=ctx.stderr, flush=True)
 
     # Fail closed across ALL changed hosts before copying/digesting or applying.
     if enrollment_changes:
@@ -516,12 +519,13 @@ def operator_update(ctx: OperatorContext) -> int:
                 ) from exc
             state = validate_host_status(h, plan_view.mode, ctx.fleet, raw_status)
             states[h] = state
-            summary = {
-                k: state.get(k)
-                for k in ("name", "mode", "current", "staged", "booted")
-                if k in state
-            }
-            print(_compact_json(summary), file=ctx.stdout, flush=True)
+            if ctx.verbose:
+                summary = {
+                    k: state.get(k)
+                    for k in ("name", "mode", "current", "staged", "booted")
+                    if k in state
+                }
+                print(_compact_json(summary), file=ctx.stdout, flush=True)
 
             if not ctx.check_auth and plan_view.svc_components:
                 if h != ctx.service_host or plan_view.mode != "switch" or service_target is not None:
@@ -806,7 +810,8 @@ def operator_update(ctx: OperatorContext) -> int:
                             or (plan_view.mode != "boot" and result.get("current") != expected_path)
                         ):
                             raise OperatorPlanError(f"{h}: unexpected apply receipt: {result}")
-                        print(_compact_json(result), file=ctx.stdout, flush=True)
+                        if ctx.verbose:
+                            print(_compact_json(result), file=ctx.stdout, flush=True)
 
                         if h == service_target:
                             if result.get("services") != services_spec:

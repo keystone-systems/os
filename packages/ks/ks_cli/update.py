@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TextIO
 
-from ks_cli import operator_plan
+from ks_cli import heartbeat, operator_plan
 from ks_cli.sudo_session import SudoSessionManager
 
 UpdateMode = Literal["switch", "boot", "test", "build"]
@@ -129,7 +129,7 @@ Options:
   --review            With --diff, run non-blocking deterministic security review
   --review-llm        With --diff, also request advisory LLM review over sanitized facts
   --force             Run every layer even if unchanged
-  --verbose, -v       Show Nix evaluation warnings (hidden by default)
+  --verbose, -v       Show full NixOS build, copy, and activation output (quiet by default)
   --dirty             Accepted for compatibility
   --store-path PATH   Activate a pre-built closure (recovery; skips pull and services)
   -h, --help          Show this help
@@ -799,10 +799,49 @@ class UpdateRunner:
         self._build_dir: Path | None = None
         self._journal_proc: subprocess.Popen[bytes] | None = None
         self._temp_dirs: list[Path] = []
+        self._remote_gcroots: list[tuple[str, str]] = []
         self._nix_args: list[str] = []
 
     def cleanup(self) -> None:
         self._stop_journal_follower()
+        for host, dir_path in list(self._remote_gcroots):
+            if self._socket_dir is not None and host in self._socket_targets:
+                target = self._socket_targets[host]
+                sock = str(self._socket_dir / f"{host}.sock")
+                try:
+                    chk = subprocess.run(
+                        ["ssh", "-S", sock, "-O", "check", target],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3,
+                        check=False,
+                    )
+                    if chk.returncode == 0:
+                        subprocess.run(
+                            [
+                                "ssh",
+                                "-S",
+                                sock,
+                                "-o",
+                                "ControlMaster=no",
+                                "-o",
+                                "BatchMode=yes",
+                                "-o",
+                                "ConnectTimeout=5",
+                                target,
+                                "rm",
+                                "-rf",
+                                "--",
+                                dir_path,
+                            ],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=5,
+                            check=False,
+                        )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        self._remote_gcroots.clear()
         self.sudo.close_owned()
         if self._socket_dir is not None:
             for host, target in list(self._socket_targets.items()):
@@ -843,7 +882,7 @@ class UpdateRunner:
                 command = [
                     "nix", "eval", "--json", "--impure", "--file", str(hosts_file), "--apply",
                     'builtins.mapAttrs (_: host: builtins.intersectAttrs '
-                    '{ deploy = null; hostPublicKey = null; sshTarget = null; hostname = null; } host)',
+                    '{ deploy = null; hostPublicKey = null; sshTarget = null; hostname = null; region = null; } host)',
                 ]
                 if self.cfg.offline:
                     command.append("--offline")
@@ -1092,7 +1131,7 @@ class UpdateRunner:
                     "-o",
                     "PreferredAuthentications=publickey",
                     "-o",
-                    "PubkeyAcceptedAlgorithms=ssh-ed25519,ecdsa-sha2-nistp256",
+                    "PubkeyAcceptedAlgorithms=ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ssh-ed25519,ecdsa-sha2-nistp256",
                 ]
             )
         if self.hardware_key_ssh:
@@ -1303,33 +1342,101 @@ class UpdateRunner:
                 sys.exit(proc.returncode)
             return out_bytes.decode("utf-8").strip().splitlines()[-1]
 
-        # Non-TTY: filter Nix evaluation warnings from stderr.
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        assert proc.stderr is not None
-
-        def _filter_err() -> None:
-            skip = False
-            assert proc.stderr is not None
-            for line in proc.stderr:
-                if line.startswith("evaluation warning:"):
-                    skip = True
-                    continue
-                if skip and line[:1].isspace():
-                    continue
-                skip = False
-                sys.stderr.write(line)
+        # Non-TTY quiet mode: buffer stderr and surface it only on failure.
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+        if res.returncode != 0:
+            if res.stderr:
+                sys.stderr.write(res.stderr)
                 sys.stderr.flush()
-
-        t = threading.Thread(target=_filter_err, daemon=True)
-        t.start()
-        assert proc.stdout is not None
-        out = proc.stdout.read()
-        proc.wait()
-        t.join(timeout=5)
-        if proc.returncode != 0:
-            sys.exit(proc.returncode)
-        lines = [ln for ln in out.strip().splitlines() if ln.strip()]
+            sys.exit(res.returncode)
+        lines = [ln for ln in res.stdout.strip().splitlines() if ln.strip()]
         return lines[-1] if lines else ""
+
+    def _run_nix_checked(self, cmd: Sequence[str], *, env: dict[str, str] | None = None) -> str:
+        """Run a Nix command quietly by default, surfacing full stderr on failure."""
+        if self.cfg.verbose:
+            return subprocess.check_output(cmd, text=True, env=env)
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            check=False,
+        )
+        if res.returncode != 0:
+            if res.stderr:
+                sys.stderr.write(res.stderr)
+                sys.stderr.flush()
+            raise subprocess.CalledProcessError(res.returncode, list(cmd), res.stdout, res.stderr)
+        return res.stdout
+
+    def _pin_remote_gcroot(self, host: str, target: str, ssh_opts: Sequence[str], path: str) -> None:
+        """Pin a freshly copied closure in a private 0700 dir against concurrent nh-clean GC."""
+        remote_script = (
+            'd=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/ks-update-root.XXXXXX") || exit 1; '
+            'chmod 700 "$d"; '
+            'if nix build --offline --no-substitute --out-link "$d/root" "$1" >/dev/null 2>&1; '
+            'then printf "%s\\n" "$d"; else rm -rf -- "$d"; exit 1; fi'
+        )
+        remote_cmd = f"sh -c {shlex.quote(remote_script)} _ {shlex.quote(path)}"
+        try:
+            res = subprocess.run(
+                [
+                    "ssh",
+                    "-o",
+                    "ConnectTimeout=5",
+                    "-o",
+                    "BatchMode=yes",
+                    *ssh_opts,
+                    target,
+                    remote_cmd,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return
+        if res.returncode == 0:
+            pinned_dir = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else ""
+            if re.fullmatch(r"(/run/user/[0-9]+|/tmp)/ks-update-root\.[A-Za-z0-9._-]+", pinned_dir):
+                self._remote_gcroots.append((host, pinned_dir))
+
+    def _should_capture_heartbeat(self) -> bool:
+        cfg = self.cfg
+        if os.environ.get("KS_SKIP_HEARTBEAT") == "1":
+            return False
+        if (
+            cfg.dry_run
+            or cfg.preview
+            or cfg.check_auth
+            or cfg.prepare_only
+            or cfg.remote_signature
+            or cfg.mode == "build"
+        ):
+            return False
+        return True
+
+    def _capture_fleet_heartbeats(self) -> dict[str, heartbeat.HostHeartbeat]:
+        inventory = self._host_inventory()
+        entries: list[dict[str, Any]] = []
+        for h in self.hosts:
+            region = (inventory.get(h) or {}).get("region")
+            entry: dict[str, Any] = {
+                "host": h,
+                "region": region,
+                "mode": self.modes.get(h, self.cfg.mode),
+            }
+            if h != self.local_host:
+                target, ssh_opts = self._ssh_setup(h)
+                entry["target"] = target
+                entry["ssh_opts"] = ssh_opts
+            entries.append(entry)
+        return heartbeat.capture_fleet(entries, local_host=self.local_host)
 
     def _evaluate_changed_fleet(self, changed_os: Sequence[str]) -> dict[str, str]:
         if not changed_os:
@@ -1350,7 +1457,7 @@ class UpdateRunner:
             drv = self._evaluated_drvs.get(h)
             if not drv:
                 print(f"{h}: evaluating OS closure...", file=sys.stderr, flush=True)
-                drv = subprocess.check_output(
+                drv = self._run_nix_checked(
                     [
                         *path_info_cmd,
                         "--derivation",
@@ -1358,12 +1465,9 @@ class UpdateRunner:
                         *self._nix_args,
                         f"{self.repo_root}#nixosConfigurations.{h}.config.system.build.toplevel",
                     ],
-                    text=True,
                 ).strip()
-                subprocess.run(
+                self._run_nix_checked(
                     ["nix", "build", "--out-link", str(self._build_dir / f"{h}.drv"), drv],
-                    stdout=subprocess.DEVNULL,
-                    check=True,
                 )
                 self._evaluated_drvs[h] = drv
             out_path = subprocess.check_output(
@@ -1398,7 +1502,7 @@ class UpdateRunner:
                     if cache_build_path is not None
                     else ["nix", "path-info"]
                 )
-                drv = subprocess.check_output(
+                drv = self._run_nix_checked(
                     [
                         *path_info_cmd,
                         "--derivation",
@@ -1406,12 +1510,9 @@ class UpdateRunner:
                         *self._nix_args,
                         f"{self.repo_root}#nixosConfigurations.{h}.config.system.build.toplevel",
                     ],
-                    text=True,
                 ).strip()
-                subprocess.run(
+                self._run_nix_checked(
                     ["nix", "build", "--out-link", str(self._build_dir / f"{h}.drv"), drv],
-                    stdout=subprocess.DEVNULL,
-                    check=True,
                 )
             out_path = subprocess.check_output(
                 ["nix-store", "--query", "--outputs", drv],
@@ -1432,7 +1533,7 @@ class UpdateRunner:
 
         print(f"Building {len(pending)} changed fleet closures...", file=sys.stderr, flush=True)
         build_cmd = [str(cache_build_path)] if cache_build_path is not None else ["nix", "build"]
-        raw_results = subprocess.check_output(
+        raw_results = self._run_nix_checked(
             [
                 *build_cmd,
                 "--json",
@@ -1441,7 +1542,6 @@ class UpdateRunner:
                 *self._nix_args,
                 *drvs,
             ],
-            text=True,
         )
         items = json.loads(raw_results)
         for h in pending:
@@ -1713,11 +1813,15 @@ class UpdateRunner:
                 raise operator_plan.OperatorPlanError("ks: invalid JSON from fleet operator") from exc
 
         def _sign_plan(identity: str, plan_obj: Any) -> dict[str, Any]:
+            sign_env = dict(os.environ)
+            if not self.cfg.verbose:
+                sign_env["KS_QUIET"] = "1"
             res = subprocess.run(
                 [self.operator_client, "sign", identity],
                 input=json.dumps(plan_obj, separators=(",", ":")),
                 stdout=subprocess.PIPE,
                 text=True,
+                env=sign_env,
                 check=False,
             )
             if res.returncode != 0:
@@ -1736,11 +1840,11 @@ class UpdateRunner:
             target, ssh_opts = self._ssh_setup(host)
             copy_opts = ["--offline", "--option", "substitute", "false"] if offline else []
             env = {**os.environ, "NIX_SSHOPTS": shlex.join(ssh_opts)}
-            subprocess.run(
+            self._run_nix_checked(
                 ["nix", "copy", *copy_opts, "--no-check-sigs", "--to", f"ssh-ng://{target}", path],
                 env=env,
-                check=True,
             )
+            self._pin_remote_gcroot(host, target, ssh_opts, path)
 
         def _on_applied(host: str, target: operator_plan.HostTarget, closure: str | None) -> None:
             self.integration.on_signed_applied(
@@ -1789,6 +1893,7 @@ class UpdateRunner:
             service_host=service_host,
             package_services=self.integration.package_services if service_host else None,
             on_applied=_on_applied,
+            verbose=self.cfg.verbose,
         )
         try:
             return operator_plan.operator_update(ctx)
@@ -1864,7 +1969,7 @@ class UpdateRunner:
         systemd_run = shutil.which("systemd-run")
         if systemd_run:
             journalctl = shutil.which("journalctl")
-            if sys.stderr.isatty() and journalctl:
+            if self.cfg.verbose and sys.stderr.isatty() and journalctl:
                 self._journal_proc = subprocess.Popen(
                     [
                         journalctl,
@@ -1880,7 +1985,7 @@ class UpdateRunner:
                     stdout=sys.stderr,
                     stderr=subprocess.DEVNULL,
                 )
-            else:
+            elif self.cfg.verbose:
                 print(
                     "Activation log: journalctl -u ks-dev-activation.service -f",
                     file=sys.stderr,
@@ -1909,25 +2014,32 @@ class UpdateRunner:
                     "--store-path",
                     closure,
                 ],
+                stdout=None if self.cfg.verbose else subprocess.DEVNULL,
+                stderr=None if self.cfg.verbose else subprocess.PIPE,
+                text=True,
                 check=False,
             )
             self._stop_journal_follower()
-            if res.returncode != 0 and journalctl:
-                subprocess.run(
-                    [
-                        journalctl,
-                        "-u",
-                        "ks-dev-activation.service",
-                        "-n",
-                        "40",
-                        "--no-pager",
-                        "-o",
-                        "cat",
-                    ],
-                    stdout=sys.stderr,
-                    stderr=subprocess.DEVNULL,
-                    check=False,
-                )
+            if res.returncode != 0:
+                if not self.cfg.verbose and res.stderr:
+                    sys.stderr.write(res.stderr)
+                    sys.stderr.flush()
+                if journalctl:
+                    subprocess.run(
+                        [
+                            journalctl,
+                            "-u",
+                            "ks-dev-activation.service",
+                            "-n",
+                            "80",
+                            "--no-pager",
+                            "-o",
+                            "cat",
+                        ],
+                        stdout=sys.stderr,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
         else:
             res = subprocess.run(
                 [*sudo_cmd, rebuild_bin, mode, "--no-reexec", "--store-path", closure],
@@ -1940,16 +2052,16 @@ class UpdateRunner:
             sys.exit(res.returncode)
 
     def _activate_remote(self, host: str, closure: str, mode: str) -> None:
-        stream_logs = "1" if sys.stderr.isatty() else "0"
+        stream_logs = "1" if (self.cfg.verbose and sys.stderr.isatty()) else "0"
         target, ssh_opts = self._ssh_setup(host)
         inherited = "" if self.hardware_key_ssh else os.environ.get("NIX_SSHOPTS", "")
         copy_env = {**os.environ, "NIX_SSHOPTS": f"{shlex.join(ssh_opts)} {inherited}".strip()}
         print(f"{host}: copying closure to {target}...", file=sys.stderr, flush=True)
-        subprocess.run(
+        self._run_nix_checked(
             ["nix", "copy", "--no-check-sigs", "--to", f"ssh-ng://{target}", closure],
             env=copy_env,
-            check=True,
         )
+        self._pin_remote_gcroot(host, target, ssh_opts, closure)
 
         self.integration.pre_remote_activate(self.repo_root, host, target, ssh_opts)
 
@@ -2040,8 +2152,20 @@ class UpdateRunner:
 
         self._wait_for_ci_if_needed()
 
+        before_heartbeats: dict[str, heartbeat.HostHeartbeat] | None = None
         if self.signed_plan:
-            return self._run_signed_plan()
+            if self._should_capture_heartbeat():
+                before_heartbeats = self._capture_fleet_heartbeats()
+            rc = self._run_signed_plan()
+            if rc == 0 and before_heartbeats is not None:
+                after_heartbeats = self._capture_fleet_heartbeats()
+                table = heartbeat.render_heartbeat_delta(
+                    before_heartbeats, after_heartbeats, host_order=self.hosts
+                )
+                if table:
+                    sys.stdout.write(table)
+                    sys.stdout.flush()
+            return rc
 
         if not cfg.dry_run:
             self._acquire_sudo()
@@ -2053,6 +2177,8 @@ class UpdateRunner:
                             return 1
                     print(f"{host}: sudo verified", flush=True)
                 return 0
+            if self._should_capture_heartbeat():
+                before_heartbeats = self._capture_fleet_heartbeats()
             if self.fleet and not cfg.extra_args:
                 self._build_changed_fleet()
 
@@ -2134,6 +2260,14 @@ class UpdateRunner:
             force=cfg.force,
             os_only=cfg.os_only,
         )
+        if before_heartbeats is not None:
+            after_heartbeats = self._capture_fleet_heartbeats()
+            table = heartbeat.render_heartbeat_delta(
+                before_heartbeats, after_heartbeats, host_order=self.hosts
+            )
+            if table:
+                sys.stdout.write(table)
+                sys.stdout.flush()
         return 0
 
 

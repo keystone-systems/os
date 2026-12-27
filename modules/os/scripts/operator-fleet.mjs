@@ -13,6 +13,7 @@ import {
   rmSync,
   readFileSync,
   realpathSync,
+  symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -321,8 +322,43 @@ export function verify(message, signature, signers, state, domain = namespace) {
   throw new Error("unsupported signer key type");
 }
 
-export function consume(state) {
+const DEFAULT_GCROOT_PATH = "/nix/var/nix/gcroots/ks-operator-fleet-candidate";
+
+export function pinCandidateClosure(
+  closurePath,
+  gcrootPath = process.env.KS_OPERATOR_GCROOT || DEFAULT_GCROOT_PATH,
+) {
+  if (!closurePath || !gcrootPath) return false;
+  const tmp = `${gcrootPath}.tmp.${process.pid}`;
+  try {
+    rmSync(tmp, { force: true });
+    symlinkSync(closurePath, tmp);
+    renameSync(tmp, gcrootPath);
+    return true;
+  } catch {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      // Ignore cleanup errors on unwritable gcroot directories.
+    }
+    return false;
+  }
+}
+
+export function unpinCandidateClosure(
+  gcrootPath = process.env.KS_OPERATOR_GCROOT || DEFAULT_GCROOT_PATH,
+) {
+  if (!gcrootPath) return;
+  try {
+    unlinkSync(gcrootPath);
+  } catch {
+    // Ignore ENOENT or unwritable gcroot dir in non-root test runs.
+  }
+}
+
+export function consume(state, { preserveGcroot = false } = {}) {
   unlinkSync(state + "/pending");
+  if (!preserveGcroot) unpinCandidateClosure();
   const fd = openSync(state, "r");
   try {
     fsyncSync(fd);
@@ -468,6 +504,7 @@ export function handler(request, policy, state, signers) {
     fields(request, "op");
     if (request.op === "cancel") {
       if (existsSync(pending)) consume(state);
+      else unpinCandidateClosure();
       return { cancelled: policy.name };
     }
     const result = {
@@ -482,6 +519,7 @@ export function handler(request, policy, state, signers) {
       deferred: Boolean(policy.allowDeferredBuild),
     };
     if (request.op !== "status") {
+      unpinCandidateClosure();
       const challenge = {
         state: "pending",
         purpose: request.op,
@@ -586,6 +624,9 @@ export function handler(request, policy, state, signers) {
       });
       return { verified: t.name, role, pendingBuild: true };
     }
+    // Pin the verified candidate closure against concurrent nh-clean / nix GC
+    // between verify and apply.
+    if (t.closure !== null) pinCandidateClosure(t.closure);
     // Recheck pending challenge freshness after expensive verification.
     checkTarget(plan, policy, status(), JSON.parse(read(pending)), clock());
     return { verified: t.name, role };
@@ -593,7 +634,8 @@ export function handler(request, policy, state, signers) {
   // Final recheck immediately before consuming the single transaction record.
   const finalTx = JSON.parse(read(pending));
   assert.equal(finalTx.state ?? "pending", txState);
-  consume(state);
+  if (t.closure !== null) pinCandidateClosure(t.closure);
+  consume(state, { preserveGcroot: t.closure !== null });
   console.error(
     "operator approval",
     role,
@@ -608,53 +650,57 @@ export function handler(request, policy, state, signers) {
   );
   // Keep activation and its postconditions alive if the socket unit disappears.
   // Share the existing worker unit name so the two paths cannot run concurrently.
-  if (input) {
-    // Unit I/O must survive removal of the socket during a live switch.
-    const payload = state + "/services-" + t.nonce;
-    writeFileSync(payload, input, { mode: 0o600, flag: "wx" });
-    try {
+  try {
+    if (input) {
+      // Unit I/O must survive removal of the socket during a live switch.
+      const payload = state + "/services-" + t.nonce;
+      writeFileSync(payload, input, { mode: 0o600, flag: "wx" });
+      try {
+        run(
+          "systemd-run",
+          [
+            "--unit=ks-fleet-activate",
+            "--collect",
+            "--wait",
+            "--property=StandardInput=file:" + payload,
+            "--service-type=exec",
+            "--setenv=PATH=/run/current-system/sw/bin",
+            process.execPath,
+            process.argv[1],
+            "service-worker",
+            JSON.stringify(t),
+            policy.serviceHandler,
+            String(plan.expires),
+            state,
+          ],
+          { timeout: 0 },
+        );
+      } finally {
+        rmSync(payload, { force: true });
+      }
+    } else
       run(
         "systemd-run",
         [
           "--unit=ks-fleet-activate",
           "--collect",
           "--wait",
-          "--property=StandardInput=file:" + payload,
           "--service-type=exec",
           "--setenv=PATH=/run/current-system/sw/bin",
           process.execPath,
-          process.argv[1],
-          "service-worker",
-          JSON.stringify(t),
-          policy.serviceHandler,
-          String(plan.expires),
-          state,
+          fileURLToPath(new URL("./fleet-activate.mjs", import.meta.url)),
+          "--worker",
+          t.mode,
+          t.closure,
+          t.current,
+          t.staged,
+          String(plan.expires - 1),
         ],
         { timeout: 0 },
       );
-    } finally {
-      rmSync(payload, { force: true });
-    }
-  } else
-    run(
-      "systemd-run",
-      [
-        "--unit=ks-fleet-activate",
-        "--collect",
-        "--wait",
-        "--service-type=exec",
-        "--setenv=PATH=/run/current-system/sw/bin",
-        process.execPath,
-        fileURLToPath(new URL("./fleet-activate.mjs", import.meta.url)),
-        "--worker",
-        t.mode,
-        t.closure,
-        t.current,
-        t.staged,
-        String(plan.expires - 1),
-      ],
-      { timeout: 0 },
-    );
+  } finally {
+    unpinCandidateClosure();
+  }
   return {
     ...status(),
     booted: realpathSync("/run/booted-system"),
@@ -680,12 +726,20 @@ if (
       const input = read(0);
       const policy = JSON.parse(read(config));
       assert(
-        Buffer.byteLength(input) <= (policy.serviceHandler ? 8388608 : 65536),
+        Buffer.byteLength(input) <= (policy.serviceHandler ? 16777216 : 65536),
       );
       const result = handler(JSON.parse(input), policy, state, signers);
       console.log(JSON.stringify(result));
     } catch (error) {
-      console.error("operator request rejected", error.code ?? error.name);
+      const detail =
+        typeof error?.message === "string"
+          ? error.message.split("\n")[0].slice(0, 160)
+          : "";
+      console.error(
+        "operator request rejected",
+        error.code ?? error.name,
+        detail,
+      );
       process.exitCode = 1;
     }
   } else if (op === "request") {
@@ -705,7 +759,24 @@ if (
     const plan = JSON.parse(read(0));
     validate(plan, JSON.parse(read(config)).fleet, clock());
     const message = JSON.stringify(plan, null, 2) + "\n";
-    process.stderr.write(message);
+    if (process.env.KS_QUIET === "1") {
+      const ttl = plan.expires - plan.issued;
+      const modeTag = isDeferredPlan(plan) ? "deferred approve-before-build" : "direct";
+      const summaryLines = [
+        `Plan: ${plan.fleet} @ ${plan.revision.slice(0, 12)} (${plan.protocol}, ${modeTag}, TTL ${ttl}s)`,
+      ];
+      for (const t of plan.targets) {
+        const parts = [`  - ${t.name} (${t.mode})`];
+        if (t.closure) parts.push(`os=${t.closure.slice(11, 19)}`);
+        if (t.digest === null && t.closure !== null) parts.push("digest=deferred");
+        if (t.nextEnrollment) parts.push(`nextEnrollment=${t.nextEnrollment}`);
+        if (t.services) parts.push(`services=${t.services.components.join(",")}`);
+        summaryLines.push(parts.join(" "));
+      }
+      process.stderr.write(summaryLines.join("\n") + "\n");
+    } else {
+      process.stderr.write(message);
+    }
     const tty = openSync("/dev/tty", "r");
     const dir = mkdtempSync("/tmp/ks-operator-sign-");
     try {

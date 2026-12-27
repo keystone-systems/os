@@ -247,7 +247,7 @@ in
         }:/run/current-system/sw/bin
         tmp=$(mktemp ${state}/input.XXXXXXXX)
         trap 'rm -f "$tmp"' EXIT
-        timeout 30 head -c ${if cfg.serviceHandler == null then "65537" else "8388609"} > "$tmp"
+        timeout 30 head -c ${if cfg.serviceHandler == null then "65537" else "16777217"} > "$tmp"
         ${pkgs.util-linux}/bin/flock -n ${state}/lock ${pkgs.nodejs}/bin/node ${script} serve ${policy} ${state} ${signers} < "$tmp"
       '';
     };
