@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import {
   checkTarget,
   checkEnrollment,
+  parseSshSig,
   verify,
+  verifyAttestation,
   verifyDetached,
   requirePresence,
   consume,
@@ -72,9 +74,81 @@ test("reject changed state, wrong identity, stale and mismatched challenge", () 
     );
 });
 test("exact schema, lifetime, OS-only scope, unique names and host-specific closures", () => {
+  // Deferred (approve-before-build) plans bind the concrete evaluated closure
+  // store path, require an attestor key, and allow up to 7200s TTL.
+  validate(
+    {
+      ...plan,
+      expires: 8200,
+      attestor: "ssh-ed25519 AAAA",
+      targets: [{ ...server, digest: null }],
+    },
+    plan.fleet,
+    1001,
+  );
+  // Placeholder / unbound closure paths must be rejected (fail closed).
+  assert.throws(() =>
+    validate(
+      {
+        ...plan,
+        expires: 8200,
+        attestor: "ssh-ed25519 AAAA",
+        targets: [{ ...server, closure: "deferred", digest: null }],
+      },
+      plan.fleet,
+      1001,
+    ),
+  );
+  // Deferred plan without attestor must fail closed at validate().
+  assert.throws(
+    () =>
+      validate(
+        {
+          ...plan,
+          expires: 8200,
+          targets: [{ ...server, digest: null }],
+        },
+        plan.fleet,
+        1001,
+      ),
+    /attestor/,
+  );
+  // Conventional (non-deferred) plans remain capped at 600s TTL.
+  assert.throws(() => validate({ ...plan, expires: 1601 }, plan.fleet, 1001));
+  // Probes remain capped at 600s and require a digest.
+  assert.throws(() =>
+    validate({ ...plan, protocol: probe, expires: 1601 }, plan.fleet, 1001),
+  );
+  assert.throws(() =>
+    validate(
+      { ...plan, protocol: probe, targets: [{ ...server, digest: null }] },
+      plan.fleet,
+      1001,
+    ),
+  );
+  // Valid optional attestor + nextEnrollment fields pass; malformed ones fail.
+  validate(
+    {
+      ...plan,
+      attestor: "ssh-ed25519 AAAA",
+      targets: [{ ...server, nextEnrollment: "b".repeat(64) }],
+    },
+    plan.fleet,
+    1001,
+  );
+  assert.throws(() =>
+    validate({ ...plan, attestor: "ssh-rsa AAAA" }, plan.fleet, 1001),
+  );
+  assert.throws(() =>
+    validate(
+      { ...plan, targets: [{ ...server, nextEnrollment: "bad" }] },
+      plan.fleet,
+      1001,
+    ),
+  );
   for (const patch of [
     { issued: 1100 },
-    { expires: 1601 },
+    { expires: 8201 },
     { expires: 1001 },
     { services: [] },
     { targets: [] },
@@ -96,22 +170,268 @@ test("real detached signature binds both entries and namespace, consumption is e
   const sign = (n) =>
     execFileSync("ssh-keygen", ["-q", "-Y", "sign", "-f", key, "-n", n], {
       input: message,
+      encoding: "utf8",
     });
   const sig = sign(namespace);
-  // Software key allowed only in this test fixture. Production Nix accepts SK keys only.
-  writeFileSync(file, "operator " + pub);
-  assert.throws(() => verify(message, sig, file, dir), /evidence missing/);
-  verifyDetached(message, sig, file, dir);
-  verifyDetached(message, sign(probe), file, dir, probe);
-  assert.throws(() => verifyDetached(message, sig, file, dir, probe));
-  assert.throws(() => verifyDetached(message, sign(probe), file, dir));
+  // An ed25519 key listed only as owner is rejected by verify() (ed25519 is sudo-only).
+  writeFileSync(file, "owner " + pub);
+  assert.throws(() => verify(message, sig, file, dir));
+  // Enrolled as sudo, verify() authenticates it cleanly with role "sudo".
+  writeFileSync(file, "sudo " + pub);
+  assert.deepEqual(verify(message, sig, file, dir), {
+    role: "sudo",
+    keyType: "ssh-ed25519",
+  });
+  verifyDetached(message, sig, file, dir, namespace, "sudo");
+  verifyDetached(message, sign(probe), file, dir, probe, "sudo");
+  assert.throws(() => verifyDetached(message, sig, file, dir, probe, "sudo"));
   assert.throws(() =>
-    verifyDetached(message.replace("client", "other"), sig, file, dir),
+    verifyDetached(message, sign(probe), file, dir, namespace, "sudo"),
   );
-  assert.throws(() => verifyDetached(message, sign("other"), file, dir));
+  assert.throws(() =>
+    verifyDetached(
+      message.replace("client", "other"),
+      sig,
+      file,
+      dir,
+      namespace,
+      "sudo",
+    ),
+  );
+  assert.throws(() =>
+    verifyDetached(message, sign("other"), file, dir, namespace, "sudo"),
+  );
   writeFileSync(dir + "/pending", "{}");
   consume(dir);
   assert.throws(() => consume(dir));
+});
+
+test("owner P-256 key and owner-certified device/sudo certificates verify strictly by role", (t) => {
+  const dir = mkdtempSync(tmpdir() + "/operator-cert-test-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ownerKey = dir + "/owner";
+  const deviceKey = dir + "/device";
+  const sudoKey = dir + "/sudo";
+  const rogueKey = dir + "/rogue";
+  const signers = dir + "/signers";
+
+  execFileSync("ssh-keygen", [
+    "-q",
+    "-t",
+    "ecdsa",
+    "-b",
+    "256",
+    "-N",
+    "",
+    "-f",
+    ownerKey,
+  ]);
+  execFileSync("ssh-keygen", [
+    "-q",
+    "-t",
+    "ecdsa",
+    "-b",
+    "256",
+    "-N",
+    "",
+    "-f",
+    deviceKey,
+  ]);
+  execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", sudoKey]);
+  execFileSync("ssh-keygen", [
+    "-q",
+    "-t",
+    "ecdsa",
+    "-b",
+    "256",
+    "-N",
+    "",
+    "-f",
+    rogueKey,
+  ]);
+
+  // Owner certifies device (principal=device) and hub (principal=sudo).
+  execFileSync("ssh-keygen", [
+    "-q",
+    "-s",
+    ownerKey,
+    "-I",
+    "gavlick-iphone",
+    "-n",
+    "device",
+    "-V",
+    "-1m:+1h",
+    deviceKey + ".pub",
+  ]);
+  execFileSync("ssh-keygen", [
+    "-q",
+    "-s",
+    ownerKey,
+    "-I",
+    "ocean-sudo",
+    "-n",
+    "sudo",
+    "-V",
+    "-1m:+1h",
+    sudoKey + ".pub",
+  ]);
+  // A cert claiming principal=owner must be rejected by verify().
+  execFileSync("ssh-keygen", [
+    "-q",
+    "-s",
+    ownerKey,
+    "-I",
+    "bad-owner-cert",
+    "-n",
+    "owner",
+    "-V",
+    "-1m:+1h",
+    rogueKey + ".pub",
+  ]);
+
+  const ownerPub = readFileSync(ownerKey + ".pub", "utf8").trim();
+  const ns = `${namespace},${probe},${update}`;
+  writeFileSync(
+    signers,
+    [
+      `owner namespaces="${ns}" ${ownerPub}`,
+      `device,sudo cert-authority,namespaces="${ns}" ${ownerPub}`,
+    ].join("\n") + "\n",
+  );
+
+  const message = JSON.stringify(plan, null, 2) + "\n";
+  const signWith = (k) =>
+    execFileSync(
+      "ssh-keygen",
+      ["-q", "-Y", "sign", "-f", k, "-n", namespace],
+      { input: message, encoding: "utf8" },
+    );
+
+  // Direct P-256 owner key (Apple Secure Enclave owner).
+  const ownerSig = signWith(ownerKey);
+  assert.deepEqual(verify(message, ownerSig, signers, dir), {
+    role: "owner",
+    keyType: "ecdsa-sha2-nistp256",
+  });
+
+  // Certified device key (Gavlick MacBook / secondary iPhone).
+  const deviceSig = signWith(deviceKey + "-cert.pub");
+  assert.deepEqual(parseSshSig(deviceSig).principals, ["device"]);
+  assert.deepEqual(verify(message, deviceSig, signers, dir), {
+    role: "device",
+    keyType: "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+  });
+
+  // Certified sudo host key (ocean / workstation).
+  const sudoSig = signWith(sudoKey + "-cert.pub");
+  assert.deepEqual(parseSshSig(sudoSig).principals, ["sudo"]);
+  assert.deepEqual(verify(message, sudoSig, signers, dir), {
+    role: "sudo",
+    keyType: "ssh-ed25519-cert-v01@openssh.com",
+  });
+
+  // Cert claiming owner principal must fail closed.
+  const rogueSig = signWith(rogueKey + "-cert.pub");
+  assert.throws(
+    () => verify(message, rogueSig, signers, dir),
+    /one valid role/,
+  );
+
+  // Multi-principal cert (device,extra) must be rejected by principals.length === 1.
+  const multiKey = dir + "/multi";
+  execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", multiKey]);
+  execFileSync("ssh-keygen", [
+    "-q",
+    "-s",
+    ownerKey,
+    "-I",
+    "multi-principal",
+    "-n",
+    "device,extra",
+    "-V",
+    "-1m:+1h",
+    multiKey + ".pub",
+  ]);
+  const multiSig = signWith(multiKey + "-cert.pub");
+  assert.throws(
+    () => verify(message, multiSig, signers, dir),
+    /exactly one principal/,
+  );
+
+  // Uncertified raw device key must fail closed.
+  const rawDeviceSig = signWith(deviceKey);
+  assert.throws(() => verify(message, rawDeviceSig, signers, dir));
+
+  // Split-CA isolation: a sudo-only CA must reject device certs and vice versa.
+  const sudoOnlySigners = dir + "/sudo-only-signers";
+  writeFileSync(
+    sudoOnlySigners,
+    `sudo cert-authority,namespaces="${ns}" ${ownerPub}\n`,
+  );
+  assert.deepEqual(verify(message, sudoSig, sudoOnlySigners, dir), {
+    role: "sudo",
+    keyType: "ssh-ed25519-cert-v01@openssh.com",
+  });
+  assert.throws(() => verify(message, deviceSig, sudoOnlySigners, dir));
+});
+
+test("deferred attestation binds both approved closure path and realized digest", (t) => {
+  const dir = mkdtempSync(tmpdir() + "/operator-attest-test-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const attKey = dir + "/attestor";
+  execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "", "-f", attKey]);
+  const attPub = readFileSync(attKey + ".pub", "utf8").trim().split(/\s+/).slice(0, 2).join(" ");
+  const deferredPlan = {
+    ...plan,
+    expires: 8200,
+    attestor: attPub,
+    targets: [{ ...server, digest: null }],
+  };
+  const planHash = "c".repeat(64);
+  const expectedDigest = "1".repeat(64);
+  const tamperedDigest = "2".repeat(64);
+  const signAttest = (host, closurePath, dig) =>
+    execFileSync(
+      "ssh-keygen",
+      ["-q", "-Y", "sign", "-f", attKey, "-n", "keystone-operator-attest-v1"],
+      { input: `${planHash}\n${host}\n${closurePath}\n${dig}\n`, encoding: "utf8" },
+    );
+
+  const validAtt = signAttest(server.name, server.closure, expectedDigest);
+  verifyAttestation(
+    deferredPlan,
+    planHash,
+    deferredPlan.targets[0],
+    validAtt,
+    dir,
+    () => expectedDigest,
+  );
+
+  // Same approved closure path realized with different contents (different NAR
+  // digest) must fail closed against the attestation for the expected build.
+  assert.throws(() =>
+    verifyAttestation(
+      deferredPlan,
+      planHash,
+      deferredPlan.targets[0],
+      validAtt,
+      dir,
+      () => tamperedDigest,
+    ),
+  );
+
+  // Attestation signed for a different closure path must also fail closed.
+  const otherPathAtt = signAttest(server.name, server.current, expectedDigest);
+  assert.throws(() =>
+    verifyAttestation(
+      deferredPlan,
+      planHash,
+      deferredPlan.targets[0],
+      otherPathAtt,
+      dir,
+      () => expectedDigest,
+    ),
+  );
 });
 
 test("require authenticated presence and reject missing or ambiguous details", () => {
@@ -167,7 +487,6 @@ test("services have a separate operator domain and exactly one switch target", (
     [serviceTarget, { ...serviceTarget, name: "another" }],
     [{ ...targets[1], services }],
     [{ ...serviceTarget, digest: server.digest }],
-    [{ ...serviceTarget, closure: server.closure }],
     [{ ...serviceTarget, extra: 1 }],
     ...[
       { tree: "" },

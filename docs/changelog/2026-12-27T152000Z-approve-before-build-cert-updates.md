@@ -1,0 +1,8 @@
+# Approve-before-build and unified cert-signed operator updates
+
+## Summary
+- Restored the unified cert-signed operator-fleet roles (`owner`, `device`, `sudo`), role-scoped CAs, TPM2-sealed `ks-operator-fleet sign-sudo`, and opt-in 2-hour closure-bound approve-before-build protocol in `modules/os/operator-fleet.nix` and `modules/os/scripts/operator-fleet.mjs` (#228).
+- Gated deferred approve-before-build behind explicit opt-in `keystone.security.operatorFleet.allowDeferredBuild` (default `false`), included in the host `enrollment` hash so enabling it is an explicit privileged enrollment decision. Default hosts advertise `deferred: false` and fail closed on deferred plans.
+- Opted-in deferred plans bind the exact evaluated Nix output store path (`t.closure`, `digest: null`) plus an ephemeral Ed25519 `attestor` key in the operator-signed plan; `apply` rejects closure overrides and verifies the `attestor` signature over `${planHash}\n${name}\n${closure}\n${actualDigest}\n` plus candidate `operator-fleet.json` metadata/enrollment.
+- Wired `packages/ks/ks_cli/operator_plan.py` and `packages/ks/ks_cli/update.py` to evaluate derivations, approve and `verify` before building or copying whenever targets and the local signer advertise `deferred: true`, and fall back to post-build signing on default/legacy hosts or legacy `--remote-signature` signers.
+- Verified with `operator-fleet` Node tests (17/17, including same-path digest-mismatch negative test), `ks-cli` Python unit tests (41/41), `formatting`, `fleet-signers`, `keystone-update-approve-flow`, `shellcheck`, `vmTests.operator-fleet-boot`, and a host-integration `ncrmro-workstation` system build overriding `keystone` to this branch.

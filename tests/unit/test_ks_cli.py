@@ -351,9 +351,15 @@ class KsOperatorPlanTests(unittest.TestCase):
         fail_on: str | None = None,
         bad_service_receipt: bool = False,
         installed_policies: dict[str, dict[str, Any]] | None = None,
+        deferred_hosts: set[str] | None = None,
+        captured_requests: list[tuple[str, dict[str, Any]]] | None = None,
+        fail_build: bool = False,
+        remote_signer_supports_deferred: bool = False,
+        substitute_built_closure: dict[str, str] | None = None,
     ) -> operator_plan.OperatorContext:
         needed = os_needed if os_needed is not None else {h: True for h in hosts}
         svcs = svc_components or {}
+        deferred_set = deferred_hosts or set()
         targets = {
             h: operator_plan.HostTarget(
                 mode="boot" if h == "client" else "switch",
@@ -367,9 +373,13 @@ class KsOperatorPlanTests(unittest.TestCase):
         def op_req(h: str, payload: Any) -> dict[str, Any]:
             op = payload["op"]
             log.append(f"{op} {h}")
+            if captured_requests is not None:
+                captured_requests.append((h, dict(payload)))
             if f"{op} {h}" == fail_on:
                 raise RuntimeError("injected failure")
             mode = "boot" if h == "client" else "switch"
+            if op == "cancel":
+                return {"cancelled": h}
             if op in ("status", "prepare", "probe"):
                 res: dict[str, Any] = {
                     "name": h,
@@ -382,6 +392,8 @@ class KsOperatorPlanTests(unittest.TestCase):
                     "fleet": "example/fleet",
                     "protocol": "keystone-operator-os-v1",
                 }
+                if h in deferred_set:
+                    res["deferred"] = True
                 if service_host is not None:
                     res["updates"] = operator_plan.PROTOCOL_UPDATE
                     if h == service_host:
@@ -392,6 +404,8 @@ class KsOperatorPlanTests(unittest.TestCase):
             if op == "check":
                 return {"authenticated": h}
             if op == "verify":
+                if h in deferred_set:
+                    return {"verified": h, "pendingBuild": True}
                 return {"verified": h}
             if op == "apply":
                 p = str(self.closures[h]) if targets[h].os_needed else "old"
@@ -407,6 +421,19 @@ class KsOperatorPlanTests(unittest.TestCase):
                 return receipt
             raise AssertionError(op)
 
+        def eval_closures(hs: list[str] | tuple[str, ...]) -> dict[str, str]:
+            log.append(f"eval {','.join(hs)}")
+            return {h: str(self.closures[h]) for h in hs}
+
+        def batch_build(hs: list[str] | tuple[str, ...]) -> dict[str, str]:
+            log.append(f"batch_build {','.join(hs)}")
+            if fail_build:
+                raise RuntimeError("build failed")
+            return {
+                h: (substitute_built_closure or {}).get(h, str(self.closures[h]))
+                for h in hs
+            }
+
         return operator_plan.OperatorContext(
             repo_root=self.repo,
             fleet="example/fleet",
@@ -418,11 +445,13 @@ class KsOperatorPlanTests(unittest.TestCase):
             check_auth=check_auth,
             prepare_only=prepare_only,
             remote_signature=remote_signature,
+            remote_signer_supports_deferred=remote_signer_supports_deferred,
             operator_request=op_req,
             select_operator_key=lambda: (log.append("select_key") or "/home/test/.ssh/id_ed25519_sk_test"),
             sign_plan=lambda _k, p: (log.append("sign") or {"message": json.dumps(p, indent=2) + "\n", "signature": "sig"}),
             digest_closure=lambda _p: "0" * 64,
-            build_changed_fleet=lambda hs: (log.append(f"batch_build {','.join(hs)}") or {h: str(self.closures[h]) for h in hs}),
+            evaluate_closures=eval_closures if deferred_set else None,
+            build_changed_fleet=batch_build,
             build_host=lambda h: (log.append(f"build {h}") or str(self.closures[h])),
             copy_closure=lambda h, _p, off: log.append(f"copy {h} offline={off}"),
             clean_head=lambda _r, _rev, _o: True,
@@ -458,6 +487,150 @@ class KsOperatorPlanTests(unittest.TestCase):
                 "applied client os=True svc=",
             ],
         )
+
+    def test_approve_before_build_signs_and_verifies_before_building(self) -> None:
+        log: list[str] = []
+        captured: list[tuple[str, dict[str, Any]]] = []
+        ctx = self._make_ctx(
+            log,
+            deferred_hosts={"server", "client"},
+            captured_requests=captured,
+        )
+        self.assertEqual(operator_plan.operator_update(ctx), 0)
+        self.assertEqual(
+            log,
+            [
+                "status server",
+                "status client",
+                "eval server,client",
+                "select_key",
+                "prepare server",
+                "prepare client",
+                "sign",
+                "verify server",
+                "verify client",
+                "batch_build server,client",
+                "copy server offline=False",
+                "apply server",
+                "applied server os=True svc=",
+                "apply client",
+                "applied client os=True svc=",
+            ],
+        )
+        verify_reqs = [req for _h, req in captured if req["op"] == "verify"]
+        plan_obj = json.loads(verify_reqs[0]["message"])
+        self.assertEqual(plan_obj["expires"] - plan_obj["issued"], operator_plan.DEFERRED_PLAN_TTL_SECONDS)
+        self.assertTrue(plan_obj["attestor"].startswith("ssh-ed25519 "))
+        for target in plan_obj["targets"]:
+            self.assertEqual(target["closure"], str(self.closures[target["name"]]))
+            self.assertIsNone(target["digest"])
+        for req in verify_reqs:
+            self.assertNotIn("closure", req)
+            self.assertNotIn("attestation", req)
+        apply_reqs = {h: req for h, req in captured if req["op"] == "apply"}
+        for h in ("server", "client"):
+            self.assertNotIn("closure", apply_reqs[h])
+            self.assertTrue(
+                apply_reqs[h]["attestation"].startswith("-----BEGIN SSH SIGNATURE-----")
+            )
+
+    def test_approve_before_build_rejects_substituted_closure_and_cancels(self) -> None:
+        alt_dir = self.repo.parent / "alt-server"
+        (alt_dir / "etc/keystone").mkdir(parents=True)
+        (alt_dir / "etc/keystone/operator-fleet.json").write_text(
+            json.dumps(
+                {
+                    "name": "server",
+                    "mode": "switch",
+                    "fleet": "example/fleet",
+                    "revision": self.revision,
+                    "enrollment": "a" * 64,
+                    "datasets": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        log: list[str] = []
+        ctx = self._make_ctx(
+            log,
+            deferred_hosts={"server", "client"},
+            substitute_built_closure={"server": str(alt_dir)},
+        )
+        with self.assertRaisesRegex(operator_plan.OperatorPlanError, "does not match approved closure"):
+            operator_plan.operator_update(ctx)
+        self.assertIn("cancel server", log)
+        self.assertIn("cancel client", log)
+        self.assertNotIn("apply server", log)
+
+    def test_approve_before_build_cancels_on_build_failure(self) -> None:
+        log: list[str] = []
+        ctx = self._make_ctx(
+            log,
+            deferred_hosts={"server", "client"},
+            fail_build=True,
+        )
+        with self.assertRaisesRegex(RuntimeError, "build failed"):
+            operator_plan.operator_update(ctx)
+        self.assertIn("verify server", log)
+        self.assertIn("verify client", log)
+        self.assertIn("cancel server", log)
+        self.assertIn("cancel client", log)
+        self.assertNotIn("apply server", log)
+        self.assertNotIn("apply client", log)
+
+    def test_mixed_deferred_fleet_falls_back_to_post_build_signing(self) -> None:
+        log: list[str] = []
+        ctx = self._make_ctx(log, deferred_hosts={"server"})
+        self.assertEqual(operator_plan.operator_update(ctx), 0)
+        self.assertLess(log.index("batch_build server,client"), log.index("sign"))
+
+    def test_remote_signature_defaults_to_legacy_plan_unless_opted_in(self) -> None:
+        sig = "-----BEGIN SSH SIGNATURE-----\nREMOTE\n-----END SSH SIGNATURE-----\n"
+        for opt_in in (False, True):
+            log: list[str] = []
+            plan_r, plan_w = os.pipe()
+            sig_r, sig_w = os.pipe()
+            try:
+                ctx = self._make_ctx(
+                    log,
+                    remote_signature=True,
+                    deferred_hosts={"server", "client"},
+                    remote_signer_supports_deferred=opt_in,
+                )
+                ctx.remote_plan_fd = plan_w
+                ctx.remote_sig_fd = sig_r
+                os.write(sig_w, (json.dumps(sig) + "\n").encode("utf-8"))
+                os.close(sig_w)
+                sig_w = -1
+                self.assertEqual(operator_plan.operator_update(ctx), 0)
+                os.close(plan_w)
+                plan_w = -1
+                sent_plan = json.loads(os.read(plan_r, 65536).decode("utf-8"))
+                if opt_in:
+                    self.assertEqual(
+                        sent_plan["expires"] - sent_plan["issued"],
+                        operator_plan.DEFERRED_PLAN_TTL_SECONDS,
+                    )
+                    self.assertIn("attestor", sent_plan)
+                    self.assertEqual(
+                        sent_plan["targets"][0]["closure"],
+                        str(self.closures["server"]),
+                    )
+                    self.assertIsNone(sent_plan["targets"][0]["digest"])
+                    self.assertLess(log.index("verify server"), log.index("batch_build server,client"))
+                else:
+                    self.assertEqual(
+                        sent_plan["expires"] - sent_plan["issued"],
+                        operator_plan.PLAN_TTL_SECONDS,
+                    )
+                    self.assertNotIn("attestor", sent_plan)
+                    self.assertEqual(sent_plan["targets"][0]["closure"], str(self.closures["server"]))
+                    self.assertEqual(sent_plan["targets"][0]["digest"], "0" * 64)
+                    self.assertLess(log.index("batch_build server,client"), log.index("verify server"))
+            finally:
+                for fd in (plan_r, plan_w, sig_r, sig_w):
+                    if fd >= 0:
+                        os.close(fd)
 
     def test_up_to_date_fleet_never_selects_key(self) -> None:
         log: list[str] = []

@@ -1331,42 +1331,106 @@ class UpdateRunner:
         lines = [ln for ln in out.strip().splitlines() if ln.strip()]
         return lines[-1] if lines else ""
 
+    def _evaluate_changed_fleet(self, changed_os: Sequence[str]) -> dict[str, str]:
+        if not changed_os:
+            return {}
+        if self._build_dir is None:
+            self._build_dir = Path(tempfile.mkdtemp(prefix="ks-build."))
+        cache_build = getattr(self.integration, "cache_build", None)
+        cache_build_path = cache_build(self.repo_root) if cache_build else None
+        path_info_cmd = (
+            [str(cache_build_path), "path-info"]
+            if cache_build_path is not None
+            else ["nix", "path-info"]
+        )
+        if not hasattr(self, "_evaluated_drvs"):
+            self._evaluated_drvs: dict[str, str] = {}
+        outputs: dict[str, str] = {}
+        for h in changed_os:
+            drv = self._evaluated_drvs.get(h)
+            if not drv:
+                print(f"{h}: evaluating OS closure...", file=sys.stderr, flush=True)
+                drv = subprocess.check_output(
+                    [
+                        *path_info_cmd,
+                        "--derivation",
+                        "--no-update-lock-file",
+                        *self._nix_args,
+                        f"{self.repo_root}#nixosConfigurations.{h}.config.system.build.toplevel",
+                    ],
+                    text=True,
+                ).strip()
+                subprocess.run(
+                    ["nix", "build", "--out-link", str(self._build_dir / f"{h}.drv"), drv],
+                    stdout=subprocess.DEVNULL,
+                    check=True,
+                )
+                self._evaluated_drvs[h] = drv
+            out_path = subprocess.check_output(
+                ["nix-store", "--query", "--outputs", drv],
+                text=True,
+            ).strip()
+            if not out_path.startswith("/nix/store/"):
+                raise RuntimeError(f"ks: invalid evaluated closure path for {h}: {out_path}")
+            outputs[h] = out_path
+        return outputs
+
     def _build_changed_fleet(self, changed_os: Sequence[str] | None = None) -> dict[str, str]:
         if changed_os is None:
             changed_os = [h for h in self.hosts if self.plans[h].os_needed]
-        if len(changed_os) <= 1:
+        if len(changed_os) <= 1 and not getattr(self, "_evaluated_drvs", None):
             return {}
-        self._build_dir = Path(tempfile.mkdtemp(prefix="ks-build."))
+        if self._build_dir is None:
+            self._build_dir = Path(tempfile.mkdtemp(prefix="ks-build."))
         cache_build = getattr(self.integration, "cache_build", None)
         cache_build_path = cache_build(self.repo_root) if cache_build else None
+        evaluated_drvs: dict[str, str] = getattr(self, "_evaluated_drvs", {})
         derivations: dict[str, str] = {}
         drvs: list[str] = []
+        built: dict[str, str] = {}
+        pending: list[str] = []
         for h in changed_os:
-            print(f"{h}: evaluating OS closure...", file=sys.stderr, flush=True)
-            path_info_cmd = (
-                [str(cache_build_path), "path-info"]
-                if cache_build_path is not None
-                else ["nix", "path-info"]
-            )
-            drv = subprocess.check_output(
-                [
-                    *path_info_cmd,
-                    "--derivation",
-                    "--no-update-lock-file",
-                    *self._nix_args,
-                    f"{self.repo_root}#nixosConfigurations.{h}.config.system.build.toplevel",
-                ],
+            drv = evaluated_drvs.get(h)
+            if not drv:
+                print(f"{h}: evaluating OS closure...", file=sys.stderr, flush=True)
+                path_info_cmd = (
+                    [str(cache_build_path), "path-info"]
+                    if cache_build_path is not None
+                    else ["nix", "path-info"]
+                )
+                drv = subprocess.check_output(
+                    [
+                        *path_info_cmd,
+                        "--derivation",
+                        "--no-update-lock-file",
+                        *self._nix_args,
+                        f"{self.repo_root}#nixosConfigurations.{h}.config.system.build.toplevel",
+                    ],
+                    text=True,
+                ).strip()
+                subprocess.run(
+                    ["nix", "build", "--out-link", str(self._build_dir / f"{h}.drv"), drv],
+                    stdout=subprocess.DEVNULL,
+                    check=True,
+                )
+            out_path = subprocess.check_output(
+                ["nix-store", "--query", "--outputs", drv],
                 text=True,
             ).strip()
-            subprocess.run(
-                ["nix", "build", "--out-link", str(self._build_dir / f"{h}.drv"), drv],
-                stdout=subprocess.DEVNULL,
-                check=True,
-            )
+            if out_path.startswith("/nix/store/") and (
+                Path(out_path) / "etc/keystone/operator-fleet.json"
+            ).is_file():
+                built[h] = out_path
+                self.closures[h] = out_path
+                continue
             derivations[h] = drv
             drvs.append(f"{drv}^out")
+            pending.append(h)
 
-        print(f"Building {len(changed_os)} changed fleet closures...", file=sys.stderr, flush=True)
+        if not pending:
+            return built
+
+        print(f"Building {len(pending)} changed fleet closures...", file=sys.stderr, flush=True)
         build_cmd = [str(cache_build_path)] if cache_build_path is not None else ["nix", "build"]
         raw_results = subprocess.check_output(
             [
@@ -1380,8 +1444,7 @@ class UpdateRunner:
             text=True,
         )
         items = json.loads(raw_results)
-        built: dict[str, str] = {}
-        for h in changed_os:
+        for h in pending:
             drv = derivations[h]
             matches = [
                 item.get("outputs", {}).get("out")
@@ -1712,10 +1775,14 @@ class UpdateRunner:
             check_auth=self.cfg.check_auth,
             prepare_only=self.cfg.prepare_only,
             remote_signature=self.cfg.remote_signature,
+            remote_signer_supports_deferred=(
+                os.environ.get("KS_REMOTE_SIGNER_DEFERRED") == "1"
+            ),
             operator_request=_op_request,
             select_operator_key=lambda: self.select_operator_key(announce=False),
             sign_plan=_sign_plan,
             digest_closure=_digest_closure,
+            evaluate_closures=self._evaluate_changed_fleet,
             build_changed_fleet=self._build_changed_fleet,
             build_host=self._build_host,
             copy_closure=_copy_closure,

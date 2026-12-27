@@ -14,12 +14,15 @@ invariants:
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
 import select
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -29,9 +32,11 @@ from typing import Any, TextIO
 PROTOCOL_OS = "keystone-operator-os-v1"
 PROTOCOL_UPDATE = "keystone-operator-update-v2"
 PROTOCOL_CHECK = "keystone-operator-check-v1"
+ATTEST_NAMESPACE = "keystone-operator-attest-v1"
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 IDENTITY_PATH_RE = re.compile(r"^[a-zA-Z0-9_./-]+$")
 PLAN_TTL_SECONDS = 600
+DEFERRED_PLAN_TTL_SECONDS = 7200
 MAX_SIGNATURE_BYTES = 8192
 REMOTE_SIG_TIMEOUT_SECONDS = 600
 
@@ -280,6 +285,51 @@ def _read_remote_signature(fd: int, timeout_s: int = REMOTE_SIG_TIMEOUT_SECONDS)
     return parsed
 
 
+def generate_attestor_keypair() -> tuple[Path, Path, str]:
+    """Generate an ephemeral Ed25519 attestor keypair in a 0700 temp directory."""
+    tmpdir = Path(tempfile.mkdtemp(prefix="ks-operator-attest-"))
+    os.chmod(tmpdir, 0o700)
+    key_path = tmpdir / "id_ed25519"
+    res = subprocess.run(
+        ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", str(key_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise OperatorPlanError(f"ks: failed to generate attestor key: {res.stderr.strip()}")
+    pub_parts = (tmpdir / "id_ed25519.pub").read_text(encoding="utf-8").strip().split()
+    if len(pub_parts) < 2 or pub_parts[0] != "ssh-ed25519":
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise OperatorPlanError("ks: generated attestor public key is invalid")
+    return tmpdir, key_path, f"{pub_parts[0]} {pub_parts[1]}"
+
+
+def sign_build_attestation(
+    key_path: Path, plan_hash: str, host: str, closure: str, digest: str
+) -> str:
+    """Sign a deferred build attestation binding (plan_hash, host, closure, digest)."""
+    payload = f"{plan_hash}\n{host}\n{closure}\n{digest}\n"
+    env = dict(os.environ)
+    env["SSH_AUTH_SOCK"] = ""
+    env["SSH_ASKPASS_REQUIRE"] = "never"
+    res = subprocess.run(
+        ["ssh-keygen", "-q", "-Y", "sign", "-f", str(key_path), "-n", ATTEST_NAMESPACE],
+        input=payload,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    if res.returncode != 0 or not res.stdout.startswith("-----BEGIN SSH SIGNATURE-----"):
+        raise OperatorPlanError(
+            f"ks: failed to sign build attestation for {host}: {res.stderr.strip()}"
+        )
+    return res.stdout
+
+
 @dataclass
 class HostTarget:
     mode: str
@@ -318,10 +368,107 @@ class OperatorContext:
     stderr: TextIO = sys.stderr
     remote_plan_fd: int = 3
     remote_sig_fd: int = 4
+    generate_attestor: Callable[[], tuple[Path | None, Path, str]] | None = None
+    sign_attestation: Callable[[Path, str, str, str, str], str] | None = None
+    evaluate_closures: Callable[[Sequence[str]], Mapping[str, str]] | None = None
+    local_signer_supports_deferred: Callable[[], bool] | None = None
+    remote_signer_supports_deferred: bool = False
 
 
 def _compact_json(obj: Any) -> str:
     return json.dumps(obj, separators=(",", ":"))
+
+
+def _supports_deferred(status: Mapping[str, Any]) -> bool:
+    return status.get("deferred") is True
+
+
+def _cancel_hosts(ctx: OperatorContext, hosts: Sequence[str]) -> None:
+    for h in hosts:
+        try:
+            ctx.operator_request(h, {"op": "cancel"})
+        except Exception:
+            pass
+
+
+def _build_and_verify_closures(
+    ctx: OperatorContext,
+    changed: Sequence[str],
+    service_target: str | None,
+    states: Mapping[str, dict[str, Any]],
+    closures: dict[str, str | None],
+    digests: dict[str, str | None],
+) -> None:
+    os_hosts = [h for h in changed if ctx.targets[h].os_needed]
+    if os_hosts and not ctx.offline and ctx.build_changed_fleet is not None:
+        built = ctx.build_changed_fleet(os_hosts)
+        closures.update(built)
+
+    enrollment_changes: list[EnrollmentChange] = []
+    for h in changed:
+        plan_view = ctx.targets[h]
+        if not plan_view.os_needed:
+            if h != service_target:
+                raise OperatorPlanError(f"ks: {h} marked changed without OS or service work")
+            closures[h] = None
+            digests[h] = None
+            continue
+
+        path = closures.get(h)
+        if not path:
+            path = ctx.build_host(h)
+            closures[h] = path
+
+        policy_file = Path(path) / "etc/keystone/operator-fleet.json"
+        try:
+            candidate = json.loads(policy_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise OperatorPlanError(
+                f"ks: {h} built closure missing readable operator-fleet.json: {policy_file}"
+            ) from exc
+
+        installed_policy: Mapping[str, Any] | None = None
+        if ctx.read_installed_policy is not None:
+            installed_policy = ctx.read_installed_policy(h)
+        elif h == ctx.local_host:
+            local_policy_path = Path("/etc/keystone/operator-fleet.json")
+            if local_policy_path.is_file():
+                try:
+                    installed_policy = json.loads(
+                        local_policy_path.read_text(encoding="utf-8")
+                    )
+                except (OSError, ValueError):
+                    installed_policy = None
+
+        zfs_diff, enroll_change = validate_candidate_policy(
+            h,
+            ctx.revision,
+            states[h],
+            candidate,
+            installed_policy=installed_policy,
+        )
+        if enroll_change is not None:
+            enrollment_changes.append(enroll_change)
+            continue
+
+        print(
+            f"{h}: declared ZFS policy changes (live backup freshness unknown)",
+            file=ctx.stderr,
+            flush=True,
+        )
+        print(_compact_json(zfs_diff), file=ctx.stderr, flush=True)
+
+    # Fail closed across ALL changed hosts before copying/digesting or applying.
+    if enrollment_changes:
+        raise EnrollmentMismatchError(enrollment_changes)
+
+    for h in changed:
+        path = closures.get(h)
+        if path is None:
+            continue
+        digests[h] = ctx.digest_closure(path)
+        if h != ctx.local_host:
+            ctx.copy_closure(h, path, ctx.offline)
 
 
 def operator_update(ctx: OperatorContext) -> int:
@@ -413,7 +560,8 @@ def operator_update(ctx: OperatorContext) -> int:
                 flush=True,
             )
 
-        # 2. Build closures, verify candidate policies & enrollment, and copy to remote hosts.
+        # 2. Decide between approve-before-build (deferred) and legacy post-build flow.
+        use_deferred = False
         if ctx.check_auth:
             prepare_op = "probe"
             protocol = PROTOCOL_CHECK
@@ -432,75 +580,49 @@ def operator_update(ctx: OperatorContext) -> int:
                 return 0
 
             os_hosts = [h for h in changed if ctx.targets[h].os_needed]
-            if os_hosts and not ctx.offline and ctx.build_changed_fleet is not None:
-                built = ctx.build_changed_fleet(os_hosts)
-                closures.update(built)
+            if (
+                not ctx.prepare_only
+                and not ctx.offline
+                and os_hosts
+                and ctx.evaluate_closures is not None
+                and all(_supports_deferred(states[h]) for h in changed)
+            ):
+                if ctx.remote_signature:
+                    use_deferred = bool(ctx.remote_signer_supports_deferred)
+                elif ctx.local_signer_supports_deferred is not None:
+                    use_deferred = bool(ctx.local_signer_supports_deferred())
+                elif ctx.local_host in states:
+                    use_deferred = _supports_deferred(states[ctx.local_host])
+                else:
+                    try:
+                        local_st = ctx.operator_request(ctx.local_host, {"op": "status"})
+                        use_deferred = isinstance(local_st, Mapping) and _supports_deferred(
+                            local_st
+                        )
+                    except Exception:
+                        use_deferred = False
 
-            enrollment_changes: list[EnrollmentChange] = []
-            for h in changed:
-                plan_view = ctx.targets[h]
-                if not plan_view.os_needed:
-                    if h != service_target:
-                        raise OperatorPlanError(f"ks: {h} marked changed without OS or service work")
-                    closures[h] = None
-                    digests[h] = None
-                    continue
-
-                path = closures.get(h)
-                if not path:
-                    path = ctx.build_host(h)
-                    closures[h] = path
-
-                policy_file = Path(path) / "etc/keystone/operator-fleet.json"
-                try:
-                    candidate = json.loads(policy_file.read_text(encoding="utf-8"))
-                except (OSError, ValueError) as exc:
-                    raise OperatorPlanError(
-                        f"ks: {h} built closure missing readable operator-fleet.json: {policy_file}"
-                    ) from exc
-
-                installed_policy: Mapping[str, Any] | None = None
-                if ctx.read_installed_policy is not None:
-                    installed_policy = ctx.read_installed_policy(h)
-                elif h == ctx.local_host:
-                    local_policy_path = Path("/etc/keystone/operator-fleet.json")
-                    if local_policy_path.is_file():
-                        try:
-                            installed_policy = json.loads(
-                                local_policy_path.read_text(encoding="utf-8")
+            expected_closures: dict[str, str] = {}
+            if use_deferred:
+                assert ctx.evaluate_closures is not None
+                evaluated = ctx.evaluate_closures(os_hosts)
+                for h in changed:
+                    if ctx.targets[h].os_needed:
+                        ev_path = evaluated.get(h)
+                        if not isinstance(ev_path, str) or not ev_path:
+                            raise OperatorPlanError(
+                                f"ks: {h} failed to evaluate closure path before approval"
                             )
-                        except (OSError, ValueError):
-                            installed_policy = None
-
-                zfs_diff, enroll_change = validate_candidate_policy(
-                    h,
-                    ctx.revision,
-                    states[h],
-                    candidate,
-                    installed_policy=installed_policy,
+                        expected_closures[h] = ev_path
+                        closures[h] = ev_path
+                        digests[h] = None
+                    else:
+                        closures[h] = None
+                        digests[h] = None
+            else:
+                _build_and_verify_closures(
+                    ctx, changed, service_target, states, closures, digests
                 )
-                if enroll_change is not None:
-                    enrollment_changes.append(enroll_change)
-                    continue
-
-                print(
-                    f"{h}: declared ZFS policy changes (live backup freshness unknown)",
-                    file=ctx.stderr,
-                    flush=True,
-                )
-                print(_compact_json(zfs_diff), file=ctx.stderr, flush=True)
-
-            # Fail closed across ALL changed hosts before copying/digesting or prompting YubiKey.
-            if enrollment_changes:
-                raise EnrollmentMismatchError(enrollment_changes)
-
-            for h in changed:
-                path = closures.get(h)
-                if path is None:
-                    continue
-                digests[h] = ctx.digest_closure(path)
-                if h != ctx.local_host:
-                    ctx.copy_closure(h, path, ctx.offline)
 
         # Cache only Nix store contents. Never issue or save challenges, approvals
         # or success records here. The signing run must recompute its own plan.
@@ -514,132 +636,190 @@ def operator_update(ctx: OperatorContext) -> int:
             )
             return 0
 
-        # 3. Deferred key selection: only now that builds, copies, and enrollment
-        #    checks succeeded do we select the YubiKey and prepare challenges.
-        fido_identity: str | None = None
-        if not ctx.remote_signature:
-            fido_identity = ctx.select_operator_key()
+        attestor_dir: Path | None = None
+        attestor_key: Path | None = None
+        attestor_pub: str | None = None
+        verified_hosts: list[str] = []
+        try:
+            if use_deferred:
+                gen_fn = ctx.generate_attestor or generate_attestor_keypair
+                attestor_dir, attestor_key, attestor_pub = gen_fn()
 
-        targets: list[dict[str, Any]] = []
-        for h in changed:
-            try:
-                prep = ctx.operator_request(h, {"op": prepare_op})
-            except Exception as exc:
-                raise OperatorPlanError(
-                    f"ks: {h} failed to issue a {prepare_op} challenge. No approval requested."
-                ) from exc
-            if not isinstance(prep, Mapping) or "nonce" not in prep:
-                raise OperatorPlanError(f"ks: {h} returned invalid {prepare_op} response")
-            without_nonce = {k: v for k, v in prep.items() if k != "nonce"}
-            if without_nonce != states[h]:
-                raise OperatorPlanError(
-                    f"ks: {h} state changed between status and {prepare_op}; aborting"
-                )
-            target_obj: dict[str, Any] = {
-                "name": prep["name"],
-                "mode": prep["mode"],
-                "current": prep["current"],
-                "staged": prep["staged"],
-                "nonce": prep["nonce"],
-                "closure": closures[h],
-                "digest": digests[h],
-            }
-            if h == service_target:
-                target_obj["services"] = services_spec
-            targets.append(target_obj)
+            # 3. Select operator key and prepare challenges.
+            fido_identity: str | None = None
+            if not ctx.remote_signature:
+                fido_identity = ctx.select_operator_key()
 
-        if not clean_head_fn(ctx.repo_root, ctx.revision, ctx.offline):
-            raise OperatorPlanError("ks: stale or dirty checkout before signing")
-
-        now = ctx.now_fn()
-        if ctx.check_auth:
-            print(
-                "Authentication check only. This signature cannot activate any system.",
-                file=ctx.stderr,
-                flush=True,
-            )
-        else:
-            if hasattr(ctx.stderr, "isatty") and ctx.stderr.isatty():
-                ctx.stderr.write("\a")
-            print("Ready for YubiKey approval.", file=ctx.stderr, flush=True)
-            print(
-                "Review storage, backup coverage and rollback before signing. Unverified effects require manual review.",
-                file=ctx.stderr,
-                flush=True,
-            )
-
-        plan: dict[str, Any] = {
-            "protocol": protocol,
-            "fleet": ctx.fleet,
-            "revision": ctx.revision,
-            "issued": now,
-            "expires": now + PLAN_TTL_SECONDS,
-            "targets": targets,
-        }
-
-        # 4. Sign the plan (locally via operator_client or remotely over fd 3/4).
-        if ctx.remote_signature:
-            os.write(ctx.remote_plan_fd, (_compact_json(plan) + "\n").encode("utf-8"))
-            sig = _read_remote_signature(ctx.remote_sig_fd)
-            canonical_message = json.dumps(plan, indent=2) + "\n"
-            envelope: dict[str, Any] = {"signature": sig, "message": canonical_message}
-        else:
-            assert fido_identity is not None
-            key_label = Path(fido_identity).name
-            print(
-                f"ks: using connected key {key_label}. Follow PIN and touch prompts.",
-                file=ctx.stderr,
-                flush=True,
-            )
-            envelope = ctx.sign_plan(fido_identity, plan)
-
-        # 5. Execute 2PC operations (check, or verify -> apply).
-        for op in operations:
-            if not clean_head_fn(ctx.repo_root, ctx.revision, ctx.offline):
-                raise OperatorPlanError(f"ks: stale or dirty checkout before {op}")
+            targets: list[dict[str, Any]] = []
             for h in changed:
-                print(f"{h}: {op} signed plan", file=ctx.stderr, flush=True)
-                req = dict(envelope)
-                req["op"] = op
-                if h == service_target:
-                    req["bundle"] = bundle
                 try:
-                    result = ctx.operator_request(h, req)
+                    prep = ctx.operator_request(h, {"op": prepare_op})
                 except Exception as exc:
                     raise OperatorPlanError(
-                        f"{h}: {op} failed. Stop and inspect generations before retrying."
+                        f"ks: {h} failed to issue a {prepare_op} challenge. No approval requested."
                     ) from exc
-
-                if op == "check":
-                    if result.get("authenticated") != h:
-                        raise OperatorPlanError(f"{h}: check response did not authenticate {h}")
-                    print(f"{h}: hardware signature verified", file=ctx.stdout, flush=True)
-                elif op == "verify":
-                    if result.get("verified") != h:
-                        raise OperatorPlanError(f"{h}: verify response did not verify {h}")
-                else:
-                    plan_view = ctx.targets[h]
-                    expected_path = (
-                        closures[h] if plan_view.os_needed else states[h].get("current")
+                if not isinstance(prep, Mapping) or "nonce" not in prep:
+                    raise OperatorPlanError(f"ks: {h} returned invalid {prepare_op} response")
+                without_nonce = {k: v for k, v in prep.items() if k != "nonce"}
+                if without_nonce != states[h]:
+                    raise OperatorPlanError(
+                        f"ks: {h} state changed between status and {prepare_op}; aborting"
                     )
-                    if (
-                        result.get("applied") != h
-                        or result.get("mode") != plan_view.mode
-                        or result.get("staged") != expected_path
-                        or (plan_view.mode != "boot" and result.get("current") != expected_path)
-                    ):
-                        raise OperatorPlanError(f"{h}: unexpected apply receipt: {result}")
-                    print(_compact_json(result), file=ctx.stdout, flush=True)
+                target_obj: dict[str, Any] = {
+                    "name": prep["name"],
+                    "mode": prep["mode"],
+                    "current": prep["current"],
+                    "staged": prep["staged"],
+                    "nonce": prep["nonce"],
+                    "closure": closures[h],
+                    "digest": digests[h],
+                }
+                if h == service_target:
+                    target_obj["services"] = services_spec
+                targets.append(target_obj)
 
+            if not clean_head_fn(ctx.repo_root, ctx.revision, ctx.offline):
+                raise OperatorPlanError("ks: stale or dirty checkout before signing")
+
+            now = ctx.now_fn()
+            if ctx.check_auth:
+                print(
+                    "Authentication check only. This signature cannot activate any system.",
+                    file=ctx.stderr,
+                    flush=True,
+                )
+            else:
+                if hasattr(ctx.stderr, "isatty") and ctx.stderr.isatty():
+                    ctx.stderr.write("\a")
+                print("Ready for YubiKey approval.", file=ctx.stderr, flush=True)
+                print(
+                    "Review storage, backup coverage and rollback before signing. Unverified effects require manual review.",
+                    file=ctx.stderr,
+                    flush=True,
+                )
+
+            ttl = DEFERRED_PLAN_TTL_SECONDS if use_deferred else PLAN_TTL_SECONDS
+            plan: dict[str, Any] = {
+                "protocol": protocol,
+                "fleet": ctx.fleet,
+                "revision": ctx.revision,
+                "issued": now,
+                "expires": now + ttl,
+                "targets": targets,
+            }
+            if attestor_pub is not None:
+                plan["attestor"] = attestor_pub
+
+            # 4. Sign the plan (locally via operator_client or remotely over fd 3/4).
+            if ctx.remote_signature:
+                os.write(ctx.remote_plan_fd, (_compact_json(plan) + "\n").encode("utf-8"))
+                sig = _read_remote_signature(ctx.remote_sig_fd)
+                canonical_message = json.dumps(plan, indent=2) + "\n"
+                envelope: dict[str, Any] = {"signature": sig, "message": canonical_message}
+            else:
+                assert fido_identity is not None
+                key_label = Path(fido_identity).name
+                print(
+                    f"ks: using connected key {key_label}. Follow PIN and touch prompts.",
+                    file=ctx.stderr,
+                    flush=True,
+                )
+                envelope = ctx.sign_plan(fido_identity, plan)
+
+            attestations: dict[str, str] = {}
+
+            # 5. Execute 2PC operations (check, or verify [-> deferred build] -> apply).
+            for op in operations:
+                if op == "apply" and use_deferred:
+                    try:
+                        # Clear evaluated paths before realizing; verify built paths match approved paths.
+                        for h in changed:
+                            if ctx.targets[h].os_needed:
+                                closures[h] = None
+                        _build_and_verify_closures(
+                            ctx, changed, service_target, states, closures, digests
+                        )
+                        for h in changed:
+                            if not ctx.targets[h].os_needed:
+                                continue
+                            if closures[h] != expected_closures[h]:
+                                raise OperatorPlanError(
+                                    f"ks: {h} built closure {closures[h]} does not match approved closure {expected_closures[h]}"
+                                )
+                        plan_hash = hashlib.sha256(
+                            envelope["message"].encode("utf-8")
+                        ).hexdigest()
+                        attest_fn = ctx.sign_attestation or sign_build_attestation
+                        assert attestor_key is not None
+                        for h in changed:
+                            if not ctx.targets[h].os_needed:
+                                continue
+                            path = closures[h]
+                            dig = digests[h]
+                            assert path is not None and dig is not None
+                            attestations[h] = attest_fn(attestor_key, plan_hash, h, path, dig)
+                    except Exception:
+                        _cancel_hosts(ctx, verified_hosts)
+                        raise
+
+                if not clean_head_fn(ctx.repo_root, ctx.revision, ctx.offline):
+                    if verified_hosts:
+                        _cancel_hosts(ctx, verified_hosts)
+                    raise OperatorPlanError(f"ks: stale or dirty checkout before {op}")
+
+                for h in changed:
+                    print(f"{h}: {op} signed plan", file=ctx.stderr, flush=True)
+                    req = dict(envelope)
+                    req["op"] = op
                     if h == service_target:
-                        if result.get("services") != services_spec:
-                            raise OperatorPlanError(
-                                f"{h}: apply receipt missing expected services confirmation"
-                            )
-                    if ctx.on_applied is not None:
-                        ctx.on_applied(h, plan_view, closures[h])
+                        req["bundle"] = bundle
+                    if op == "apply" and use_deferred and ctx.targets[h].os_needed:
+                        req["attestation"] = attestations[h]
+                    try:
+                        result = ctx.operator_request(h, req)
+                    except Exception as exc:
+                        if op == "verify" and use_deferred and verified_hosts:
+                            _cancel_hosts(ctx, verified_hosts)
+                        raise OperatorPlanError(
+                            f"{h}: {op} failed. Stop and inspect generations before retrying."
+                        ) from exc
 
-        return 0
+                    if op == "check":
+                        if result.get("authenticated") != h:
+                            raise OperatorPlanError(f"{h}: check response did not authenticate {h}")
+                        print(f"{h}: hardware signature verified", file=ctx.stdout, flush=True)
+                    elif op == "verify":
+                        if result.get("verified") != h:
+                            if use_deferred and verified_hosts:
+                                _cancel_hosts(ctx, verified_hosts)
+                            raise OperatorPlanError(f"{h}: verify response did not verify {h}")
+                        verified_hosts.append(h)
+                    else:
+                        plan_view = ctx.targets[h]
+                        expected_path = (
+                            closures[h] if plan_view.os_needed else states[h].get("current")
+                        )
+                        if (
+                            result.get("applied") != h
+                            or result.get("mode") != plan_view.mode
+                            or result.get("staged") != expected_path
+                            or (plan_view.mode != "boot" and result.get("current") != expected_path)
+                        ):
+                            raise OperatorPlanError(f"{h}: unexpected apply receipt: {result}")
+                        print(_compact_json(result), file=ctx.stdout, flush=True)
+
+                        if h == service_target:
+                            if result.get("services") != services_spec:
+                                raise OperatorPlanError(
+                                    f"{h}: apply receipt missing expected services confirmation"
+                                )
+                        if ctx.on_applied is not None:
+                            ctx.on_applied(h, plan_view, closures[h])
+
+            return 0
+        finally:
+            if attestor_dir is not None:
+                shutil.rmtree(attestor_dir, ignore_errors=True)
     finally:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)

@@ -380,6 +380,41 @@
           fleet-twin = fleetTwin;
           fleet-signers = import ./tests/module/fleet-signers.nix { inherit pkgs; };
           operator-fleet =
+            let
+              mkSignerInitScript =
+                keyPath:
+                (import ./modules/os/operator-fleet.nix {
+                  inherit pkgs lib;
+                  config = {
+                    networking.hostName = "machine";
+                    system.configurationRevision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+                    nix.package = pkgs.nix;
+                    security.sudo.wheelNeedsPassword = true;
+                    users.users.operator.isNormalUser = true;
+                    keystone.os.storage.zfs.datasets = { };
+                    keystone.security.operatorFleet = {
+                      enable = true;
+                      user = "operator";
+                      fleet = "test/fleet";
+                      mode = "boot";
+                      serviceHandler = null;
+                      publicKeys = [ "sk-ssh-ed25519@openssh.com AAAA" ];
+                      deviceCertAuthorityPublicKeys = [ ];
+                      sudoCertAuthorityPublicKeys = [ ];
+                      sudoSignerPublicKeys = [ ];
+                      sudoSignerKeyPath = keyPath;
+                      sudoSignerRequireTpm = false;
+                      allowDeferredBuild = false;
+                    };
+                  };
+                }).config.content.systemd.services.ks-operator-signer-init.content.script;
+              existingParentInit = pkgs.writeShellScript "signer-init-existing" (
+                mkSignerInitScript "./restrictive/id_ed25519"
+              );
+              nestedMissingInit = pkgs.writeShellScript "signer-init-nested" (
+                mkSignerInitScript "./restrictive-ancestor/sub/id_ed25519"
+              );
+            in
             pkgs.runCommand "operator-fleet-tests"
               {
                 nativeBuildInputs = [
@@ -389,6 +424,18 @@
               }
               ''
                 node --test ${self}/tests/operator-fleet.test.mjs ${self}/tests/fleet-activation.test.mjs
+                # Regression: ks-operator-signer-init must preserve permissions on existing restrictive parent/ancestor dirs.
+                work=$(mktemp -d)
+                cd "$work"
+                mkdir -m 0700 restrictive restrictive-ancestor
+                KS_SIGNER_TMPDIR="$work" ${existingParentInit}
+                test "$(stat -c '%a' restrictive)" = "700"
+                test "$(stat -c '%a' restrictive/id_ed25519)" = "600"
+                test "$(stat -c '%a' restrictive/id_ed25519.pub)" = "644"
+                KS_SIGNER_TMPDIR="$work" ${nestedMissingInit}
+                test "$(stat -c '%a' restrictive-ancestor)" = "700"
+                test "$(stat -c '%a' restrictive-ancestor/sub)" = "755"
+                test "$(stat -c '%a' restrictive-ancestor/sub/id_ed25519)" = "600"
                 touch "$out"
               '';
           operator-fleet-boot = import ./tests/integration/operator-fleet.nix {
@@ -409,6 +456,7 @@
                 nativeBuildInputs = [
                   pkgs.python3
                   pkgs.git
+                  pkgs.openssh
                 ];
               }
               ''

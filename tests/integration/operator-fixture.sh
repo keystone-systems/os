@@ -5,12 +5,11 @@ set -euo pipefail
 dir=$(mktemp -d)
 cd "$dir"
 ssh-keygen -q -t ed25519 -N '' -f key
-echo "operator $(cat key.pub)" >signers
-# The VM has no physical key. Keep signature verification and replace only
-# the hardware presence assertion in a VM-local copy after testing rejection.
+echo "sudo $(cat key.pub)" >signers
+# The VM has no physical key. Keep signature verification and use the enrolled
+# sudo role in a VM-local signers override after testing production rejection.
 cp -r "$(dirname "$1")" "$dir/scripts"
 chmod u+w "$dir/scripts" "$dir/scripts/operator-fleet.mjs"
-sed -i 's/requirePresence(verifyDetached(...args));/verifyDetached(...args);/' "$dir/scripts/operator-fleet.mjs"
 server() { node "$dir/scripts/operator-fleet.mjs" serve /etc/keystone/operator-fleet.json "$dir" "$dir/signers"; }
 candidate=$(readlink -f /run/current-system/specialisation/candidate)
 digest=$(ks-operator-fleet digest "$candidate")
@@ -23,6 +22,46 @@ jq -nc --rawfile message probe --rawfile signature probe.sig '{op:"check",messag
 if jq '.op="apply"' check | server "$1"; then exit 1; fi
 server "$1" <check | jq -e '.authenticated=="machine"'
 if server "$1" <check; then exit 1; fi
+# Default host policy keeps allowDeferredBuild=false and must fail closed on
+# deferred plans.
+server <<<'{"op":"status"}' | jq -e '.deferred==false'
+ssh-keygen -q -t ed25519 -N '' -C '' -f attestor
+attestor_pub=$(awk '{print $1 " " $2}' attestor.pub)
+server <<<'{"op":"prepare"}' | jq --arg att "$attestor_pub" --arg closure "$candidate" '
+  {protocol,fleet,revision:("a"*40),issued:(now|floor),expires:((now|floor)+3600),
+  attestor:$att,targets:[{name,mode,current,staged,nonce,closure:$closure,digest:null}]}' >defplan
+ssh-keygen -q -Y sign -f key -n keystone-operator-os-v1 defplan
+jq -nc --rawfile message defplan --rawfile signature defplan.sig '{op:"verify",message:$message,signature:$signature}' >defverify
+if server <defverify; then exit 1; fi
+server <<<'{"op":"cancel"}' | jq -e '.cancelled=="machine"'
+# With explicit allowDeferredBuild=true policy: verify promotes to approved,
+# rejects unexpected attestation/closure fields, and apply rejects missing/bad
+# attestations, a different closure path, or a different realized digest at the
+# approved closure path.
+jq '.allowDeferredBuild=true' /etc/keystone/operator-fleet.json >"$dir/deferred-policy.json"
+dserver() { node "$dir/scripts/operator-fleet.mjs" serve "$dir/deferred-policy.json" "$dir" "$dir/signers"; }
+dserver <<<'{"op":"status"}' | jq -e '.deferred==true'
+dserver <<<'{"op":"prepare"}' | jq --arg att "$attestor_pub" --arg closure "$candidate" '
+  {protocol,fleet,revision:("a"*40),issued:(now|floor),expires:((now|floor)+3600),
+  attestor:$att,targets:[{name,mode,current,staged,nonce,closure:$closure,digest:null}]}' >defplan
+rm -f defplan.sig
+ssh-keygen -q -Y sign -f key -n keystone-operator-os-v1 defplan
+jq -nc --rawfile message defplan --rawfile signature defplan.sig '{op:"verify",message:$message,signature:$signature}' >defverify
+if jq --arg c "$candidate" '.closure=$c' defverify | dserver; then exit 1; fi
+if jq '.attestation="bad"' defverify | dserver; then exit 1; fi
+dserver <defverify | jq -e '.verified=="machine" and .pendingBuild==true'
+if jq '.op="apply"' defverify | dserver; then exit 1; fi
+if jq '.op="apply" | .attestation="bad"' defverify | dserver; then exit 1; fi
+# Different closure path regression:
+other_closure=$(readlink -f /run/current-system)
+defplan_hash=$(sha256sum defplan | awk '{print $1}')
+wrong_path_att=$(printf '%s\nmachine\n%s\n%s\n' "$defplan_hash" "$other_closure" "$digest" | ssh-keygen -q -Y sign -f attestor -n keystone-operator-attest-v1)
+if jq --arg att "$wrong_path_att" '.op="apply" | .attestation=$att' defverify | dserver; then exit 1; fi
+if jq --arg c "$other_closure" --arg att "$wrong_path_att" '.op="apply" | .closure=$c | .attestation=$att' defverify | dserver; then exit 1; fi
+# Same-path different-realization regression (digest mismatch at approved path):
+wrong_digest_att=$(printf '%s\nmachine\n%s\n%064d\n' "$defplan_hash" "$candidate" 9 | ssh-keygen -q -Y sign -f attestor -n keystone-operator-attest-v1)
+if jq --arg att "$wrong_digest_att" '.op="apply" | .attestation=$att' defverify | dserver; then exit 1; fi
+dserver <<<'{"op":"cancel"}' | jq -e '.cancelled=="machine"'
 socket_request() { su - operator -c 'ks-operator-fleet request'; }
 socket_request <<<'{"op":"prepare"}' | jq --arg closure "$candidate" --arg digest "$digest" '
   {protocol,fleet,revision:("a"*40),issued:(now|floor),expires:((now|floor)+300),
@@ -45,10 +84,6 @@ signers=$(grep -oE '/nix/store/[a-z0-9]+-operator-fleet-signers' "$script")
 test -f "$signers"
 mkdir -p /run/systemd/system/ks-operator-fleet@.service.d
 printf '[Service]\nBindReadOnlyPaths=%s/signers:%s\n' "$dir" "$signers" >/run/systemd/system/ks-operator-fleet@.service.d/test.conf
-systemctl daemon-reload
-# Even with the test public key trusted, production requires SK presence.
-if socket_request <request; then exit 1; fi
-printf 'BindReadOnlyPaths=%s/scripts/operator-fleet.mjs:%s\n' "$dir" "$1" >>/run/systemd/system/ks-operator-fleet@.service.d/test.conf
 systemctl daemon-reload
 # Independent service-only challenge. Verify consumes nothing, apply consumes once.
 if [[ $(jq -r '.targets[0].mode' plan) == switch ]]; then
