@@ -35,12 +35,12 @@ let
 
   channelOf = system: system.config.keystone.update.channel;
 
-  # Home-manager has its own option tree, so the fleet default must be
-  # bridged into `home-manager.sharedModules` in addition to the NixOS
-  # config. Without this, the terminal and desktop HM modules (which read
-  # `config.keystone.update.channel` in HM scope) silently fall back to
-  # the module default "stable" regardless of the fleet declaration.
-  hmChannelOf = system: user: system.config.home-manager.users.${user}.keystone.update.channel;
+  # Out-of-band Home Manager receives the host update channel through
+  # /etc/keystone/home/defaults.json so ks-home-apply passes it to dynamic
+  # product flakes (`ks-desktop` / `ks-terminal`).
+  hmChannelOf =
+    system: _user:
+    (builtins.fromJSON system.config.environment.etc."keystone/home/defaults.json".text).updateChannel;
 
   # Minimal host config that is accepted by mkLaptop / mkServer without a
   # hardware.nix file. networking.hostId satisfies the ZFS server check.

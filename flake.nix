@@ -12,9 +12,8 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     terminal = {
-      url = "github:keystone-systems/terminal/52e88f381131d357c5c4c715ecdf81cee143b541";
+      url = "git+https://git.ncrmro.com/ks/terminal.git?ref=main";
       inputs.nixpkgs.follows = "nixpkgs";
-      inputs.nixpkgs-x86-darwin.follows = "nixpkgs";
       inputs.home-manager.follows = "home-manager";
       inputs.crane.follows = "crane";
     };
@@ -27,7 +26,7 @@
     # dotfile templates). The desktop flake is the single owner of the
     # compositor source and package — deliberately no Hyprland input here.
     desktop = {
-      url = "git+https://git.ncrmro.com/ks.systems/desktop.git?ref=main";
+      url = "git+https://git.ncrmro.com/ks/desktop.git?ref=main";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.home-manager.follows = "home-manager";
       inputs.terminal.follows = "terminal";
@@ -136,6 +135,7 @@
           nixpkgs
           home-manager
           terminal
+          desktop
           ;
         lib = nixpkgs.lib;
       };
@@ -285,6 +285,23 @@
             inherit pkgs lib self;
           };
 
+          outOfBandHome = import ./tests/module/out-of-band-home.nix {
+            inherit
+              pkgs
+              lib
+              nixpkgs
+              home-manager
+              ;
+            self = self;
+          };
+          outOfBandHomeVm = import ./tests/integration/out-of-band-home-vm.nix {
+            pkgs = fleetPkgs;
+            inherit
+              lib
+              self
+              home-manager
+              ;
+          };
           themeHookTransaction = import ./tests/module/theme-hook-transaction.nix {
             inherit
               pkgs
@@ -295,6 +312,8 @@
           };
         in
         {
+          out-of-band-home = outOfBandHome;
+          out-of-band-home-vm = outOfBandHomeVm;
           os-evaluation = osEvaluation;
           esp-permissions-evaluation = espPermissionsEvaluation;
           zfs-dataset-registry = zfsDatasetRegistry;
@@ -504,6 +523,7 @@
         "onboarding-tpm-recovery"
         "operator-fleet-boot"
         "operator-fleet-switch"
+        "out-of-band-home-vm"
         "remote-administration"
         "standard-fleet"
         "theme-hook-transaction"
@@ -613,7 +633,6 @@
         # consumers are in the desktop tree or inside the installer's nested eval.
         operating-system = {
           imports = [
-            home-manager.nixosModules.home-manager
             disko.nixosModules.disko
             lanzaboote.nixosModules.lanzaboote
             sops-nix.nixosModules.sops
@@ -627,19 +646,20 @@
             ./modules/installer.nix
           ];
           keystone.os.installer._keystoneInputs = keystoneInputs;
+          keystone.os.homeManager._productInputs = {
+            inherit
+              nixpkgs
+              home-manager
+              terminal
+              desktop
+              ;
+          };
           _module.args.terminalSharedModules = terminal.lib.sharedModules;
           # Auto-populate keystone.repos from flake inputs with discoverable URLs.
           # Only pass inputs that represent managed repos — not all upstream dependencies.
           keystone._repoInputs = {
             keystone = self;
             inherit terminal desktop;
-          };
-          home-manager = {
-            useGlobalPkgs = true;
-            useUserPackages = true;
-            sharedModules = [
-              terminal.homeModules.default
-            ];
           };
         };
 

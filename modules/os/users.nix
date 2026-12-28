@@ -329,7 +329,10 @@ in
           "display-manager.service"
           "systemd-user-sessions.service"
         ]
-        ++ map (username: "home-manager-${username}.service") (attrNames cfg);
+        ++ map (username: "ks-home-apply@${username}.service") (attrNames cfg)
+        ++ optionals (options ? home-manager) (
+          map (username: "home-manager-${username}.service") (attrNames cfg)
+        );
 
         serviceConfig = {
           Type = "oneshot";
@@ -358,7 +361,13 @@ in
     # because the module system only reads the mkIf's `content` attribute.
     (optionalAttrs (options ? home-manager) {
       home-manager =
-        mkIf (osCfg.enable && cfg != { } && any (u: u.terminal.enable || u.desktop.enable) (attrValues cfg))
+        mkIf
+          (
+            osCfg.enable
+            && osCfg.homeManager.mode == "embedded"
+            && cfg != { }
+            && any (u: u.terminal.enable || u.desktop.enable) (attrValues cfg)
+          )
           {
             useGlobalPkgs = mkDefault true;
             useUserPackages = mkDefault true;

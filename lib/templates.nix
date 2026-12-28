@@ -3,6 +3,7 @@
   nixpkgs,
   home-manager,
   terminal,
+  desktop ? null,
   lib,
 }:
 let
@@ -214,7 +215,6 @@ let
           keystone.terminal = {
             enable = true;
             ai.enable = false;
-            sandbox.enable = false;
             git = {
               userName = fullName;
               userEmail = email;
@@ -436,12 +436,33 @@ let
             boot.kernelPackages = lib.mkForce nixpkgs.legacyPackages.${system}.linuxPackages_6_12;
 
             # Offline install bundle. When `offline = true`, the full
-            # closure of every Linux host toplevel is added to the
-            # installer's squashfs nix-store, so `nixos-install` realizes
-            # the target system from the local store without reaching out
-            # to substituters. The bundle is a cache, not a constraint —
-            # missing-delta paths still get fetched online if available.
-            isoImage.storeContents = lib.optionals offline installerTargetToplevels;
+            # closure of every Linux host toplevel plus the pinned upstream
+            # product flakes (`ks/terminal`, `ks/desktop`), their core inputs
+            # (`nixpkgs`, `home-manager`), and shared username-independent
+            # home closures are embedded in the installer's squashfs nix-store.
+            # This enables both offline `nixos-install` and offline multi-user
+            # `ks-home-apply@<newuser>.service` without hardcoding usernames
+            # into the ISO.
+            isoImage.storeContents = lib.optionals offline (
+              installerTargetToplevels
+              ++ [
+                nixpkgs
+                home-manager
+                terminal
+              ]
+              ++ lib.optional (desktop != null) desktop
+              ++ lib.optional (
+                terminal ? legacyPackages
+                && terminal.legacyPackages ? ${system}
+                && terminal.legacyPackages.${system} ? shared-home-closure
+              ) terminal.legacyPackages.${system}.shared-home-closure
+              ++ lib.optional (
+                desktop != null
+                && desktop ? legacyPackages
+                && desktop.legacyPackages ? ${system}
+                && desktop.legacyPackages.${system} ? shared-home-closure
+              ) desktop.legacyPackages.${system}.shared-home-closure
+            );
 
             # Fast squashfs compression. nixpkgs default is level 19 (max),
             # which spends 5-15 minutes single-threaded compressing every
@@ -776,7 +797,6 @@ rec {
           keystone.terminal = {
             enable = true;
             ai.enable = false;
-            sandbox.enable = false;
             git = {
               userName = fullName;
               userEmail = email;
@@ -995,23 +1015,25 @@ rec {
                 keystone.update.channel = lib.mkDefault hostUpdateChannel;
               };
               modules = [
-                {
-                  # NixOS and home-manager have separate option trees. The
-                  # `config` block above sets keystone.update.channel at the
-                  # NixOS level, but the Walker `ks-update.service` and the
-                  # terminal `KS_UPDATE_CHANNEL` sessionVariable are declared
-                  # in home-manager modules reading home-manager's config. A
-                  # sharedModules entry bridges the same value across, so
-                  # unit Environment and user shell agree on the channel.
-                  home-manager.sharedModules =
-                    sharedUserModules
-                    ++ lib.optionals kindDefaults.desktop sharedDesktopUserModules
-                    ++ [
-                      {
-                        keystone.update.channel = lib.mkDefault hostUpdateChannel;
-                      }
-                    ];
-                }
+                (
+                  { options, ... }:
+                  {
+                    # When a consumer explicitly opts into legacy embedded
+                    # home-manager, bridge shared user modules and updateChannel
+                    # into home-manager.sharedModules. In out-of-band mode
+                    # (default), updateChannel is bridged via /etc/keystone/home/defaults.json.
+                    config = lib.optionalAttrs (options ? home-manager) {
+                      home-manager.sharedModules =
+                        sharedUserModules
+                        ++ lib.optionals kindDefaults.desktop sharedDesktopUserModules
+                        ++ [
+                          {
+                            keystone.update.channel = lib.mkDefault hostUpdateChannel;
+                          }
+                        ];
+                    };
+                  }
+                )
               ]
               ++ lib.optional (adminSshKeys != [ ]) {
                 # Bridge admin.sshKeys to installed hosts so the keys survive

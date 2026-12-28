@@ -49,7 +49,6 @@ pkgs.testers.nixosTest {
             enable = true;
             ai.enable = false;
             git.enable = false;
-            sandbox.enable = false;
             theme = {
               name = "tokyo-night";
               catalogs = [

@@ -630,16 +630,26 @@ let
       hasLibvirtUnits = builtins.any (unit: lib.hasPrefix "libvirt" unit) (serviceNames ++ socketNames);
       actualServer = result.config.virtualisation.libvirtd.enable;
       actualClient = result.config.programs.virt-manager.enable;
+      hasEmbeddedHm = result.options ? home-manager;
       connections =
-        result.config.home-manager.users.testuser.dconf.settings."org/virt-manager/virt-manager/connections";
-      actualAutoconnect = if expectedClient then toString connections.autoconnect else "";
+        if hasEmbeddedHm then
+          result.config.home-manager.users.testuser.dconf.settings."org/virt-manager/virt-manager/connections"
+        else
+          { autoconnect = [ ]; };
+      actualAutoconnect =
+        if hasEmbeddedHm && expectedClient then toString connections.autoconnect else "";
       ok =
         actualServer == server
         && hasLibvirtUnits == server
         && actualClient == expectedClient
-        && (!expectedClient || lib.hasInfix "qemu+ssh://admin@ocean/system" actualAutoconnect)
-        && (!expectedClient || lib.hasInfix "qemu+ssh://admin@workstation/system" actualAutoconnect)
-        && lib.hasInfix "qemu:///system" actualAutoconnect == expectedLocalAutoconnect;
+        && (
+          !hasEmbeddedHm
+          || (
+            (!expectedClient || lib.hasInfix "qemu+ssh://admin@ocean/system" actualAutoconnect)
+            && (!expectedClient || lib.hasInfix "qemu+ssh://admin@workstation/system" actualAutoconnect)
+            && lib.hasInfix "qemu:///system" actualAutoconnect == expectedLocalAutoconnect
+          )
+        );
     in
     pkgs.runCommand "hypervisor-${name}" { } ''
       ${lib.optionalString (!ok) ''
@@ -779,7 +789,7 @@ let
       };
       createHome = result.config.users.users.alice.createHome;
       before = result.config.systemd.services.create-user-homes.before;
-      beforeHomeManager = builtins.elem "home-manager-alice.service" before;
+      beforeHomeManager = builtins.elem "ks-home-apply@alice.service" before;
     in
     pkgs.runCommand "zfs-user-home-bootstrap" { } ''
       ${lib.optionalString (!createHome || !beforeHomeManager) ''

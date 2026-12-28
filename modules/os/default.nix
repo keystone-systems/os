@@ -24,6 +24,7 @@
   lib,
   config,
   pkgs,
+  options,
   ...
 }:
 with lib;
@@ -182,6 +183,57 @@ let
           # options had no remaining consumer.
         };
 
+        home = {
+          enable = mkOption {
+            type = types.bool;
+            default = true;
+            description = ''
+              Enable out-of-band Home Manager reconciliation for this user via
+              `ks-home-apply@<user>.service`.
+            '';
+          };
+
+          flake = mkOption {
+            type = types.nullOr types.str;
+            default = null;
+            example = "github:ncrmro/dotfiles#ncrmro@linux-terminal";
+            description = ''
+              Flake reference reconciled out-of-band for this user by
+              `ks-home-apply@<user>.service`.
+
+              When null (default), Keystone OS resolves the upstream product
+              flake from the host's local Nix flake registry:
+              - `ks-desktop` when `desktop.enable = true` (desktop hosts)
+              - `ks-terminal` when `terminal.enable = true` (headless hosts)
+
+              Personal dotfiles flakes (e.g. `github:ncrmro/dotfiles#<profile>`)
+              are strictly per-user overrides.
+            '';
+          };
+
+          offline = mkOption {
+            type = types.nullOr types.bool;
+            default = null;
+            description = ''
+              Pass `--offline` when evaluating and building this user's home
+              flake. Defaults to `keystone.os.homeManager.airgap.enable`.
+            '';
+          };
+
+          stateVersion = mkOption {
+            type = types.str;
+            default = config.system.stateVersion;
+            defaultText = literalExpression "config.system.stateVersion";
+            description = "Home Manager stateVersion used when evaluating dynamic product flakes (`ks-desktop` / `ks-terminal`).";
+          };
+
+          backupFileExtension = mkOption {
+            type = types.str;
+            default = "hm-backup";
+            description = "Backup file extension passed to Home Manager (`HOME_MANAGER_BACKUP_EXT`) on file collisions.";
+          };
+        };
+
         zfs = {
           quota = mkOption {
             type = types.nullOr types.str;
@@ -244,6 +296,7 @@ in
     ./operator-fleet.nix
     ./remote-unlock.nix
     ./users.nix
+    ./home-manager.nix
     ./dotfiles-preflight.nix
     ./ssh.nix
     ./airplay.nix
@@ -791,282 +844,275 @@ in
     };
   };
 
-  config = mkIf cfg.enable {
-    keystone.security.privilegedApproval.enable = mkDefault true;
+  config = mkMerge [
+    (mkIf cfg.enable {
+      keystone.security.privilegedApproval.enable = mkDefault true;
 
-    boot.kernelPackages = mkDefault cfg.kernelPackages;
-    # Installer and hardware-specific kernel overrides retain their matching
-    # nixpkgs userspace. Never mix the fleet module with older ZFS tooling.
-    boot.zfs.package = mkDefault (
-      if config.boot.kernelPackages.zfs_2_4.version == kernelZfs.zfs.version then
-        kernelZfs.zfs
-      else
-        pkgs.zfs
-    );
+      boot.kernelPackages = mkDefault cfg.kernelPackages;
+      # Installer and hardware-specific kernel overrides retain their matching
+      # nixpkgs userspace. Never mix the fleet module with older ZFS tooling.
+      boot.zfs.package = mkDefault (
+        if config.boot.kernelPackages.zfs_2_4.version == kernelZfs.zfs.version then
+          kernelZfs.zfs
+        else
+          pkgs.zfs
+      );
 
-    # Ask systemd-boot to select the highest-resolution firmware console mode
-    # before handing the display to the kernel. Consumers can retain the
-    # firmware-selected mode with an explicit `consoleMode = "keep"` override.
-    boot.loader.systemd-boot.consoleMode = mkDefault "max";
+      # Ask systemd-boot to select the highest-resolution firmware console mode
+      # before handing the display to the kernel. Consumers can retain the
+      # firmware-selected mode with an explicit `consoleMode = "keep"` override.
+      boot.loader.systemd-boot.consoleMode = mkDefault "max";
 
-    # Recover unattended servers and workstations when PID 1 stops feeding an
-    # available watchdog. Keep native systemd options available for host policy.
-    systemd.settings.Manager.RuntimeWatchdogSec = mkIf (elem cfg.hostKind [
-      "server"
-      "workstation"
-    ]) (mkDefault "5min");
+      # Recover unattended servers and workstations when PID 1 stops feeding an
+      # available watchdog. Keep native systemd options available for host policy.
+      systemd.settings.Manager.RuntimeWatchdogSec = mkIf (elem cfg.hostKind [
+        "server"
+        "workstation"
+      ]) (mkDefault "5min");
 
-    systemd.sleep.settings.Sleep = mkIf suspendThenHibernateActive {
-      HibernateDelaySec = cfg.power.suspendThenHibernate.hibernateDelay;
-      HibernateOnACPower = false;
-    };
-
-    environment.etc."keystone/suspend-then-hibernate" = mkIf suspendThenHibernateActive {
-      text = "enabled\n";
-    };
-
-    boot.kernelParams = mkIf consoleSleepActive [
-      "consoleblank=${toString cfg.power.consoleSleep.blankSeconds}"
-    ];
-
-    # Keep routine kernel warnings in journald so printk does not repeatedly
-    # unblank tty1 and wake attached monitors on idle servers.
-    boot.consoleLogLevel = mkIf consoleSleepActive (mkDefault 3);
-
-    systemd.services.keystone-console-dpms-sleep = mkIf consoleSleepActive {
-      description = "Configure VT console DPMS powerdown so attached monitors sleep";
-      wantedBy = [ "multi-user.target" ];
-      after = [ "getty@tty1.service" ];
-      unitConfig.ConditionPathExists = "/dev/tty1";
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-        Environment = "TERM=linux";
-        # setterm issues TIOCLINUX on stdin. Open the VT as a device so
-        # systemd never waits for getty or a login to release its controlling tty.
-        StandardInput = "file:/dev/tty1";
-        TimeoutStartSec = "10s";
-        StandardOutput = "tty";
-        TTYPath = "/dev/tty1";
-        # Prefix with '-' so headless VMs/VPSes without KMS/DRM DPMS support
-        # do not enter a degraded state when setterm's powersave ioctl is unsupported.
-        ExecStart = "-${pkgs.util-linux}/bin/setterm --blank ${toString consoleBlankMinutes} --powersave powerdown --powerdown ${toString cfg.power.consoleSleep.powerdownMinutes}";
+      systemd.sleep.settings.Sleep = mkIf suspendThenHibernateActive {
+        HibernateDelaySec = cfg.power.suspendThenHibernate.hibernateDelay;
+        HibernateOnACPower = false;
       };
-    };
 
-    # Default home-manager to back up clobbered files instead of
-    # aborting activation. Keystone manages a lot of dotfiles
-    # (hyprland.conf, waybar.css, ghostty config, mako, etc.) so the
-    # very first activation on a host that was provisioned
-    # out-of-band — or migrated from another config — reliably hits
-    # file conflicts under ~/.config that the operator hasn't
-    # cleaned. Without a backup extension, the entire activation
-    # fails (exit 4 on switch-to-configuration) instead of the
-    # conflicts being moved aside. mkDefault leaves operators free
-    # to override to a different suffix or to `force = true` per
-    # file.
-    home-manager.backupFileExtension = mkDefault "hm-backup";
+      environment.etc."keystone/suspend-then-hibernate" = mkIf suspendThenHibernateActive {
+        text = "enabled\n";
+      };
 
-    # Derive adminUsername from the user flagged admin = true.
-    # mkDefault keeps explicit assignments winning; consistency with the
-    # admin flag is validated by assertions in modules/os/users.nix.
-    keystone.os.adminUsername = mkIf (adminFlaggedUserNames != [ ]) (
-      mkDefault (head adminFlaggedUserNames)
-    );
+      boot.kernelParams = mkIf consoleSleepActive [
+        "consoleblank=${toString cfg.power.consoleSleep.blankSeconds}"
+      ];
 
-    nix.settings.substituters = mkBefore (
-      optional (binaryCache.usable cfg.binaryCaches.ksSystems) cfg.binaryCaches.ksSystems.url
-      ++ map (cache: cache.url) enabledExtraBinaryCaches
-    );
-    nix.settings.trusted-public-keys = mkBefore (
-      optional (binaryCache.usable cfg.binaryCaches.ksSystems) cfg.binaryCaches.ksSystems.publicKey
-      ++ map (cache: cache.publicKey) enabledExtraBinaryCaches
-    );
+      # Keep routine kernel warnings in journald so printk does not repeatedly
+      # unblank tty1 and wake attached monitors on idle servers.
+      boot.consoleLogLevel = mkIf consoleSleepActive (mkDefault 3);
 
-    # Single authoritative tmpfiles rule for the shared Prometheus textfile directory.
-    systemd.tmpfiles.rules = [
-      "d ${toString cfg.metrics.textfileDirectory} 0755 root root -"
-    ];
+      systemd.services.keystone-console-dpms-sleep = mkIf consoleSleepActive {
+        description = "Configure VT console DPMS powerdown so attached monitors sleep";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "getty@tty1.service" ];
+        unitConfig.ConditionPathExists = "/dev/tty1";
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          Environment = "TERM=linux";
+          # setterm issues TIOCLINUX on stdin. Open the VT as a device so
+          # systemd never waits for getty or a login to release its controlling tty.
+          StandardInput = "file:/dev/tty1";
+          TimeoutStartSec = "10s";
+          StandardOutput = "tty";
+          TTYPath = "/dev/tty1";
+          # Prefix with '-' so headless VMs/VPSes without KMS/DRM DPMS support
+          # do not enter a degraded state when setterm's powersave ioctl is unsupported.
+          ExecStart = "-${pkgs.util-linux}/bin/setterm --blank ${toString consoleBlankMinutes} --powersave powerdown --powerdown ${toString cfg.power.consoleSleep.powerdownMinutes}";
+        };
+      };
 
-    # Assertions for configuration validation
-    assertions = [
-      # Storage assertions (only when storage is enabled)
-      {
-        assertion = !cfg.storage.enable || cfg.storage.devices != [ ];
-        message = "keystone.os.storage.devices must contain at least one disk device";
-      }
-      {
-        assertion = !cfg.binaryCaches.ksSystems.enable || binaryCache.hasUrl cfg.binaryCaches.ksSystems;
-        message = "keystone.os.binaryCaches.ksSystems.url must be set when the cache is enabled";
-      }
-      {
-        assertion =
-          !cfg.binaryCaches.ksSystems.enable || binaryCache.hasPublicKey cfg.binaryCaches.ksSystems;
-        message = "keystone.os.binaryCaches.ksSystems.publicKey must be set when the cache is enabled";
-      }
-      {
-        assertion =
-          !cfg.binaryCaches.ksSystems.enable
-          || binaryCache.credentialFreeHttpsUrl cfg.binaryCaches.ksSystems.url;
-        message = "keystone.os.binaryCaches.ksSystems.url must use credential-free HTTPS without URI user-info or credential query parameters";
-      }
-    ]
-    ++ concatLists (
-      mapAttrsToList (name: cache: [
+      # Derive adminUsername from the user flagged admin = true.
+      # mkDefault keeps explicit assignments winning; consistency with the
+      # admin flag is validated by assertions in modules/os/users.nix.
+      keystone.os.adminUsername = mkIf (adminFlaggedUserNames != [ ]) (
+        mkDefault (head adminFlaggedUserNames)
+      );
+
+      nix.settings.substituters = mkBefore (
+        optional (binaryCache.usable cfg.binaryCaches.ksSystems) cfg.binaryCaches.ksSystems.url
+        ++ map (cache: cache.url) enabledExtraBinaryCaches
+      );
+      nix.settings.trusted-public-keys = mkBefore (
+        optional (binaryCache.usable cfg.binaryCaches.ksSystems) cfg.binaryCaches.ksSystems.publicKey
+        ++ map (cache: cache.publicKey) enabledExtraBinaryCaches
+      );
+
+      # Single authoritative tmpfiles rule for the shared Prometheus textfile directory.
+      systemd.tmpfiles.rules = [
+        "d ${toString cfg.metrics.textfileDirectory} 0755 root root -"
+      ];
+
+      # Assertions for configuration validation
+      assertions = [
+        # Storage assertions (only when storage is enabled)
         {
-          assertion = !cache.enable || binaryCache.hasUrl cache;
-          message = "keystone.os.binaryCaches.extra.${name}.url must be set when the cache is enabled";
+          assertion = !cfg.storage.enable || cfg.storage.devices != [ ];
+          message = "keystone.os.storage.devices must contain at least one disk device";
         }
         {
-          assertion = !cache.enable || binaryCache.hasPublicKey cache;
-          message = "keystone.os.binaryCaches.extra.${name}.publicKey must be set when the cache is enabled";
+          assertion = !cfg.binaryCaches.ksSystems.enable || binaryCache.hasUrl cfg.binaryCaches.ksSystems;
+          message = "keystone.os.binaryCaches.ksSystems.url must be set when the cache is enabled";
         }
         {
-          assertion = !cache.enable || cache.url == null || binaryCache.credentialFreeHttpsUrl cache.url;
-          message = "keystone.os.binaryCaches.extra.${name}.url must use credential-free HTTPS without URI user-info or credential query parameters";
+          assertion =
+            !cfg.binaryCaches.ksSystems.enable || binaryCache.hasPublicKey cfg.binaryCaches.ksSystems;
+          message = "keystone.os.binaryCaches.ksSystems.publicKey must be set when the cache is enabled";
         }
-      ]) cfg.binaryCaches.extra
-    )
-    ++ [
-      {
-        assertion =
-          !cfg.storage.enable
-          || cfg.storage.type == "lvm"
-          || cfg.storage.mode == "single"
-          || length cfg.storage.devices >= 2;
-        message = "Multi-disk modes (mirror, stripe, raidz*) require at least 2 devices";
-      }
-      {
-        assertion = !cfg.storage.enable || cfg.storage.mode != "raidz1" || length cfg.storage.devices >= 3;
-        message = "raidz1 requires at least 3 devices";
-      }
-      {
-        assertion = !cfg.storage.enable || cfg.storage.mode != "raidz2" || length cfg.storage.devices >= 4;
-        message = "raidz2 requires at least 4 devices";
-      }
-      {
-        assertion = !cfg.storage.enable || cfg.storage.mode != "raidz3" || length cfg.storage.devices >= 5;
-        message = "raidz3 requires at least 5 devices";
-      }
-      {
-        assertion = !cfg.storage.enable || cfg.storage.type == "lvm" -> cfg.storage.mode == "single";
-        message = "LVM only supports single-disk mode";
-      }
-      # Non-storage assertions
-      {
-        assertion =
-          !cfg.releaseBootstrap.enable
-          || (
-            cfg.releaseBootstrap.password != null
-            && cfg.releaseBootstrap.password != ""
-            && !(elem (toLower cfg.releaseBootstrap.password) [
-              "changeme"
-              "keystone"
-            ])
-          );
-        message = "keystone.os.releaseBootstrap.enable requires a unique non-default password (not null, empty, 'changeme', or 'keystone')";
-      }
-      {
-        assertion = cfg.remoteUnlock.enable -> (cfg.remoteUnlock.authorizedKeys != [ ] || cfg.users != { });
-        message = "Remote unlock requires authorizedKeys or at least one configured user with keys in keystone.keys";
-      }
-      {
-        assertion =
-          cfg.tpm.enable
-          -> (cfg.secureBoot.enable || (cfg.tpm.experimentalVM && config.keystone.experimental));
-        message = "TPM enrollment requires Secure Boot, except explicitly insecure experimental VM convenience mode";
-      }
-      {
-        assertion = all (pcr: pcr >= 0 && pcr <= 23) cfg.tpm.pcrs;
-        message = "TPM PCR values must be in the range 0-23";
-      }
-      # Hibernation assertions
-      {
-        assertion = !suspendThenHibernateActive || cfg.storage.type == "lvm";
-        message = "Suspend-then-hibernate requires non-ZFS LVM storage.";
-      }
-      {
-        assertion = !suspendThenHibernateActive || cfg.storage.hibernate.enable;
-        message = "Suspend-then-hibernate requires keystone.os.storage.hibernate.enable.";
-      }
-      {
-        assertion = !cfg.storage.hibernate.enable || cfg.storage.type == "lvm";
-        message = "Hibernation requires the LVM storage backend. ZFS cannot support hibernation because dirty writes after freeze corrupt pools.";
-      }
-      {
-        assertion =
-          !cfg.storage.hibernate.enable || cfg.storage.swap.size != "0" && cfg.storage.swap.size != "";
-        message = "Hibernation requires swap to be enabled (storage.swap.size must not be '0' or empty)";
-      }
-    ];
+        {
+          assertion =
+            !cfg.binaryCaches.ksSystems.enable
+            || binaryCache.credentialFreeHttpsUrl cfg.binaryCaches.ksSystems.url;
+          message = "keystone.os.binaryCaches.ksSystems.url must use credential-free HTTPS without URI user-info or credential query parameters";
+        }
+      ]
+      ++ concatLists (
+        mapAttrsToList (name: cache: [
+          {
+            assertion = !cache.enable || binaryCache.hasUrl cache;
+            message = "keystone.os.binaryCaches.extra.${name}.url must be set when the cache is enabled";
+          }
+          {
+            assertion = !cache.enable || binaryCache.hasPublicKey cache;
+            message = "keystone.os.binaryCaches.extra.${name}.publicKey must be set when the cache is enabled";
+          }
+          {
+            assertion = !cache.enable || cache.url == null || binaryCache.credentialFreeHttpsUrl cache.url;
+            message = "keystone.os.binaryCaches.extra.${name}.url must use credential-free HTTPS without URI user-info or credential query parameters";
+          }
+        ]) cfg.binaryCaches.extra
+      )
+      ++ [
+        {
+          assertion =
+            !cfg.storage.enable
+            || cfg.storage.type == "lvm"
+            || cfg.storage.mode == "single"
+            || length cfg.storage.devices >= 2;
+          message = "Multi-disk modes (mirror, stripe, raidz*) require at least 2 devices";
+        }
+        {
+          assertion = !cfg.storage.enable || cfg.storage.mode != "raidz1" || length cfg.storage.devices >= 3;
+          message = "raidz1 requires at least 3 devices";
+        }
+        {
+          assertion = !cfg.storage.enable || cfg.storage.mode != "raidz2" || length cfg.storage.devices >= 4;
+          message = "raidz2 requires at least 4 devices";
+        }
+        {
+          assertion = !cfg.storage.enable || cfg.storage.mode != "raidz3" || length cfg.storage.devices >= 5;
+          message = "raidz3 requires at least 5 devices";
+        }
+        {
+          assertion = !cfg.storage.enable || cfg.storage.type == "lvm" -> cfg.storage.mode == "single";
+          message = "LVM only supports single-disk mode";
+        }
+        # Non-storage assertions
+        {
+          assertion =
+            !cfg.releaseBootstrap.enable
+            || (
+              cfg.releaseBootstrap.password != null
+              && cfg.releaseBootstrap.password != ""
+              && !(elem (toLower cfg.releaseBootstrap.password) [
+                "changeme"
+                "keystone"
+              ])
+            );
+          message = "keystone.os.releaseBootstrap.enable requires a unique non-default password (not null, empty, 'changeme', or 'keystone')";
+        }
+        {
+          assertion = cfg.remoteUnlock.enable -> (cfg.remoteUnlock.authorizedKeys != [ ] || cfg.users != { });
+          message = "Remote unlock requires authorizedKeys or at least one configured user with keys in keystone.keys";
+        }
+        {
+          assertion =
+            cfg.tpm.enable
+            -> (cfg.secureBoot.enable || (cfg.tpm.experimentalVM && config.keystone.experimental));
+          message = "TPM enrollment requires Secure Boot, except explicitly insecure experimental VM convenience mode";
+        }
+        {
+          assertion = all (pcr: pcr >= 0 && pcr <= 23) cfg.tpm.pcrs;
+          message = "TPM PCR values must be in the range 0-23";
+        }
+        # Hibernation assertions
+        {
+          assertion = !suspendThenHibernateActive || cfg.storage.type == "lvm";
+          message = "Suspend-then-hibernate requires non-ZFS LVM storage.";
+        }
+        {
+          assertion = !suspendThenHibernateActive || cfg.storage.hibernate.enable;
+          message = "Suspend-then-hibernate requires keystone.os.storage.hibernate.enable.";
+        }
+        {
+          assertion = !cfg.storage.hibernate.enable || cfg.storage.type == "lvm";
+          message = "Hibernation requires the LVM storage backend. ZFS cannot support hibernation because dirty writes after freeze corrupt pools.";
+        }
+        {
+          assertion =
+            !cfg.storage.hibernate.enable || cfg.storage.swap.size != "0" && cfg.storage.swap.size != "";
+          message = "Hibernation requires swap to be enabled (storage.swap.size must not be '0' or empty)";
+        }
+      ];
 
-    # Avahi/mDNS configuration
-    services.avahi = mkIf cfg.services.avahi.enable {
-      enable = true;
-      nssmdns4 = true;
-      nssmdns6 = true;
-      publish = {
+      # Avahi/mDNS configuration
+      services.avahi = mkIf cfg.services.avahi.enable {
         enable = true;
-        addresses = true;
-        domain = true;
-        hinfo = true;
-        userServices = true;
-        workstation = true;
+        nssmdns4 = true;
+        nssmdns6 = true;
+        publish = {
+          enable = true;
+          addresses = true;
+          domain = true;
+          hinfo = true;
+          userServices = true;
+          workstation = true;
+        };
       };
-    };
 
-    # Firewall configuration
-    networking.firewall.enable = cfg.services.firewall.enable;
+      # Firewall configuration
+      networking.firewall.enable = cfg.services.firewall.enable;
 
-    # Keep systemd-resolved as the DNS integration point without letting it
-    # compete with Avahi for multicast DNS.  Avahi is Keystone's sole mDNS
-    # responder.
-    services.resolved = {
-      enable = cfg.services.resolved.enable;
-      settings.Resolve.MulticastDNS = false;
-    };
+      # Keep systemd-resolved as the DNS integration point without letting it
+      # compete with Avahi for multicast DNS.  Avahi is Keystone's sole mDNS
+      # responder.
+      services.resolved = {
+        enable = cfg.services.resolved.enable;
+        settings.Resolve.MulticastDNS = false;
+      };
 
-    # NetworkManager must not opt individual connections back into mDNS when
-    # Avahi owns discovery for the host.
-    networking.networkmanager.connectionConfig."connection.mdns" =
-      mkIf config.networking.networkmanager.enable 0;
+      # NetworkManager must not opt individual connections back into mDNS when
+      # Avahi owns discovery for the host.
+      networking.networkmanager.connectionConfig."connection.mdns" =
+        mkIf config.networking.networkmanager.enable 0;
 
-    # Nix configuration
-    # Keystone systems are flake-managed. Disable the legacy channel machinery
-    # so Nix does not retain a nonexistent root channel in NIX_PATH.
-    nix.channel.enable = mkDefault false;
-    nix.settings.experimental-features = mkIf cfg.nix.flakes [
-      "nix-command"
-      "flakes"
-    ];
-    nix.settings.auto-optimise-store = cfg.nix.optimiseStore;
+      # Nix configuration
+      # Keystone systems are flake-managed. Disable the legacy channel machinery
+      # so Nix does not retain a nonexistent root channel in NIX_PATH.
+      nix.channel.enable = mkDefault false;
+      nix.settings.experimental-features = mkIf cfg.nix.flakes [
+        "nix-command"
+        "flakes"
+      ];
+      nix.settings.auto-optimise-store = cfg.nix.optimiseStore;
 
-    # nh clean replaces nix.gc with generation-count awareness:
-    # nix.gc only prunes by age, so a burst of rebuilds can leave zero rollback
-    # generations. nh always retains keepGenerations regardless of age.
-    programs.nh = mkIf cfg.nix.nh.enable {
-      enable = true;
-      clean = {
+      # nh clean replaces nix.gc with generation-count awareness:
+      # nix.gc only prunes by age, so a burst of rebuilds can leave zero rollback
+      # generations. nh always retains keepGenerations regardless of age.
+      programs.nh = mkIf cfg.nix.nh.enable {
         enable = true;
-        extraArgs = "--keep-since ${cfg.nix.nh.clean.keepSince} --keep ${toString cfg.nix.nh.clean.keepGenerations}";
+        clean = {
+          enable = true;
+          extraArgs = "--keep-since ${cfg.nix.nh.clean.keepSince} --keep ${toString cfg.nix.nh.clean.keepGenerations}";
+        };
       };
-    };
 
-    # Laptops follow the local timezone as their location changes. A host with
-    # an explicit timezone must disable this service before setting one.
-    services.automatic-timezoned.enable = mkDefault (cfg.hostKind == "laptop");
+      # Laptops follow the local timezone as their location changes. A host with
+      # an explicit timezone must disable this service before setting one.
+      services.automatic-timezoned.enable = mkDefault (cfg.hostKind == "laptop");
 
-    # Leave laptop timezones to automatic-timezoned (or a consumer override).
-    time.timeZone = mkIf (cfg.hostKind != "laptop") (mkDefault "UTC");
-    i18n.defaultLocale = lib.mkDefault "en_US.UTF-8";
+      # Leave laptop timezones to automatic-timezoned (or a consumer override).
+      time.timeZone = mkIf (cfg.hostKind != "laptop") (mkDefault "UTC");
+      i18n.defaultLocale = lib.mkDefault "en_US.UTF-8";
 
-    environment.systemPackages = [
-      pkgs.sops
-      pkgs.ssh-to-age
-    ]
-    ++ lib.optionals isBaremetal [
-      pkgs.lm_sensors
-      pkgs.usbutils
-    ];
-  };
+      environment.systemPackages = [
+        pkgs.sops
+        pkgs.ssh-to-age
+      ]
+      ++ lib.optionals isBaremetal [
+        pkgs.lm_sensors
+        pkgs.usbutils
+      ];
+    })
+
+    (optionalAttrs (options ? home-manager) {
+      home-manager.backupFileExtension = mkIf cfg.enable (mkDefault "hm-backup");
+    })
+  ];
 }
