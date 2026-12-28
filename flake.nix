@@ -446,6 +446,9 @@
             inherit pkgs;
             mode = "switch";
           };
+          ks-update = import ./tests/integration/ks-update.nix {
+            inherit pkgs;
+          };
           ks-systest = pkgs.runCommand "ks-systest-tests" { nativeBuildInputs = [ pkgs.python3 ]; } ''
             python3 ${./tests/module/test-ks-systest.py} ${./bin/ks-systest} ${./dashboards/keystone-dashboard-systest.yaml}
             touch "$out"
@@ -482,6 +485,7 @@
       buildTestNames = [ ];
       # NixOS VM tests, which need KVM.
       vmTestNames = [
+        "ks-update"
         "nas-2bay"
         "onboarding-tpm-recovery"
         "operator-fleet-boot"

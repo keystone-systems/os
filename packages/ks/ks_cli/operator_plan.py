@@ -628,6 +628,34 @@ def operator_update(ctx: OperatorContext) -> int:
                     ctx, changed, service_target, states, closures, digests
                 )
 
+            # Prune hosts whose resolved OS closure is already converged (no pending services)
+            # so a second run on a converged fleet never re-prompts for operator approval.
+            still_changed: list[str] = []
+            for h in changed:
+                t = ctx.targets[h]
+                if t.os_needed and not t.svc_components:
+                    target_closure = closures.get(h)
+                    st = states[h]
+                    if (
+                        (t.mode == "boot" and st.get("staged") == target_closure)
+                        or (
+                            t.mode == "switch"
+                            and st.get("current") == target_closure
+                            and st.get("staged") == target_closure
+                        )
+                    ):
+                        closures.pop(h, None)
+                        digests.pop(h, None)
+                        expected_closures.pop(h, None)
+                        continue
+                still_changed.append(h)
+            changed = still_changed
+            if not changed:
+                print("Fleet up to date", file=ctx.stdout, flush=True)
+                if ctx.remote_signature:
+                    os.write(ctx.remote_plan_fd, b"null\n")
+                return 0
+
         # Cache only Nix store contents. Never issue or save challenges, approvals
         # or success records here. The signing run must recompute its own plan.
         if ctx.prepare_only:

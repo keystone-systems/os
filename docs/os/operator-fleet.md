@@ -22,7 +22,9 @@ host. Prepare again after an interruption, expiry or conflicting operation.
    security-key handle. The namespace is `keystone-operator-os-v1`. A probe
    uses a different signed protocol and a separate challenge purpose.
 3. Verify every target before applying. Each host independently checks the
-   signature, nonce, ten-minute lifetime, fleet, host, mode, current and staged
+   signature, nonce, lifetime (10 minutes for direct plans; up to 2 hours / 7200 s
+   for `allowDeferredBuild` approve-before-build plans carrying an ephemeral
+   initiating-host attestor key), fleet, host, mode, current and staged
    generations, revision and recursive store metadata digest. The digest
    covers paths, NAR hashes and references from the local Nix database.
 4. Apply serially. Each host consumes its challenge before invoking the
@@ -44,10 +46,15 @@ change root-level policy. Review the actual source and recovery plan. The
 request protocol has no key enrollment or general shell operation.
 The verifier requires the authenticated user presence flag reported by OpenSSH at DEBUG2. A changed diagnostic format fails closed. PIN policy depends on the device.
 
-Run `node --test tests/operator-fleet.test.mjs tests/fleet-activation.test.mjs`
-and `nix-build tests/integration/operator-fleet.nix --argstr mode boot` and
-repeat with `switch`. The VM uses a separate test-only signer file for the
-positive activation path. The production socket rejects that software key.
+Run unit and VM checks:
+
+- `node --test tests/operator-fleet.test.mjs tests/fleet-activation.test.mjs` (`[ci-offline]`)
+- `nix build --no-link -L .#vmTests.operator-fleet-boot .#vmTests.operator-fleet-switch` (`[ci-vm]` in `vm-gates.yaml` — single-node VM with disposable test signer, verifies signed activation, `serviceHandler`, and local `ks_cli.heartbeat` staged/running deltas; does not prove hardware YubiKey touch or multi-host SSH)
+- `nix build --no-link -L .#vmTests.ks-update` (`[ci-vm]` in `vm-gates.yaml` — two-node `admin` → `target` VM over CA-signed SSH user certificate and pinned host key with deferred-build signing, convergence no-op, and wrong-host-key/rogue-signer/substituted-closure rejections; stubs Nix evaluation/build and uses a disposable software signer in offline `boot` mode, so it does not prove real Nix builds, YubiKey touch, `switch` mode, or K8s services)
+
+The production socket always rejects test software keys; the VM tests bind a
+disposable signer only for the positive activation path after confirming the
+production policy rejects it.
 
 Activation and its postconditions run in the independent transient unit
 `ks-fleet-activate.service`. If the socket or client disconnects, inspect
@@ -67,7 +74,8 @@ Other targets retain their normal OS fields. Probe, machine and OS-only
 signatures cannot authorize service changes.
 
 Only the service host receives the additional unsigned JSON array `bundle`
-in the verify and apply requests (8 MiB total limit). The installed trusted
+in the verify and apply requests (16 MiB total socket input cap; consumer
+packaging stays bounded below that at 14 MiB). The installed trusted
 handler receives JSON on stdin with tree, components, expires and bundle.
 Its `verify` operation must check the signed tree, reject unsupported names
 and avoid all mutations. Its `apply` operation must repeat those checks

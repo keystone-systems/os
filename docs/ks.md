@@ -5,12 +5,11 @@ description: Command reference for the Keystone infrastructure CLI
 
 # ks CLI reference
 
-`ks` builds and deploys Keystone hosts, enrolls hardware keys, opens secrets,
-and escalates single Kubernetes commands. It is a shell script
-(`packages/ks/ks.sh`) that front-ends the tools which do the real work:
-`nixos-rebuild` for this host, `ks-fleet` for every other host,
-`keystone-approve-exec` for privileged execution, and `ykman`/`ssh-keygen`
-for tokens.
+`ks` builds and deploys Keystone hosts, enrolls hardware keys, and manages
+repository secrets. It is a stdlib-only Python CLI (`packages/ks/ks_cli/`)
+that owns `ks update` directly and invokes optional consumer-defined service
+hooks (`lib/ks_update/integration.py`) alongside `nixos-rebuild`,
+`ks-operator-fleet`, `keystone-approve-exec`, and `ykman`/`ssh-keygen`.
 
 A subcommand belongs in `ks` only when a Keystone module, or the documented
 contributor workflow, invokes it. Anything else belongs in its own script
@@ -19,9 +18,10 @@ under `bin/`.
 ## Global behavior
 
 - `HOSTS` is a comma-separated list such as `workstation,ocean`. When omitted,
-  `ks` uses the current host.
-- A host that is not the current host is deployed by `ks-fleet deploy`. There
-  is one deploy path, not two.
+  `ks build` and `ks switch` default to the current host; `ks update` defaults
+  to all deployable fleet hosts declared in the flake.
+- Remote hosts are deployed via signed operator plans (`ks-operator-fleet`) on
+  enrolled fleets, or via explicit `--sudo` recovery over pinned SSH.
 - Flake discovery reads `/run/current-system/keystone-system-flake` (written
   at activation time by `keystone.systemFlake`). Override with `--flake
   <path>` or `$KS_FLAKE`.
@@ -54,33 +54,41 @@ Build and activate the current local state. No pull, no relock, no push.
 ### `ks update`
 
 ```bash
-ks update [--dry-run] [--dev] [--lock] [--boot] [HOSTS]
+ks update [OPTIONS] [HOSTS]
 ```
 
-Pull, build, and deploy **all fleet hosts** declared in the flake (or an explicit
-comma-separated `HOSTS` subset), skipping hosts whose running/staged closure
-already matches, and print read-only Flux cluster status at the end.
+Pull, plan, build, and deploy **all deployable fleet hosts** declared in the
+flake (or an explicit comma-separated `HOSTS` subset), skipping unchanged
+layers, using quiet NixOS output by default, and ending with a regional
+before → after host heartbeat delta table (`ks_cli.heartbeat`: CPU/disk
+temperatures where available or `N/A`, active/failed systemd units, and
+running/staged OS revision deltas).
 
-- `--dry-run`: evaluate and print the fleet update plan + read-only Flux status
-  without pulling, relocking, or activating any host.
+Key options (run `ks update --help` for the complete list):
+
+- `--dry-run` / `--diff`: preview planned OS/service layers without pulling or activating.
+- `--build`: prebuild target closures without activating or requesting sudo/YubiKey approval.
+- `--prepare`: prepare an unsigned operator plan for remote/offline signing (`--remote-signature`).
+- `--signed-plan`: default on enrolled fleets (`fleet-trust.json` `operatorApproval: true` on clean `main`); supports approve-before-build (`allowDeferredBuild`) with one YubiKey signature and pinned SSH transport.
+- `--sudo`: explicit break-glass recovery over a held root sudo session.
 - `--dev`: skip `git pull --ff-only`; deploy the local checkout.
-- `--lock`: opt-in relock (`nix flake update`), commit `flake.lock`, and push.
-- `--boot`: register the generation for next boot instead of switching now.
+- `--offline`: avoid network substitution/pulls where local closures exist.
+- `--os-only` / `--services-only`: restrict reconciliation to OS closures or consumer-defined service layers.
+- `--boot` / `--switch`: stage for next boot or switch immediately.
+- `--verbose` / `-v`: stream full NixOS evaluation, build, and activation output (failures always print full diagnostics).
 
-#### Standard ownership model (One Command, Three Native Owners)
+#### Ownership model (OS first, optional consumer service hooks)
 
-- **Host OS (`ks update`):** Updates enrolled NixOS fleet hosts directly against
-  native Nix closure state (`/run/current-system` / `/nix/var/nix/profiles/system`)
-  and optionally prints read-only `flux get ks` status at the end — never
-  running `kubectl apply`, `helm`, or `bao`, and never maintaining custom
-  service fingerprint databases.
-- **Cluster services (Flux):** Reconciled declaratively via Cosign-verified Flux
-  `OCIRepository` (`stable` auto-update default, `rc`, or `nightly`/`main`) plus
-  a hardware-signed privileged tier for Namespaces/RBAC/CRDs/ESO. Use
-  `sudo kubectl` directly for break-glass cluster commands (there are no
-  `ks kube` subcommands; `ks/os` stays 100% Kubernetes-free).
-- **Secrets (OpenBao + ESO):** Runtime credentials reconcile via OpenBao and
-  ESO; host-level bootstrap SOPS files use `ks secrets edit|sync|rekey`.
+- **Host OS (`ks_cli.update`):** Updates enrolled NixOS fleet hosts against
+  `/run/current-system` and `/nix/var/nix/profiles/system`, pinning temporary
+  remote GC roots during copy/verify, and printing the regional `ks_cli.heartbeat`
+  delta table. (`ks/os` itself stays 100% Kubernetes-free.)
+- **Optional consumer services (`lib/ks_update/integration.py`):** A fleet repo
+  may supply consumer planning, signed service bundle packaging, and admin
+  reconciliation hooks (reconciling privileged resources outside Flux's scope
+  while keeping routine Flux-managed manifests touchless).
+- **Secrets (OpenBao + ESO / SOPS):** Runtime credentials reconcile via OpenBao
+  and ESO; host-level bootstrap SOPS files use `ks secrets edit|sync|rekey`.
 
 ### `ks activate`
 
@@ -121,9 +129,9 @@ OpenBao-backed flows:
   Recipients come from the hardware-key registry — see `keystone.keys` and
   `hardwareKeyRegistrations.<name>.ageRecipients`.
 - **OpenBao-backed flows**: runtime and cluster service credentials managed in
-  OpenBao remain outside static sops ciphertexts, with fleet `bin/ks-update`
-  and External Secrets / OpenBao integrations syncing credentials under their
-  own auth boundaries.
+  OpenBao remain outside static sops ciphertexts, with `ks update` consumer
+  hooks and External Secrets / OpenBao integrations syncing credentials under
+  their own auth boundaries.
 
 ### `ks hardware-key`
 
