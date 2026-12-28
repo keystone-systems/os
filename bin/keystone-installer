@@ -143,7 +143,14 @@ printf 'Target: %s (SSH port %s)\nSSH identity: %s\nHardware reported by the liv
 
 phase="evaluation"
 git config --global --add safe.directory "$flake_root"
-disk_json="$(nix eval --json "${flake_root}#nixosConfigurations.${host}.config.keystone.os.storage.devices")" \
+disk_json="$(nix eval --json "${flake_root}#nixosConfigurations.${host}.config" --apply '
+  cfg:
+  let
+    boot = cfg.keystone.os.storage.devices or [ ];
+    diskoDisks = builtins.map (d: d.device) (builtins.attrValues (cfg.disko.devices.disk or { }));
+  in
+  builtins.foldl'\'' (acc: d: if builtins.elem d acc then acc else acc ++ [ d ]) [ ] (boot ++ diskoDisks)
+')" \
   || die "cannot evaluate storage devices for $host"
 mapfile -t disks < <(jq -r '.[]' <<<"$disk_json")
 ((${#disks[@]} > 0)) || die "$host declares no storage devices"

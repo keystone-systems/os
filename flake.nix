@@ -466,6 +466,20 @@
                 PYTHONPATH=${./packages/ks} python3 ${./tests/unit/test_ks_cli.py} -v
                 touch "$out"
               '';
+          keystone-installer =
+            pkgs.runCommand "keystone-installer-unit-tests"
+              {
+                nativeBuildInputs = [
+                  pkgs.python3
+                  pkgs.bash
+                  pkgs.jq
+                  pkgs.nix
+                ];
+              }
+              ''
+                KEYSTONE_INSTALLER=${./bin/keystone-installer} python3 ${./tests/unit/test_keystone_installer.py} -v
+                touch "$out"
+              '';
           theme-hook-transaction = themeHookTransaction;
           ks-hardware-key-register = ksHardwareKeyRegister;
           ks-age-identity = ksAgeIdentity;
