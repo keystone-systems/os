@@ -223,6 +223,8 @@ let
     runtimeInputs = [
       pkgs.coreutils
       pkgs.glibc
+      pkgs.gitMinimal
+      pkgs.openssh
       pkgs.jq
       pkgs.nettools
       pkgs.util-linux

@@ -284,6 +284,10 @@ pkgs.runCommand "out-of-band-home-contract"
     printf '%s\n' "${aliceActV1}" > "$WORK/next-pkg"
     cat > "$BIN/nix" <<EOF
     #!${pkgs.bash}/bin/bash
+    if [[ "\$*" == *"#homeConfigurations."* && " \$* " != *" --no-write-lock-file "* ]]; then
+      echo "a personal flake build may rewrite flake.lock" >&2
+      exit 1
+    fi
     echo "nix-build" >> "$WORK/builds.log"
     case "\$*" in
       *"--argstr sshPublicKeysJson [\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestAliceKey2 alice@example.com\"]"*)

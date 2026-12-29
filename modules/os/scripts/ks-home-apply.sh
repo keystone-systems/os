@@ -226,7 +226,7 @@ if [ -z "$ACTIVATION_PKG" ]; then
       ATTR_NAME="${TARGET_USER}@${HOST_NAME}"
     fi
     ACTIVATION_PKG="$(
-      nix build "${NIX_FLAGS[@]}" \
+      nix build "${NIX_FLAGS[@]}" --no-write-lock-file \
         "${BASE_REF}#homeConfigurations.\"${ATTR_NAME}\".activationPackage"
     )"
   fi
