@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -24,6 +27,8 @@ commands:
   build [HOSTS]              build the system closure for each host
   switch [--boot] [--dry-run] [HOSTS]
                              build and activate the current local state
+  update client              reconcile the local Home Manager profile (see --help)
+  update --client            explicitly select Home Manager on a fleet with a client host
   update [OPTIONS] [HOSTS...]
                              plan and deploy OS (and optional consumer service)
                              layers across fleet hosts; run 'ks update --help'
@@ -227,6 +232,55 @@ def cmd_switch(args: Sequence[str], explicit_flake: str | None, local_host: str)
         if not switch_one_host(flake, action, dry_run, host, local_host):
             die(f"switch failed for {host}")
     return 0
+
+
+def client_is_enrolled() -> bool:
+    """Preserve the existing positional target on fleets with a host named client."""
+    try:
+        root = Path(SYSTEM_FLAKE_FILE.read_text().strip())
+        if not root.is_absolute():
+            raise ValueError("expected an absolute system flake path")
+        policy = json.loads((root / "fleet-trust.json").read_text())
+        if not isinstance(policy, dict) or not isinstance(policy.get("modes"), dict):
+            raise ValueError("missing or invalid fleet modes")
+    except (OSError, ValueError) as exc:
+        die(f"cannot check fleet enrollment: {exc}. Use ks update --client for local Home Manager.")
+    return "client" in policy["modes"]
+
+
+def cmd_update_client(args: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="ks update client",
+        description="Reconcile the current user's Home Manager profile without a fleet update.",
+    )
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--home-flake", help="Home Manager flake with optional #profile")
+    source.add_argument("--debug", choices=("terminal", "desktop"),
+                        help="use the OS-pinned recovery product instead of the user flake")
+    parser.add_argument("--build", action="store_true", help="build without activation")
+    parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--dry-run", action="store_true", help="show the command without running it")
+    opts = parser.parse_args(args)
+    if os.geteuid() == 0:
+        die("run ks update client as the intended user")
+    command = ["ks-home-apply"]
+    if opts.debug:
+        command.extend(["--flake", f"ks-{opts.debug}"])
+    elif opts.home_flake:
+        command.extend(["--flake", opts.home_flake])
+    if opts.build:
+        command.append("--build")
+    if opts.offline:
+        command.append("--offline")
+    if opts.force:
+        command.append("--force")
+    if opts.dry_run:
+        print(shlex.join(command))
+        return 0
+    if not shutil.which(command[0]):
+        die("ks-home-apply is missing. Enable out-of-band Home Manager on this host.")
+    return subprocess.run(command, check=False).returncode
 
 
 def cmd_update(
@@ -490,6 +544,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     command = args[i]
     rest = args[i + 1 :]
+    if command == "update" and rest:
+        # --flake has always identified a fleet, in either argument position.
+        # Require --home-flake for a one-off Home Manager source.
+        if rest[0] == "--client":
+            if explicit_flake is not None:
+                die("use --home-flake to select a Home Manager source")
+            return cmd_update_client(rest[1:])
+        if rest[0] == "client" and explicit_flake is None and "--flake" not in rest:
+            if not client_is_enrolled():
+                return cmd_update_client(rest[1:])
     local_host = _hostname()
 
     if command == "build":

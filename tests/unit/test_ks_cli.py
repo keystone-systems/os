@@ -25,6 +25,66 @@ from ks_cli import operator_plan, secrets, sudo_session, update  # noqa: E402
 
 
 class KsCliCoreTests(unittest.TestCase):
+    def test_client_fleet_host(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(ks_main, "cmd_update") as deploy:
+            (Path(td) / "fleet-trust.json").write_text('{"modes":{"client":"boot"}}')
+            ks_main.main(["--flake", td, "update", "client", "--boot"])
+            self.assertEqual(deploy.call_args.args[0], ["client", "--boot"])
+            ks_main.main(["update", "client", "--flake", td])
+            self.assertEqual(deploy.call_args.args[0], ["client", "--flake", td])
+            with patch.object(ks_main, "SYSTEM_FLAKE_FILE", Path(td) / "pointer"):
+                ks_main.SYSTEM_FLAKE_FILE.write_text(td)
+                ks_main.main(["update", "client"])
+                self.assertEqual(deploy.call_args.args[0], ["client"])
+            cfg = update.parse_args(["--host", "client", "--dry-run"], explicit_flake=td, geteuid=lambda: 1000)
+            self.assertEqual(cfg.raw_hosts, ("client",))
+
+    @patch("ks_cli.main.cmd_update")
+    @patch("ks_cli.main.cmd_update_client", return_value=0)
+    def test_client_requires_known_enrollment(self, home, fleet):
+        with tempfile.TemporaryDirectory() as td:
+            pointer = Path(td) / "pointer"
+            policy = Path(td) / "fleet-trust.json"
+            with patch.object(ks_main, "SYSTEM_FLAKE_FILE", pointer):
+                for location, contents in [
+                    (None, None), ("", None), ("relative", None), (td, None),
+                    (td, "bad json"), (td, "{}"), (td, '{"modes":null}'),
+                ]:
+                    with self.subTest(location=location, contents=contents):
+                        if location is not None:
+                            pointer.write_text(location)
+                        if contents is not None:
+                            policy.write_text(contents)
+                        with self.assertRaises(SystemExit) as error:
+                            ks_main.main(["update", "client"])
+                        self.assertNotEqual(error.exception.code, 0)
+                        home.assert_not_called()
+                        fleet.assert_not_called()
+                        self.assertEqual(ks_main.main(["update", "--client"]), 0)
+                        home.assert_called_once_with([])
+                        home.reset_mock()
+                policy.write_text('{"modes":{"workstation":"switch"}}')
+                self.assertEqual(ks_main.main(["update", "client"]), 0)
+                home.assert_called_once_with([])
+                fleet.assert_not_called()
+
+    @patch("ks_cli.main.client_is_enrolled", return_value=False)
+    @patch("ks_cli.main.os.geteuid", return_value=1000)
+    @patch("ks_cli.main.shutil.which", return_value="/bin/ks-home-apply")
+    @patch("ks_cli.main.subprocess.run")
+    def test_client_reconciles_only_home(self, run, which, geteuid, enrolled):
+        run.return_value.returncode = 7
+        self.assertEqual(ks_main.main(["update", "client"]), 7)
+        run.assert_called_once_with(["ks-home-apply"], check=False)
+        for product in ("terminal", "desktop"):
+            ks_main.main(["update", "client", "--debug", product, "--build", "--offline"])
+            run.assert_called_with(
+                ["ks-home-apply", "--flake", f"ks-{product}", "--build", "--offline"], check=False
+            )
+        run.reset_mock()
+        self.assertEqual(ks_main.main(["update", "client", "--dry-run"]), 0)
+        run.assert_not_called()
+
     def test_split_hosts_defaults_and_rejects_malformed(self) -> None:
         self.assertEqual(ks_main.split_hosts(None, "ocean"), ["ocean"])
         self.assertEqual(ks_main.split_hosts("a,b", "ocean"), ["a", "b"])

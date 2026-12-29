@@ -8,6 +8,7 @@ USERS_JSON="${CONFIG_DIR}/users.json"
 DEFAULTS_JSON="${CONFIG_DIR}/defaults.json"
 EVAL_PRODUCT_NIX="${CONFIG_DIR}/eval-product.nix"
 
+BUILD_ONLY=0
 FORCE=0
 OFFLINE_OVERRIDE=""
 FLAKE_OVERRIDE=""
@@ -15,7 +16,7 @@ TARGET_USER=""
 
 usage() {
   cat >&2 <<'EOF'
-Usage: ks-home-apply [--force] [--offline] [--flake <ref>] [username]
+Usage: ks-home-apply [--build] [--force] [--offline] [--flake <ref>] [username]
 
 Reconciles a user's out-of-band Home Manager environment using the flake
 declared in /etc/keystone/home/users.json (or the upstream product default
@@ -25,6 +26,10 @@ EOF
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --build)
+      BUILD_ONLY=1
+      shift
+      ;;
     --force)
       FORCE=1
       shift
@@ -230,6 +235,11 @@ fi
 if [ -z "$ACTIVATION_PKG" ] || [ ! -x "${ACTIVATION_PKG}/activate" ]; then
   echo "ks-home-apply: failed to build Home Manager activation package for ${TARGET_USER} (${FLAKE_REF})" >&2
   exit 1
+fi
+
+if [ "$BUILD_ONLY" -eq 1 ]; then
+  printf '%s\n' "$ACTIVATION_PKG"
+  exit 0
 fi
 
 DESIRED_STAMP="$(jq -nc --argjson base "$INPUT_KEY" --arg pkg "$ACTIVATION_PKG" '$base + {activationPackage: $pkg}')"

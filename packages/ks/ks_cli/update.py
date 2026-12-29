@@ -101,11 +101,13 @@ fi
 
 USAGE = """\
 Usage: ks update [OPTIONS] [HOSTS...]
+       ks update client [--build] [--debug terminal|desktop] [--offline]
 
 Plans OS and optional consumer service layers for each target host, then runs
 only required layers in dependency order (OS first, services second).
 
 Options:
+  --host NAME         Explicit fleet target, including hosts named client
   --flake PATH        Consumer flake path (default: /run/current-system/keystone-system-flake)
   --dev               Use the local tree as is: no pull, no lock refresh
   --lock              Relock inputs for a standalone flake
@@ -469,6 +471,12 @@ def parse_args(
         arg = argv[i]
         if arg in ("-h", "--help"):
             raise CliHelpRequested()
+        elif arg == "--host":
+            if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
+                raise CliUsageError("ks: --host requires a hostname")
+            raw_hosts.append(argv[i + 1])
+            i += 2
+            continue
         elif arg == "--flake":
             if i + 1 >= n:
                 raise CliUsageError("ks: --flake requires a path")

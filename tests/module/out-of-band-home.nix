@@ -329,6 +329,13 @@ pkgs.runCommand "out-of-band-home-contract"
       exit 1
     fi
 
+    # A build-only probe must leave the home and the reconciliation stamp untouched.
+    KS_TEST_CALLER="alice" KS_HOME_DIR_OVERRIDE="$HOME_ALICE" bash ${../../modules/os/scripts/ks-home-apply.sh} --build alice
+    test ! -e "$HOME_ALICE/.config/managed.conf"
+    test ! -e "$HOME_ALICE/.local/state/keystone/home-applied.json"
+    test "$(wc -l < "$WORK/builds.log")" -eq 1
+    : > "$WORK/builds.log"
+
     # 1. Initial apply for alice runs real HM activation and creates the managed symlink.
     KS_TEST_CALLER="alice" KS_HOME_DIR_OVERRIDE="$HOME_ALICE" bash ${../../modules/os/scripts/ks-home-apply.sh} alice
     test "$(wc -l < "$WORK/builds.log")" -eq 1
