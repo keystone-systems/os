@@ -32,13 +32,14 @@ Upstream `ks.systems/os` is only a pinned flake input — you never edit upstrea
 to configure your hosts.
 
 ```bash
-mkdir -p ~/repos/<your-user>
-nix flake new -t github:keystone-systems/os ~/repos/<your-user>/keystone-config
-cd ~/repos/<your-user>/keystone-config
+mkdir -p "$HOME/repos/$USER"
+nix flake new -t github:keystone-systems/os "$HOME/repos/$USER/ks-config"
+cd "$HOME/repos/$USER/ks-config"
 git init -b main
 ```
 
-Edit `flake.nix`:
+Edit `flake.nix`. For independent terminal and desktop updates,
+[check the Keystone pin](keystone/client.md) before building the ISO.
 
 1. Set `admin.username`, `admin.fullName`, `admin.email`, and `defaults.timeZone`.
 2. **Required before install:** Add your driver's SSH public key (e.g.
@@ -53,7 +54,9 @@ GitHub, etc.):
 ```bash
 git add .
 git commit -m "chore: initial keystone-config"
-git remote add origin <your-private-git-url>
+printf 'Private Git URL: '
+read -r repo_url
+git remote add origin "$repo_url"
 git push -u origin main
 ```
 
@@ -190,14 +193,20 @@ recovery key; once booted, run `sudo keystone-onboard --re-enroll`.
 
 ## 5. Day-2: Manage your `keystone-config` codebase
 
-Clone your `keystone-config` repository onto the installed host (or manage it
-from your driver):
+On the installed host, sign in as the admin. Once that account has read
+access to your private remote, clone into the path recorded by the OS
+(default `/home/<admin>/repos/<admin>/ks-config`). Skip cloning if it already exists.
 
 ```bash
-mkdir -p ~/repos/<your-user>
-git clone <your-private-git-url> ~/repos/<your-user>/keystone-config
-cd ~/repos/<your-user>/keystone-config
+config_dir=$(cat /run/current-system/keystone-system-flake)
+printf 'Private Git URL: '
+read -r repo_url
+git clone "$repo_url" "$config_dir"
+cd "$config_dir"
 ```
+
+To check your login environment independently of the OS, follow the
+[client update and recovery guide](keystone/client.md).
 
 Day-2 workflow — edit `flake.nix` or `hosts/<host>/configuration.nix`, commit,
 and deploy:

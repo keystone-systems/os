@@ -23,8 +23,9 @@ under `bin/`.
 - Remote hosts are deployed via signed operator plans (`ks-operator-fleet`) on
   enrolled fleets, or via explicit `--sudo` recovery over pinned SSH.
 - Flake discovery reads `/run/current-system/keystone-system-flake` (written
-  at activation time by `keystone.systemFlake`). Override with `--flake
-  <path>` or `$KS_FLAKE`.
+  at activation time by `keystone.systemFlake`). The default is `/home/<admin>/repos/<admin>/ks-config`.
+  Set `keystone.systemFlake.path` to change it, or pass `--flake <path>`
+  for one fleet command. The working directory and `KS_FLAKE` are ignored.
 
 ## Global flags
 
@@ -32,6 +33,31 @@ under `bin/`.
 - `-h`, `--help`, `help`: show usage.
 
 ## Commands
+
+### Local Home Manager updates
+
+[Build, apply or recover your terminal or desktop](keystone/client.md).
+Use `ks update --client` for the signed-in user. Add `--dry-run` to print the
+helper command, `--build` to build only or `--force` to bypass the cached
+product and disabled-user check. Use `--home-flake` for a one-time source
+or `--debug terminal` / `--debug desktop` for an OS-pinned fallback.
+
+The positional spelling `ks update client` checks `fleet-trust.json` first.
+It deploys the host if the fleet has a member named `client` and stops if
+enrollment cannot be read. Use `ks update --host client` for that host.
+An explicit `--flake` selects fleet operations.
+
+#### GNOME integration options (proposed)
+
+The CLI is available today. Two possible entry points for a future GNOME client are:
+
+- A Keystone panel in System Settings or a separate settings app could show
+  the selected profile, last successful activation, build errors and recovery choices.
+- A top-bar Quick Settings extension could show a text status and open that
+  same view with a keyboard-accessible action.
+
+Both should identify the current user, preview the selected source and require
+confirmation before replacing a profile. Keep fleet deployments out of these controls.
 
 ### `ks build`
 

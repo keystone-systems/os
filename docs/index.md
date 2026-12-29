@@ -78,12 +78,12 @@ Start here:
 
 `keystone-config` is **your** private Git repository — it holds your fleet inventory, host configs, SSH keys, and encrypted secrets. Upstream `ks.systems/os` is consumed read-only as a pinned `keystone` flake input; you never edit upstream `ks.systems/os` to configure your machines.
 
-Create your config repository under `~/repos/<your-user>/keystone-config`:
+Create your config repository at the default path for your login:
 
 ```bash
-mkdir -p ~/repos/<your-user>
-nix flake new -t github:keystone-systems/os ~/repos/<your-user>/keystone-config
-cd ~/repos/<your-user>/keystone-config
+mkdir -p "$HOME/repos/$USER"
+nix flake new -t github:keystone-systems/os "$HOME/repos/$USER/ks-config"
+cd "$HOME/repos/$USER/ks-config"
 git init -b main && git add . && git commit -m "chore: scaffold keystone-config"
 ```
 
@@ -95,7 +95,9 @@ This template gives you:
 - `secrets/` — sops-encrypted host/service secrets (never commit plaintext keys)
 - `docs/keystone/` — local copy of the onboarding and `mkSystemFlake` guides
 
-Day-2 workflow once installed: edit files in your `keystone-config`, commit, push to your private Git remote, and deploy with `ks --flake "$PWD" switch <host>` (local checkout) or `ks --flake "$PWD" update --lock <host>` (pull, relock inputs, commit, push, and deploy).
+Day-2 workflow once installed: edit files in your `keystone-config`, commit, push to your private Git remote, and deploy with `ks --flake "$PWD" switch laptop` (local checkout) or `ks --flake "$PWD" update --lock laptop` (pull, relock inputs, commit, push, and deploy).
+
+For user-only changes, [update your terminal or desktop](keystone/client.md).
 
 ## Recommended decisions
 

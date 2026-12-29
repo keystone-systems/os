@@ -27,8 +27,8 @@ A typical deployment:
 - **Server/NAS** — headless host, storage, and the Kubernetes node that runs applications
 - **Offsite/VPS** — backup target, public-facing reverse proxy, or Headscale coordinator
 
-`ks update --lock` deploys the current host by default. Pass a comma-separated
-list to deploy multiple: `ks update --lock ocean,mercury`.
+Bare `ks update` and `ks update --lock` target the fleet. Name the intended
+host explicitly, or use `ks update --client` for the current user's home.
 
 ## Modules
 

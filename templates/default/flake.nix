@@ -55,19 +55,7 @@
       };
       hostsRoot = ./hosts;
       shared = {
-        # Home Manager user packages — installed per-user on every host.
-        # Start here for tools that should follow your login environment.
-        userModules = [
-          (
-            { pkgs, ... }:
-            {
-              home.packages = with pkgs; [
-                # fd
-              ];
-            }
-          )
-        ];
-
+        # For Linux user packages see docs/keystone/client.md.
         # NixOS system modules — OS-wide on every host. Use only when something
         # truly belongs at the system level (root-owned packages, services,
         # packages needed for other users).
@@ -81,21 +69,6 @@
             }
           )
         ];
-
-        # Home Manager desktop packages — per-user on laptop and workstation
-        # hosts only, not servers. Use for GUI apps.
-        # desktopUserModules = [
-        #   (
-        #     { pkgs, ... }:
-        #     {
-        #       home.packages = with pkgs; [
-        #         obsidian
-        #         vscode
-        #         bitwarden-desktop
-        #       ];
-        #     }
-        #   )
-        # ];
       };
 
       # Each block below represents a single host in this Keystone system.

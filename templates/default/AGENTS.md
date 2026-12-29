@@ -1,7 +1,7 @@
 # Agent guide for this keystone-config repo
 
 This repository was scaffolded from
-[`github:ncrmro/keystone#default`](https://github.com/ncrmro/keystone).
+[`github:keystone-systems/os#default`](https://github.com/keystone-systems/os).
 It declares one Keystone "system" — a fleet of hosts configured as a whole —
 and is consumed by `ks update`, `nixos-rebuild`, and the Keystone installer.
 
@@ -105,8 +105,8 @@ a Linux host, use NixOS option names:
   Manager option and won't evaluate inside the NixOS host module.
 - Same for bash: `programs.bash.interactiveShellInit`.
 
-Home Manager options live in user modules (set via `shared.userModules` or
-`shared.desktopUserModules` in `flake.nix`), not in `hosts/*/configuration.nix`.
+On Linux, put Home Manager options in the [selected user flake](docs/keystone/client.md).
+The host module selects it via `keystone.os.users.<name>.home.flake`.
 
 **Secrets never land in the Nix store.** sops-nix decrypts at activation
 time into `/run/secrets/<name>` (root-owned by default; set `owner`/`mode` to
@@ -134,8 +134,8 @@ update --lock` does the same thing as part of the full deploy.
   clients on the fleet. It does not run the service; applications run in
   Kubernetes.
 - "Add a package to every machine" → `shared.systemModules` for OS-wide,
-  `shared.userModules` for per-user, `shared.desktopUserModules` for GUI hosts
-  only. Comments inside `flake.nix` show each.
+  the selected Home Manager flake for per-user packages on Linux, and
+  `shared.userModules` on macOS.
 - "Set up GitHub auth so I stop hitting 403s" → follow
   [`docs/keystone/github-token.md`](docs/keystone/github-token.md).
 
@@ -192,12 +192,13 @@ Before you call a change done, at minimum:
 3. If the change is ISO-related, `nix build .#iso` produces a file in
    `result/iso/` of at least several hundred MB.
 
-For full deploy validation, run `ks update` and observe the cycle complete.
+Preview one host with `ks update --dry-run laptop` (replace `laptop` with the target).
+Bare `ks update` targets the entire fleet.
 
 ## Where Keystone itself lives
 
 The platform — modules, packages, the `ks` CLI — is at
-[`ncrmro/keystone`](https://github.com/ncrmro/keystone). When you need to
+[`keystone-systems/os`](https://github.com/keystone-systems/os). When you need to
 understand *why* an option exists or what a module wires up, that's where to
 look:
 

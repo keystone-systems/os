@@ -5,7 +5,7 @@ description: How to think about this consumer flake — fleet model, scopes, and
 
 # Reasoning about your keystone-config
 
-This repo is a **consumer flake** for [Keystone](https://github.com/ncrmro/keystone).
+This repo is a **consumer flake** for [Keystone](https://github.com/keystone-systems/os).
 It assumes you know what a [Nix flake](https://nix.dev/concepts/flakes) is,
 roughly what a [NixOS module](https://nixos.org/manual/nixos/stable/#sec-writing-modules)
 and a [Home Manager module](https://nix-community.github.io/home-manager/index.xhtml#sec-usage-configuration)
@@ -20,15 +20,15 @@ and where the convention stops so you can drop back to vanilla Nix.
 ## Your `keystone-config` vs. upstream `ks.systems/os`
 
 You own `keystone-config` as your own private Git repository (typically at
-`~/repos/<your-user>/keystone-config`). Upstream `ks.systems/os` enters only as
+`~/repos/<your-user>/ks-config`). Upstream `ks.systems/os` enters only as
 the pinned `keystone` flake input in `flake.nix`. Never edit upstream to
 configure a host — put host definitions, SSH keys, and sops-encrypted secrets in
 your `keystone-config`, commit, push, and deploy with:
 
 ```bash
-ks --flake "$PWD" switch <host>        # build + activate local checkout
-ks --flake "$PWD" update <host>        # pull + deploy <host>
-ks --flake "$PWD" update --lock <host> # pull + relock inputs + commit + push + deploy
+ks --flake "$PWD" switch laptop        # build + activate local checkout
+ks --flake "$PWD" update laptop        # pull + deploy <host>
+ks --flake "$PWD" update --lock laptop # pull + relock inputs + commit + push + deploy
 ```
 
 ## A real fleet, in one file
@@ -57,7 +57,7 @@ keystone.lib.mkSystemFlake {
   hostsRoot = ./hosts;
 
   shared = {
-    # CLI tools, every user, every host (Linux + macOS).
+    # Home Manager tools for the macbook.
     userModules = [
       ({ pkgs, ... }: { home.packages = with pkgs; [ fd ripgrep jq ]; })
     ];
@@ -65,11 +65,6 @@ keystone.lib.mkSystemFlake {
     # System packages, OS-wide, Linux hosts only (macbook silently skips).
     systemModules = [
       ({ pkgs, ... }: { environment.systemPackages = with pkgs; [ btop ]; })
-    ];
-
-    # GUI apps, only on desktop-class hosts (laptop + workstation).
-    desktopUserModules = [
-      ({ pkgs, ... }: { home.packages = with pkgs; [ obsidian bitwarden-desktop ]; })
     ];
   };
 
@@ -90,8 +85,8 @@ keystone.lib.mkSystemFlake {
 What `mkSystemFlake` does with that:
 
 - Emits `nixosConfigurations.workstation`, `…laptop`, `…server` — full
-  NixOS systems with `ada` as admin, the right timezone, the shared user
-  and system modules layered on, and the relevant keystone services
+  NixOS systems with `ada` as admin, the right timezone, the shared
+  system modules layered on, and the relevant keystone services
   enabled by kind.
 - Emits `homeConfigurations.macbook` — Home Manager only, picking up
   `shared.userModules` but skipping the system + desktop hooks.
@@ -110,8 +105,8 @@ the file follows.
 | Scope | Applies to | Where to write it |
 |---|---|---|
 | Fleet, system | OS-wide on every Linux host | `shared.systemModules` |
-| Fleet, user | Per-user on every host (Linux + macOS) | `shared.userModules` |
-| Desktop, user | Per-user on `laptop` + `workstation` only | `shared.desktopUserModules` |
+| Linux, user | Terminal and desktop packages | [Selected Home Manager flake](client.md) |
+| macOS, user | Shared macbook packages | `shared.userModules` |
 | Host, system | One Linux host's NixOS | `hosts/<name>/configuration.nix` |
 | Host, hardware | One Linux host's disks/CPU/firmware | `hosts/<name>/hardware.nix` |
 | Host, user (macOS) | A `macbook` host | `hosts/<name>/configuration.nix` |
@@ -139,14 +134,10 @@ hosts and a Home Manager module on macOS — use the option names that match.
 
 ## Installing programs
 
-Pick the scope, drop the package in the right module hook:
-
-```nix
-# CLI everywhere → shared.userModules → home.packages
-# Daemon everywhere → shared.systemModules → environment.systemPackages
-# GUI on desktops → shared.desktopUserModules → home.packages
-# One host only → hosts/<name>/configuration.nix → environment.systemPackages
-```
+For Linux CLI tools and graphical apps, edit `home.packages` in the
+[selected Home Manager profile](client.md). Use `environment.systemPackages`
+in `shared.systemModules` for system tools on all Linux hosts or in
+`hosts/<name>/configuration.nix` for one machine.
 
 Package names: [search.nixos.org/packages](https://search.nixos.org/packages).
 
@@ -191,7 +182,7 @@ entry in `hosts = { ... }` and the directory under `hosts/` in sync.
 - [`flake.md`](flake.md) — full `mkSystemFlake` argument + output reference
 - [`onboarding.md`](onboarding.md) — step-by-step first-host walkthrough
 - Keystone's helper source:
-  [`lib/templates.nix`](https://github.com/ncrmro/keystone/blob/main/lib/templates.nix)
+  [`lib/templates.nix`](https://github.com/keystone-systems/os/blob/main/lib/templates.nix)
 - sops-nix: [Mic92/sops-nix](https://github.com/Mic92/sops-nix)
 - Nix fundamentals (when the question isn't about keystone):
   [nix.dev](https://nix.dev),

@@ -63,15 +63,14 @@ hostsRoot = ./hosts;
 
 ### `shared.*`
 
-Three "apply everywhere" module hooks. Pick the right one based on scope:
+Default Linux installs manage [user packages separately](client.md).
+These hooks apply when the corresponding module system is loaded.
 
-| Hook | Applied to | Use for |
-|---|---|---|
-| `shared.systemModules` | OS-wide on every host | Root-owned services, system packages other users need, NixOS-level settings |
-| `shared.userModules` | Per-user on every host (Linux + macOS) | CLI tools, dotfiles, Home Manager program enables |
-| `shared.desktopUserModules` | Per-user on desktop hosts only (laptop, workstation) | GUI apps — Obsidian, browsers, VS Code |
-
-Skip a hook entirely if you have nothing fleet-wide to apply at that scope.
+| Hook | Applied to |
+|---|---|
+| `shared.systemModules` | NixOS hosts |
+| `shared.userModules` | macOS and Linux hosts with legacy embedded Home Manager |
+| `shared.desktopUserModules` | Desktop Linux hosts with legacy embedded Home Manager |
 
 ### `keystoneServices`
 
@@ -120,7 +119,7 @@ Valid `kind` values: `laptop`, `workstation`, `server`, `macbook`.
 ## Where the helper lives
 
 `mkSystemFlake` is defined in
-[`lib/templates.nix`](https://github.com/ncrmro/keystone/blob/main/lib/templates.nix)
+[`lib/templates.nix`](https://github.com/keystone-systems/os/blob/main/lib/templates.nix)
 in the keystone repo. Read that file if you need to see exactly how the
 inventory becomes flake outputs, what defaults each `kind` carries, or
 which keystone NixOS modules are applied automatically per kind.

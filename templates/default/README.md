@@ -1,24 +1,15 @@
 # keystone-config
 
-This repository was generated from the Keystone flake template:
-
-```bash
-nix flake new -t github:ncrmro/keystone keystone-config
-cd keystone-config
-```
-
-Most keystone config changes happen in the `flake.nix`, read more about how
-it works in [`docs/keystone/flake.md`](docs/keystone/flake.md).
+Start with [onboarding](docs/keystone/onboarding.md) and the
+[flake reference](docs/keystone/flake.md).
 
 ## After making changes
 
-```bash
-# Update the current host
-ks update
-
-# Update other hosts
-ks update HOST1,HOST2
-```
+- [Build and apply your terminal or desktop](docs/keystone/client.md) as the
+  signed-in user with `ks update --client --build` followed by `ks update --client`.
+- Preview one OS update with `ks update --dry-run laptop`, then deploy with
+  `ks update laptop`. Replace `laptop` with your host name.
+- **Bare `ks update` targets the entire fleet.**
 
 ## Ask an AI assistant
 

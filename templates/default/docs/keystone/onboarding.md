@@ -75,6 +75,9 @@ made with `nix flake new`.
 
 ## Step 1 — Fill in owner identity
 
+For independent terminal and desktop updates,
+[check the Keystone pin](client.md) before building the ISO.
+
 **Goal:** Replace the `Your Name` / `admin@example.com` placeholders in
 `flake.nix` with your real identity. This is the user that will be created on
 every host.
@@ -307,16 +310,26 @@ flake input — your host configs live in **your** repository.
 git init -b main
 git add flake.nix flake.lock hosts/ secrets/ docs/
 git commit -m "chore: initial keystone-config"
-git remote add origin <your-private-git-url>
+printf 'Private Git URL: '
+read -r repo_url
+git remote add origin "$repo_url"
 git push -u origin main
 ```
 
-Then clone your repository onto the installed host:
+On the installed host, sign in as the admin. Once that account has read
+access to your private remote, clone into the path recorded by the OS
+(default `/home/<admin>/repos/<admin>/ks-config`). Skip cloning if it already exists.
 
 ```bash
-ssh <username>@<target-ip> \
-  'mkdir -p ~/repos/<username> && git clone <your-private-git-url> ~/repos/<username>/keystone-config'
+config_dir=$(cat /run/current-system/keystone-system-flake)
+printf 'Private Git URL: '
+read -r repo_url
+git clone "$repo_url" "$config_dir"
+cd "$config_dir"
 ```
+
+To check your login environment independently of the OS, follow the
+[client update and recovery guide](client.md).
 
 ---
 
