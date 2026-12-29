@@ -51,10 +51,13 @@ An explicit `--flake` selects fleet operations.
 
 The CLI is available today. Two possible entry points for a future GNOME client are:
 
-- A Keystone panel in System Settings or a separate settings app could show
-  the selected profile, last successful activation, build errors and recovery choices.
+- A standalone Keystone Settings app discoverable from Overview could show
+  the selected profile, last successful activation, build errors and recovery
+  choices. Direct integration into GNOME System Settings would need separate
+  support from the control center.
 - A top-bar Quick Settings extension could show a text status and open that
-  same view with a keyboard-accessible action.
+  same view with a keyboard-accessible action. GNOME and Quattro could share
+  a list of actions so both invoke the same client commands.
 
 Both should identify the current user, preview the selected source and require
 confirmation before replacing a profile. Keep fleet deployments out of these controls.

@@ -101,7 +101,8 @@ fi
 
 USAGE = """\
 Usage: ks update [OPTIONS] [HOSTS...]
-       ks update client [--build] [--debug terminal|desktop] [--offline]
+       ks update --client [--build] [--offline] [--force] [--dry-run]
+                          [--home-flake REF | --debug terminal|desktop]
 
 Plans OS and optional consumer service layers for each target host, then runs
 only required layers in dependency order (OS first, services second).

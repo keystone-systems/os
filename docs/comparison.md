@@ -25,17 +25,9 @@ runs in userspace, it works anywhere Nix runs.
 
 ### NixOS (native)
 
-Full integration. The terminal module is applied via `home-manager.nixosModules.home-manager`
-inside your NixOS configuration. Everything works out of the box including hardware key
-support and service coordination.
-
-```nix
-# In your NixOS flake
-home-manager.users.you = {
-  imports = [ terminal.homeModules.default ];
-  keystone.terminal.enable = true;
-};
-```
+On Keystone Linux the OS declares each user's source. A system service
+applies Home Manager separately. [Check or update the current user](keystone/client.md)
+with `ks update --client --build` followed by `ks update --client`.
 
 ### Ubuntu / Other Linux
 

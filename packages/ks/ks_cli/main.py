@@ -27,8 +27,8 @@ commands:
   build [HOSTS]              build the system closure for each host
   switch [--boot] [--dry-run] [HOSTS]
                              build and activate the current local state
-  update client              reconcile the local Home Manager profile (see --help)
-  update --client            explicitly select Home Manager on a fleet with a client host
+  update --client            update your local Home Manager profile (see --help)
+  update client              fleet host if enrolled, otherwise local after enrollment check
   update [OPTIONS] [HOSTS...]
                              plan and deploy OS (and optional consumer service)
                              layers across fleet hosts; run 'ks update --help'
@@ -250,7 +250,7 @@ def client_is_enrolled() -> bool:
 
 def cmd_update_client(args: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(
-        prog="ks update client",
+        prog="ks update --client",
         description="Reconcile the current user's Home Manager profile without a fleet update.",
     )
     source = parser.add_mutually_exclusive_group()
@@ -263,7 +263,7 @@ def cmd_update_client(args: Sequence[str]) -> int:
     parser.add_argument("--dry-run", action="store_true", help="show the command without running it")
     opts = parser.parse_args(args)
     if os.geteuid() == 0:
-        die("run ks update client as the intended user")
+        die("run ks update --client as the intended user")
     command = ["ks-home-apply"]
     if opts.debug:
         command.extend(["--flake", f"ks-{opts.debug}"])

@@ -60,7 +60,11 @@ keystone.os.users.ada.home.flake = "/home/ada/dotfiles#linux-desktop";
 ```
 
 Add packages in that flake's Home Manager modules. Subsequent edits to the
-local checkout can be applied with `ks update --client` alone.
+local checkout can be applied with `ks update --client` alone. If you want
+changes merged elsewhere, first fast-forward the clean checkout with
+`git pull --ff-only`. Changing only the contents of a local profile at the
+same path may leave the OS service's restart triggers unchanged. Run the
+client command on the affected machine to apply those edits.
 
 ## Recover from a broken personal flake
 
@@ -70,7 +74,9 @@ Keep a working shell open. First test the terminal pinned by the running OS:
 ks update --client --debug terminal --build
 ```
 
-Use `desktop` instead for a graphical profile. Add `--offline` if the required
+Use `desktop` to test the OS desktop product. It follows the configured
+desktop environment. On GNOME it does not restore personal extensions or
+Hyprland settings. Add `--offline` if the required
 inputs and packages are cached. If the build works and you need a fallback,
 run `ks update --client --debug terminal` to replace the active profile.
 This can remove personal tools and GUI apps. It leaves the declaration intact.
@@ -78,6 +84,24 @@ After fixing your flake, run `ks update --client --build` and then
 `ks update --client` to restore it. Automatic reconciliation also uses the
 declaration.
 
-For first-boot failures, inspect the system service with
-`systemctl status "ks-home-apply@$(id -un).service"`. For a manual update,
-read the error in the terminal where you ran it.
+## Diagnose and roll back
+
+For manual updates, read the error in the invoking terminal. For automatic
+updates, inspect the system unit and this boot's log:
+
+```bash
+systemctl status "ks-home-apply@$(id -un).service"
+journalctl -b -u "ks-home-apply@$(id -un).service"
+```
+
+The service allows five starts in five minutes. Outside airgap mode a timer
+retries failed or pending profiles roughly every 15 minutes. NetworkManager
+can also trigger a retry on reconnect. A successful retry can replace a
+temporary debug profile with your declared one.
+
+A failed build leaves the active profile in place. If activation changed your
+home, revert the offending edit in the source repository, rebuild and apply
+the corrected profile. For a local Git flake you can also test a known-good
+revision in a separate checkout with `--home-flake` before restoring it.
+Inspect conflicting files before restoring any backups. By default, files
+backed up during activation get a suffix like `.hm-backup-20261229T120000Z-1234`.

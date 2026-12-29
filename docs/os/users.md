@@ -62,51 +62,20 @@ Common datasets auto-created by Keystone modules (future):
 
 Users rarely need to manually create ZFS child datasets - most common use cases are snapshots and backups.
 
-## Home Manager (Coming Soon)
+## Home Manager
 
-### Two Deployment Modes
+Keystone Linux runs Home Manager separately from the OS build. On a headless
+host with `keystone.os.users.alice.terminal.enable = true` and no custom
+source, the system automatically reconciles Alice's `ks-terminal` profile.
+No manual update is needed for first boot. An appliance without a managed
+user profile needs no Home Manager setup.
 
-**System-wide** (NixOS integration):
-
-```nix
-# In system configuration
-keystone.users.alice.homeManager = {
-  programs.helix.enable = true;
-  # ... other home-manager config
-};
-```
-
-- Managed with `nixos-rebuild switch`
-- Requires root/sudo
-- Changes apply system-wide
-
-**Standalone** (Rootless):
-
-```nix
-# In ~/.config/home-manager/home.nix
-programs.helix.enable = true;
-```
-
-- Updated with `home-manager switch` (no sudo)
-- Faster iteration (doesn't rebuild NixOS)
-- User controls deployment timing
-
-### Use Cases
-
-**Replaces**: stow, .dotfiles repos, manual config syncing
-
-**Enables**:
-
-- Same shell/lazygit/helix themes on NixOS, macOS, Codespaces
-- Corporate environments requiring GitHub Codespaces
-- Cross-platform development consistency
-- Declarative dotfile management
-
-**Example**: Engineer works on company macOS laptop, uses Codespaces for containerized work, and personal NixOS desktop - all with identical shell/editor configuration managed through home-manager.
+For local edits or a failed profile, use the [client guide](../keystone/client.md).
+Start with `ks update --client --build` as the affected user.
 
 ## References
 
-- Module implementation: `modules/users/default.nix`
+- Module implementation: `modules/os/users.nix` and `modules/os/home-manager.nix`
 - Complete spec: the legacy `_archive/007-zfs-user-module/` (removed in v1 docs cleanup; see git history)
 - ZFS delegation: `man zfs-allow`
 - Linux mount limitation: https://github.com/openzfs/zfs/discussions/10648
