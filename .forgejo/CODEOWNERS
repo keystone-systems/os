@@ -1,3 +1,5 @@
-.* @ks.systems/engineering
-^(CODEOWNERS|docs/CODEOWNERS|\.gitea/.*|\.forgejo/.*|\.github/.*|AGENTS\.md|CLAUDE\.md|\.agents/.*|flake\.(nix|lock))$ @ncrmro
-^modules/os/(default\.nix|ssh\.nix|remote-administration\.nix|fleet-activation\.nix|scripts/.*)$ @ncrmro
+# BEGIN FOUNDRY MANAGED CODEOWNERS
+.* @ks/foundry-reviewers
+^(\.release/.*|cliff\.toml)$ @ks/Owners
+^(CODEOWNERS|docs/CODEOWNERS|\.gitea/.*|\.forgejo/.*|\.github/.*|AGENTS\.md|CLAUDE\.md|\.agents/.*)$ @ks/Owners
+# END FOUNDRY MANAGED CODEOWNERS
