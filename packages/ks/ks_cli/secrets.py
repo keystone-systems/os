@@ -859,15 +859,17 @@ def format_usage(integration: Any) -> str:
         "",
         "Built-in commands:",
         "  status                     show local TPM2/Secure Boot state, YubiKeys, and OpenBao seal status",
-        "  edit [FILE]                open a sops-encrypted file (defaults to secrets/bootstrap.yaml)",
-        "  sync                       regenerate .sops.yaml from hosts.nix and secrets/recipients.nix",
-        "  rekey                      sync, then re-encrypt every file under secrets/",
         "  enroll-tpm [OPTIONS]       show or apply (--apply) LUKS2 TPM2 / FIDO2 enrollment",
         "  seal-share [--apply]       seal an OpenBao Shamir share into systemd-creds",
         "  tui [--once]               interactive default: hardware status and guided root enrollment",
         "  init-root-ca [OPTIONS]     enroll two independent YubiKey roots with temporary network isolation",
         "  sign-intermediate [OPTS]   sign an OpenBao intermediate CSR with an enrolled YubiKey root",
         "  ssh-cert [OPTIONS]         sign and load a short-lived OpenBao SSH certificate",
+        "",
+        "Frozen optional legacy SOPS backend (requires --legacy-sops or KS_LEGACY_SOPS=1):",
+        "  edit [FILE]                open a legacy sops-encrypted file",
+        "  sync                       regenerate .sops.yaml from hosts.nix and secrets/recipients.nix",
+        "  rekey                      sync, then re-encrypt every file under secrets/",
     ]
     extra = integration.subcommands() if hasattr(integration, "subcommands") else {}
     if extra:
@@ -914,12 +916,21 @@ def cmd_secrets(args: Sequence[str], resolve_flake: Callable[[], Path]) -> int:
         return 0
     if sub == "status":
         return secrets_status(openbao_url)
-    if sub == "edit":
-        return secrets_edit(rest, flake)
-    if sub == "sync":
-        secrets_sync(resolve_flake())
-        return 0
-    if sub == "rekey":
+    if sub in ("edit", "sync", "rekey"):
+        legacy_enabled = os.environ.get("KS_LEGACY_SOPS") == "1"
+        if "--legacy-sops" in rest:
+            legacy_enabled = True
+            rest = [a for a in rest if a != "--legacy-sops"]
+        if not legacy_enabled:
+            die(
+                f"legacy SOPS command '{sub}' is frozen (OpenBao is the primary secrets backend). "
+                f"Pass --legacy-sops or set KS_LEGACY_SOPS=1 to use the frozen SOPS backend."
+            )
+        if sub == "edit":
+            return secrets_edit(rest, flake)
+        if sub == "sync":
+            secrets_sync(resolve_flake())
+            return 0
         secrets_rekey(resolve_flake())
         return 0
     if sub == "enroll-tpm":

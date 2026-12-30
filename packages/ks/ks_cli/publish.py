@@ -1,0 +1,731 @@
+"""Zero-SOPS fleet Nix cache & signed channel publisher (`ks publish`).
+
+Host-agnostic stdlib-only Python command shared by local workstations and CI
+(Forgejo Actions via `--ci`). Reads fleet publishing config from
+`fleet-trust.json`, authenticates to OpenBao via Kanidm OIDC (local) or Forgejo
+JWT OIDC (`--ci`), reads S3 + Nix cache signing credentials from OpenBao KV
+(never SOPS), builds OS/Home closures, uploads missing NARs to the S3 binary
+cache, signs canonical `manifest.json` payloads with ephemeral OpenBao
+`pki_fleet_int` (or break-glass YubiKey PIV slot 9C) leaf certs, and verifies
+every published manifest offline via `ks_cli.signed_cache._verify_x509_chain`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import http.server
+import json
+import os
+import re
+import secrets as py_secrets
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from ks_cli import signed_cache
+
+OIDC_CALLBACK_PORT = 8250
+REV_RE = re.compile(r"^[0-9a-f]{40}$")
+SYSTEM_RE = re.compile(r"^[a-z0-9_]+-[a-z0-9_]+$")
+ATTR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]*$")
+
+
+def note(msg: str) -> None:
+    print(f"ks publish: {msg}", file=sys.stderr, flush=True)
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"ks publish: {msg}", file=sys.stderr, flush=True)
+    raise SystemExit(code)
+
+
+@dataclass(frozen=True)
+class PublishConfig:
+    cache_url: str
+    trusted_public_keys: tuple[str, ...]
+    hosts: tuple[str, ...]
+    openbao_url: str
+    root_ca_file: Path
+    kv_path: str
+    os_channel_subject: str
+    home_channel_subject: str
+    os_pki_role: str
+    home_pki_role: str
+    os_jwt_role: str
+    home_jwt_role: str
+    home_targets: tuple[str, ...]
+    system: str
+
+
+def load_publish_config(flake: Path) -> PublishConfig:
+    trust_path = flake / "fleet-trust.json"
+    if not trust_path.is_file():
+        die(f"missing {trust_path}; initialize fleet-trust.json first")
+    try:
+        data = json.loads(trust_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        die(f"failed to parse {trust_path}: {exc}")
+
+    cache_url = str(data.get("cache") or "").rstrip("/")
+    if not cache_url.startswith("https://"):
+        die(f"fleet-trust.json 'cache' must be an https:// URL (got {cache_url!r})")
+
+    pub_keys = tuple(str(k).strip() for k in (data.get("trustedPublicKeys") or []) if str(k).strip())
+    if not pub_keys:
+        die("fleet-trust.json must declare at least one entry in 'trustedPublicKeys'")
+
+    modes = data.get("modes") or {}
+    hosts = tuple(sorted(str(h) for h in modes.keys()))
+    if not hosts:
+        die("fleet-trust.json 'modes' must declare at least one fleet host")
+
+    pub = data.get("publish") or {}
+    openbao_url = str(
+        os.environ.get("OPENBAO_URL")
+        or os.environ.get("VAULT_ADDR")
+        or pub.get("openbaoUrl")
+        or ""
+    ).rstrip("/")
+    root_ca_rel = str(pub.get("rootCaFile") or "fleet-root-ca.pem")
+    root_ca_file = (flake / root_ca_rel).resolve()
+    kv_path = str(pub.get("kvPath") or "platform/keystone-cache").strip("/")
+    os_subject = str(pub.get("osChannelSubject") or "").strip()
+    home_subject = str(pub.get("homeChannelSubject") or "").strip()
+    if not os_subject:
+        die("fleet-trust.json 'publish.osChannelSubject' is required (e.g. 'os-channel.example.com')")
+    if not home_subject:
+        home_subject = os_subject.replace("os-channel.", "home-channel.", 1)
+
+    home_targets = tuple(str(t).strip() for t in (pub.get("homeTargets") or []) if str(t).strip())
+    return PublishConfig(
+        cache_url=cache_url,
+        trusted_public_keys=pub_keys,
+        hosts=hosts,
+        openbao_url=openbao_url,
+        root_ca_file=root_ca_file,
+        kv_path=kv_path,
+        os_channel_subject=os_subject,
+        home_channel_subject=home_subject,
+        os_pki_role=str(pub.get("osPkiRole") or "os-channel-signing"),
+        home_pki_role=str(pub.get("homePkiRole") or "home-channel-signing"),
+        os_jwt_role=str(pub.get("osJwtRole") or "ks-config-os-channel"),
+        home_jwt_role=str(pub.get("homeJwtRole") or "ks-config-home-channel"),
+        home_targets=home_targets,
+        system=str(pub.get("system") or "x86_64-linux"),
+    )
+
+
+def _ssl_ctx() -> ssl.SSLContext:
+    return ssl.create_default_context()
+
+
+def _openbao_request(
+    base_url: str,
+    path: str,
+    *,
+    token: str | None = None,
+    payload: dict[str, Any] | None = None,
+    method: str | None = None,
+    timeout: int = 20,
+) -> dict[str, Any]:
+    if not base_url.startswith("https://") and not base_url.startswith("http://127.0.0.1"):
+        die(f"OpenBao URL must use https:// (got {base_url!r})")
+    url = f"{base_url.rstrip('/')}/v1/{path.lstrip('/')}"
+    headers = {"Accept": "application/json"}
+    body: bytes | None = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(payload).encode("utf-8")
+    if token:
+        headers["X-Vault-Token"] = token
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, context=_ssl_ctx(), timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as exc:
+        die(f"OpenBao API {path} failed (HTTP {exc.code})")
+    except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+        die(f"OpenBao API {path} error: {exc}")
+    raise AssertionError("unreachable")
+
+
+def _revoke_openbao_token(base_url: str, token: str) -> None:
+    if not token or not base_url:
+        return
+    try:
+        req = urllib.request.Request(
+            f"{base_url.rstrip('/')}/v1/auth/token/revoke-self",
+            data=b"",
+            headers={"X-Vault-Token": token},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, context=_ssl_ctx(), timeout=10):
+            pass
+    except Exception:
+        pass
+
+
+def _oidc_browser_login(base_url: str, *, role: str = "admin") -> str:
+    redirect_uri = f"http://localhost:{OIDC_CALLBACK_PORT}/oidc/callback"
+    init = _openbao_request(
+        base_url,
+        "auth/oidc/oidc/auth_url",
+        payload={"role": role, "redirect_uri": redirect_uri},
+    )
+    auth_url = (init.get("data") or {}).get("auth_url")
+    if not auth_url:
+        die("OpenBao OIDC auth_url response missing data.auth_url")
+    parsed_init = urllib.parse.urlparse(auth_url)
+    qs_init = urllib.parse.parse_qs(parsed_init.query)
+    client_nonce = (qs_init.get("nonce") or [""])[0]
+
+    callback_params: dict[str, str] = {}
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != "/oidc/callback":
+                self.send_response(404)
+                self.end_headers()
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            for key in ("state", "code", "error", "error_description"):
+                if qs.get(key):
+                    callback_params[key] = qs[key][0]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"<html><body><h3>OpenBao login complete. You may close this tab.</h3></body></html>")
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", OIDC_CALLBACK_PORT), _Handler)
+    server.timeout = 180
+    note(f"open this URL to authenticate to OpenBao (role={role}):\n  {auth_url}")
+    try:
+        if shutil.which("xdg-open"):
+            subprocess.Popen(["xdg-open", auth_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            webbrowser.open(auth_url)
+    except Exception:
+        pass
+    try:
+        server.handle_request()
+    finally:
+        server.server_close()
+
+    if callback_params.get("error"):
+        die(f"OpenBao OIDC error: {callback_params.get('error_description') or callback_params['error']}")
+    if not callback_params.get("code") or not callback_params.get("state"):
+        die("OpenBao OIDC login timed out or returned no authorization code")
+
+    query = urllib.parse.urlencode(
+        {
+            "state": callback_params["state"],
+            "code": callback_params["code"],
+            "client_nonce": client_nonce,
+        }
+    )
+    resp = _openbao_request(base_url, f"auth/oidc/oidc/callback?{query}")
+    token = (resp.get("auth") or {}).get("client_token")
+    if not token:
+        die("OpenBao OIDC callback returned no client_token")
+    return str(token)
+
+
+def acquire_openbao_token(
+    base_url: str,
+    *,
+    ci_mode: bool,
+    jwt_role: str,
+    oidc_role: str = "admin",
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, bool]:
+    """Return `(token, should_revoke_on_exit)`."""
+    e = os.environ if env is None else env
+    for key in ("VAULT_TOKEN", "BAO_TOKEN"):
+        if e.get(key):
+            return str(e[key]), False
+
+    req_url = e.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
+    req_tok = e.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
+    if ci_mode or (req_url and req_tok):
+        if not req_url or not req_tok:
+            die("--ci requires ACTIONS_ID_TOKEN_REQUEST_URL and ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+        parsed = urllib.parse.urlparse(req_url)
+        if parsed.scheme != "https":
+            die(f"unexpected OIDC token URL scheme: {parsed.scheme!r}")
+        qs = urllib.parse.parse_qs(parsed.query)
+        qs["audience"] = [f"openbao-{jwt_role}"]
+        full_url = urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(qs, doseq=True)))
+        req = urllib.request.Request(full_url, headers={"Authorization": f"bearer {req_tok}"})
+        try:
+            with urllib.request.urlopen(req, context=_ssl_ctx(), timeout=20) as resp:
+                oidc_jwt = str(json.loads(resp.read().decode("utf-8")).get("value") or "")
+        except Exception as exc:
+            die(f"failed to fetch Forgejo OIDC token: {exc}")
+        if not oidc_jwt:
+            die("Forgejo OIDC token endpoint returned empty value")
+        login = _openbao_request(base_url, "auth/jwt-forgejo/login", payload={"role": jwt_role, "jwt": oidc_jwt})
+        token = str((login.get("auth") or {}).get("client_token") or "")
+        if not token:
+            die("OpenBao jwt-forgejo login returned no client_token")
+        return token, True
+
+    return _oidc_browser_login(base_url, role=oidc_role), True
+
+
+def load_cache_creds_from_openbao(
+    base_url: str,
+    token: str,
+    kv_path: str,
+    *,
+    need_nix_signing_key: bool,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Fetch AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, NIX_CACHE_SIGNING_KEY from OpenBao KV v2."""
+    e = os.environ if env is None else env
+    out = {
+        "AWS_ACCESS_KEY_ID": e.get("AWS_ACCESS_KEY_ID", ""),
+        "AWS_SECRET_ACCESS_KEY": e.get("AWS_SECRET_ACCESS_KEY", ""),
+        "NIX_CACHE_SIGNING_KEY": e.get("NIX_CACHE_SIGNING_KEY", ""),
+    }
+    missing_aws = not out["AWS_ACCESS_KEY_ID"] or not out["AWS_SECRET_ACCESS_KEY"]
+    missing_nix = need_nix_signing_key and not out["NIX_CACHE_SIGNING_KEY"]
+    if not missing_aws and not missing_nix:
+        return out
+
+    resp = _openbao_request(base_url, f"secret/data/{kv_path.lstrip('/')}", token=token)
+    kv = (resp.get("data") or {}).get("data") or {}
+    for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "NIX_CACHE_SIGNING_KEY"):
+        if not out[key] and kv.get(key):
+            out[key] = str(kv[key])
+    if not out["AWS_ACCESS_KEY_ID"] or not out["AWS_SECRET_ACCESS_KEY"]:
+        die(f"missing AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY in env and OpenBao secret/data/{kv_path}")
+    if need_nix_signing_key and not out["NIX_CACHE_SIGNING_KEY"]:
+        die(f"missing NIX_CACHE_SIGNING_KEY in env and OpenBao secret/data/{kv_path}")
+    return out
+
+
+def issue_openbao_leaf(
+    base_url: str,
+    token: str,
+    *,
+    pki_role: str,
+    common_name: str,
+    root_ca_file: Path,
+    work_dir: Path,
+    prefix: str,
+    ttl: str = "720h",
+) -> tuple[Path, Path, Path]:
+    resp = _openbao_request(
+        base_url,
+        f"pki_fleet_int/issue/{pki_role}",
+        token=token,
+        payload={"common_name": common_name, "ttl": ttl},
+    )
+    data = resp.get("data") or {}
+    key_pem = str(data.get("private_key") or "")
+    cert_pem = str(data.get("certificate") or "")
+    ca_chain = data.get("ca_chain") or []
+    chain_pem = "\n".join(str(c) for c in ca_chain) + "\n"
+    if not key_pem or not cert_pem or not ca_chain:
+        die(f"OpenBao pki_fleet_int/issue/{pki_role} returned incomplete cert material")
+
+    key_path = work_dir / f"{prefix}.key"
+    crt_path = work_dir / f"{prefix}.crt"
+    chain_path = work_dir / f"{prefix}.chain"
+    fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, key_pem.encode("utf-8"))
+    finally:
+        os.close(fd)
+    crt_path.write_text(cert_pem, encoding="utf-8")
+    chain_path.write_text(chain_pem, encoding="utf-8")
+    return key_path, crt_path, chain_path
+
+
+def sign_and_publish_manifest(
+    *,
+    kind: str,
+    system: str,
+    attr: str,
+    rev: str,
+    store_path: str,
+    key_path: Path,
+    crt_path: Path,
+    chain_path: Path,
+    root_ca_file: Path,
+    expected_subject: str,
+    cache_url: str,
+    s3_env: Mapping[str, str] | None = None,
+    dry_run_dir: Path | None = None,
+) -> Path | str:
+    if kind not in ("os", "home"):
+        die(f"invalid channel kind: {kind!r}")
+    if not SYSTEM_RE.match(system) or not REV_RE.match(rev):
+        die(f"invalid system ({system!r}) or rev ({rev!r})")
+    if not ATTR_RE.match(attr) or ".." in attr:
+        die(f"invalid attr: {attr!r}")
+
+    manifest_obj = {
+        "schemaVersion": 1,
+        "attr": attr,
+        "system": system,
+        "rev": rev,
+        "storePath": store_path,
+        "publishedAt": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    manifest_bytes = (json.dumps(manifest_obj, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+    with tempfile.TemporaryDirectory(prefix="ks-publish-sign.") as td:
+        tmp = Path(td)
+        m_file = tmp / "manifest.json"
+        sig_bin = tmp / "manifest.sig.bin"
+        sig_b64_file = tmp / "manifest.json.sig"
+        m_file.write_bytes(manifest_bytes)
+        subprocess.run(
+            ["openssl", "dgst", "-sha256", "-sign", str(key_path), "-out", str(sig_bin), str(m_file)],
+            check=True,
+        )
+        sig_b64 = base64.b64encode(sig_bin.read_bytes()).decode("ascii") + "\n"
+        sig_b64_file.write_text(sig_b64, encoding="utf-8")
+
+        # Strict offline verification using the EXACT host verifier (`ks_cli.signed_cache`)!
+        verify_work = tmp / "verify"
+        verify_work.mkdir(mode=0o700)
+        signed_cache._verify_x509_chain(
+            manifest_path=m_file,
+            sig_bin_path=sig_bin,
+            cert_bytes=crt_path.read_bytes(),
+            chain_bytes=chain_path.read_bytes(),
+            root_ca_path=root_ca_file,
+            allowed_subjects=[f"CN={expected_subject}"],
+            allowed_san_uris=[],
+            work_dir=verify_work,
+        )
+
+        rel_dir = f"{kind}-channels/{system}/{attr}/{rev}"
+        if dry_run_dir is not None:
+            dest_dir = dry_run_dir / rel_dir
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            (dest_dir / "manifest.json").write_bytes(manifest_bytes)
+            (dest_dir / "manifest.json.sig").write_text(sig_b64, encoding="utf-8")
+            (dest_dir / "manifest.json.cert").write_bytes(crt_path.read_bytes())
+            (dest_dir / "manifest.json.chain").write_bytes(chain_path.read_bytes())
+            return dest_dir / "manifest.json"
+
+        parsed = urllib.parse.urlparse(cache_url)
+        endpoint = f"{parsed.scheme}://{parsed.netloc}"
+        bucket = parsed.path.strip("/").split("/")[0]
+        env = {**os.environ, **(s3_env or {}), "AWS_EC2_METADATA_DISABLED": "true"}
+        uploads = [
+            (m_file, "manifest.json", "application/json"),
+            (sig_b64_file, "manifest.json.sig", "text/plain"),
+            (crt_path, "manifest.json.cert", "application/x-pem-file"),
+            (chain_path, "manifest.json.chain", "application/x-pem-file"),
+        ]
+        for local_src, name, ctype in uploads:
+            subprocess.run(
+                [
+                    "aws",
+                    "--endpoint-url",
+                    endpoint,
+                    "s3",
+                    "cp",
+                    str(local_src),
+                    f"s3://{bucket}/{rel_dir}/{name}",
+                    "--content-type",
+                    ctype,
+                    "--cache-control",
+                    "no-cache",
+                ],
+                env=env,
+                check=True,
+            )
+        return f"{cache_url}/{rel_dir}/manifest.json"
+
+
+def _s3_nix_target_url(cache_url: str, signing_key_file: Path) -> str:
+    parsed = urllib.parse.urlparse(cache_url)
+    bucket = parsed.path.strip("/").split("/")[0]
+    return (
+        f"s3://{bucket}?endpoint={parsed.netloc}&scheme={parsed.scheme}"
+        f"&region=us-east-1&addressing-style=path&compression=zstd"
+        f"&parallel-compression=false&multipart-upload=true&secret-key={signing_key_file}"
+    )
+
+
+def _build_flake_attr(flake: Path, attr: str) -> str:
+    res = subprocess.run(
+        ["nix", "build", "--no-link", "--no-write-lock-file", "--print-out-paths", f"{flake}#{attr}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        die(f"nix build {attr} failed:\n{res.stderr.strip()}")
+    paths = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    if not paths:
+        die(f"nix build {attr} returned no store path")
+    return paths[-1]
+
+
+def _publish_nix_closures(
+    closures: Sequence[str],
+    *,
+    cache_url: str,
+    trusted_public_keys: Sequence[str],
+    creds: Mapping[str, str],
+    work_dir: Path,
+) -> None:
+    key_file = work_dir / "nix-signing-key"
+    fd = os.open(str(key_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, creds["NIX_CACHE_SIGNING_KEY"].encode("utf-8"))
+    finally:
+        os.close(fd)
+    try:
+        env = {
+            **os.environ,
+            "AWS_ACCESS_KEY_ID": creds["AWS_ACCESS_KEY_ID"],
+            "AWS_SECRET_ACCESS_KEY": creds["AWS_SECRET_ACCESS_KEY"],
+            "AWS_EC2_METADATA_DISABLED": "true",
+            "XDG_CACHE_HOME": str(work_dir / "nix-cache-verify"),
+        }
+        target = _s3_nix_target_url(cache_url, key_file)
+        subprocess.run(["nix", "copy", "--to", target, *closures], env=env, check=True)
+        subprocess.run(
+            [
+                "nix",
+                "store",
+                "verify",
+                "--store",
+                cache_url,
+                "--option",
+                "http2",
+                "false",
+                "--option",
+                "http-connections",
+                "4",
+                "--option",
+                "trusted-public-keys",
+                " ".join(trusted_public_keys),
+                "--recursive",
+                "--no-contents",
+                "--sigs-needed",
+                "1",
+                *closures,
+            ],
+            env=env,
+            check=True,
+        )
+    finally:
+        key_file.unlink(missing_ok=True)
+
+
+def _git_head_rev(flake: Path, allow_dirty: bool) -> str:
+    if not allow_dirty:
+        st = subprocess.run(["git", "-C", str(flake), "status", "--porcelain"], capture_output=True, text=True, check=True)
+        if st.stdout.strip():
+            die("working tree is dirty; commit and push first (or pass --dry-run-dir)")
+    rev = subprocess.check_output(["git", "-C", str(flake), "rev-parse", "HEAD"], text=True).strip()
+    if not REV_RE.match(rev):
+        die(f"unexpected git HEAD rev: {rev!r}")
+    return rev
+
+
+def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
+    parser = argparse.ArgumentParser(
+        prog="ks publish",
+        description="Build, push Nix closures to the fleet S3 cache, and publish OpenBao/YubiKey-signed OS & Home channel manifests (zero SOPS).",
+    )
+    parser.add_argument("--host", action="append", default=[], help="Target specific fleet host(s) (repeatable; default: all hosts in fleet-trust.json)")
+    parser.add_argument("--no-home", action="store_true", help="Skip Home Manager channel targets")
+    parser.add_argument("--extra-attr", action="append", default=[], help="Extra flake attr to build and push to the S3 Nix cache (repeatable)")
+    parser.add_argument("--signer", choices=("openbao", "yubikey"), default="openbao", help="Manifest signing backend (default: openbao)")
+    parser.add_argument("--ci", action="store_true", help="Use Forgejo Actions OIDC instead of interactive Kanidm OIDC")
+    parser.add_argument("--days", type=int, default=30, help="Leaf cert validity in days for --signer yubikey (default: 30)")
+    parser.add_argument("--skip-nix-copy", action="store_true", help="Skip uploading NARs to S3 (publish signed manifests only)")
+    parser.add_argument("--dry-run-dir", type=Path, default=None, help="Write signed manifests locally instead of S3 and verify offline")
+    parser.add_argument("--rev", default="", help="Override 40-hex git revision (default: git rev-parse HEAD)")
+    parsed = parser.parse_args(list(args))
+
+    flake: Path = resolve_flake()
+    cfg = load_publish_config(flake)
+    if not cfg.root_ca_file.is_file():
+        die(f"missing root CA bundle: {cfg.root_ca_file}")
+
+    target_hosts = tuple(parsed.host) if parsed.host else cfg.hosts
+    unknown = [h for h in target_hosts if h not in cfg.hosts]
+    if unknown:
+        die(f"unknown fleet host(s) not in fleet-trust.json: {', '.join(unknown)}")
+
+    home_targets = () if parsed.no_home else cfg.home_targets
+    rev = parsed.rev or _git_head_rev(flake, allow_dirty=parsed.dry_run_dir is not None)
+
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix="ks-publish.") as td:
+        work = Path(td)
+        token = ""
+        revoke_token = False
+        creds: dict[str, str] = {}
+        try:
+            need_openbao = parsed.signer == "openbao" or (
+                parsed.dry_run_dir is None
+                and (not os.environ.get("AWS_ACCESS_KEY_ID") or not os.environ.get("NIX_CACHE_SIGNING_KEY"))
+            )
+            if need_openbao:
+                if not cfg.openbao_url:
+                    die("OpenBao URL not configured (set fleet-trust.json publish.openbaoUrl or OPENBAO_URL)")
+                token, revoke_token = acquire_openbao_token(
+                    cfg.openbao_url,
+                    ci_mode=parsed.ci,
+                    jwt_role=cfg.os_jwt_role if target_hosts else cfg.home_jwt_role,
+                )
+                if parsed.dry_run_dir is None:
+                    creds = load_cache_creds_from_openbao(
+                        cfg.openbao_url,
+                        token,
+                        cfg.kv_path,
+                        need_nix_signing_key=not parsed.skip_nix_copy,
+                    )
+
+            note(f"building {len(target_hosts)} OS host closure(s) at rev {rev[:10]}")
+            os_paths: dict[str, str] = {}
+            all_closures: list[str] = []
+            for host in target_hosts:
+                store_path = _build_flake_attr(flake, f"nixosConfigurations.{host}.config.system.build.toplevel")
+                os_paths[host] = store_path
+                all_closures.append(store_path)
+
+            home_paths: dict[str, str] = {}
+            for target in home_targets:
+                store_path = _build_flake_attr(flake, f'homeConfigurations."{target}".activationPackage')
+                home_paths[target] = store_path
+                all_closures.append(store_path)
+
+            for extra in parsed.extra_attr:
+                all_closures.append(_build_flake_attr(flake, extra.removeprefix(".#")))
+
+            if not parsed.skip_nix_copy and parsed.dry_run_dir is None:
+                note(f"publishing {len(all_closures)} signed Nix closure(s) to {cfg.cache_url}")
+                _publish_nix_closures(
+                    all_closures,
+                    cache_url=cfg.cache_url,
+                    trusted_public_keys=cfg.trusted_public_keys,
+                    creds=creds,
+                    work_dir=work,
+                )
+
+            certs: dict[str, tuple[Path, Path, Path]] = {}
+            if parsed.signer == "openbao":
+                if os_paths:
+                    certs["os"] = issue_openbao_leaf(
+                        cfg.openbao_url,
+                        token,
+                        pki_role=cfg.os_pki_role,
+                        common_name=cfg.os_channel_subject,
+                        root_ca_file=cfg.root_ca_file,
+                        work_dir=work,
+                        prefix="os",
+                    )
+                if home_paths:
+                    certs["home"] = issue_openbao_leaf(
+                        cfg.openbao_url,
+                        token,
+                        pki_role=cfg.home_pki_role,
+                        common_name=cfg.home_channel_subject,
+                        root_ca_file=cfg.root_ca_file,
+                        work_dir=work,
+                        prefix="home",
+                    )
+            else:
+                helper = Path(__file__).resolve().parents[1] / "sign-channel-leaf"
+                if not helper.is_file():
+                    die("break-glass --signer yubikey requires the installed Linux ks package (sign-channel-leaf)")
+                specs: list[str] = []
+                if os_paths:
+                    specs.extend(["--spec", f"os={cfg.os_channel_subject}"])
+                if home_paths:
+                    specs.extend(["--spec", f"home={cfg.home_channel_subject}"])
+                subprocess.run(
+                    [
+                        str(helper),
+                        "--root-bundle",
+                        str(cfg.root_ca_file),
+                        "--out-dir",
+                        str(work),
+                        "--days",
+                        str(parsed.days),
+                        *specs,
+                    ],
+                    check=True,
+                )
+                if os_paths:
+                    certs["os"] = (work / "os.key", work / "os.crt", work / "os.chain")
+                if home_paths:
+                    certs["home"] = (work / "home.key", work / "home.crt", work / "home.chain")
+
+            try:
+                for host, store_path in os_paths.items():
+                    key_p, crt_p, chain_p = certs["os"]
+                    out_ref = sign_and_publish_manifest(
+                        kind="os",
+                        system=cfg.system,
+                        attr=host,
+                        rev=rev,
+                        store_path=store_path,
+                        key_path=key_p,
+                        crt_path=crt_p,
+                        chain_path=chain_p,
+                        root_ca_file=cfg.root_ca_file,
+                        expected_subject=cfg.os_channel_subject,
+                        cache_url=cfg.cache_url,
+                        s3_env=creds,
+                        dry_run_dir=parsed.dry_run_dir,
+                    )
+                    note(f"verified OS manifest: {out_ref}")
+
+                for target, store_path in home_paths.items():
+                    key_p, crt_p, chain_p = certs["home"]
+                    out_ref = sign_and_publish_manifest(
+                        kind="home",
+                        system=cfg.system,
+                        attr=target,
+                        rev=rev,
+                        store_path=store_path,
+                        key_path=key_p,
+                        crt_path=crt_p,
+                        chain_path=chain_p,
+                        root_ca_file=cfg.root_ca_file,
+                        expected_subject=cfg.home_channel_subject,
+                        cache_url=cfg.cache_url,
+                        s3_env=creds,
+                        dry_run_dir=parsed.dry_run_dir,
+                    )
+                    note(f"verified Home manifest: {out_ref}")
+            finally:
+                for key_p, _, _ in certs.values():
+                    key_p.unlink(missing_ok=True)
+        finally:
+            if revoke_token and token:
+                _revoke_openbao_token(cfg.openbao_url, token)
+
+    note(f"done! published and verified rev {rev[:10]}")
+    return 0

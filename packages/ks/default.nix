@@ -82,6 +82,11 @@ stdenvNoCC.mkDerivation {
         --unset PYTHONPATH --unset PYTHONHOME \
         --add-flags "-sP $out/lib/ks/sign_intermediate.py" \
         --prefix PATH : "${lib.makeBinPath [ openssl ]}"
+      install -m 0444 sign_channel_leaf.py "$out/lib/ks/sign_channel_leaf.py"
+      makeWrapper "${ceremonyPython}/bin/python3" "$out/lib/ks/sign-channel-leaf" \
+        --unset PYTHONPATH --unset PYTHONHOME \
+        --add-flags "-sP $out/lib/ks/sign_channel_leaf.py" \
+        --prefix PATH : "${lib.makeBinPath [ openssl ]}"
       install -m 0444 root_wizard.py "$out/lib/ks/root_wizard.py"
       install -m 0444 secrets_tui.py "$out/lib/ks/secrets_tui.py"
       makeWrapper "${ceremonyPython}/bin/python3" "$out/lib/ks/tui" \

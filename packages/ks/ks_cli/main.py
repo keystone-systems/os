@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from ks_cli import secrets, update
+from ks_cli import publish, secrets, update
 
 SYSTEM_FLAKE_FILE = Path("/run/current-system/keystone-system-flake")
 AGE_YUBIKEY_RE = re.compile(r"age1yubikey1[a-z0-9]*")
@@ -33,6 +33,9 @@ commands:
                              plan and deploy OS (and optional consumer service)
                              layers across fleet hosts; run 'ks update --help'
                              for all options
+  publish [OPTIONS]          build, push signed Nix closures to S3, and publish
+                             OpenBao/YubiKey-signed OS & Home channel manifests
+                             (zero SOPS); run 'ks publish --help' for options
   activate <STORE_PATH>      activate a pre-built system closure
   approve --reason R -- CMD [ARG ...]
                              run an allowlisted privileged command
@@ -571,6 +574,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return cmd_switch(rest, explicit_flake, local_host)
     if command == "update":
         return cmd_update(rest, explicit_flake, local_host)
+    if command == "publish":
+        return publish.cmd_publish(rest, lambda: resolve_flake(explicit_flake))
     if command == "activate":
         return cmd_activate(rest)
     if command == "approve":
