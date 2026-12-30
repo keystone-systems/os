@@ -477,15 +477,19 @@
             pkgs.runCommand "ks-cli-unit-tests"
               {
                 nativeBuildInputs = [
-                  pkgs.python3
+                  (pkgs.python3.withPackages (ps: [
+                    ps.cryptography
+                    pkgs.yubikey-manager
+                  ]))
                   pkgs.git
                   pkgs.openssh
                   pkgs.openssl
                 ];
               }
               ''
-                PYTHONPATH=${./packages/ks} python3 ${./tests/unit/test_ks_cli.py} -v
-                PYTHONPATH=${./packages/ks} python3 ${./tests/unit/test_os_signed_cache.py} -v
+                cd ${self}
+                PYTHONPATH=packages/ks:tests/unit python3 -m unittest -v \
+                  test_ks_cli test_ks_publish test_os_signed_cache test_sign_intermediate
                 touch "$out"
               '';
           os-signed-cache = import ./tests/module/os-signed-cache.nix {
@@ -700,6 +704,7 @@
 
         # SSH public key registry — single source of truth for all keys
         keys = ./modules/keys.nix;
+        devices = ./modules/devices.nix;
         remoteAdministration = { ... }: {
           imports = [
             ./modules/os/privileged-approval.nix

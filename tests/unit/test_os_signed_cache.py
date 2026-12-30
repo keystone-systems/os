@@ -4,19 +4,18 @@
 from __future__ import annotations
 
 import base64
-import http.server
 import json
 import os
 import shutil
-import socketserver
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
+
+from signed_cache_fixtures import _ChannelServer, _gen_ec_key, _run, _sign_b64, make_root
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "packages/ks"))
@@ -24,44 +23,6 @@ sys.path.insert(0, str(ROOT / "packages/ks"))
 from ks_cli import signed_cache, update  # noqa: E402
 
 FAKE_TOPLEVEL = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-ocean"
-
-
-def _run(cmd: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=True)
-
-
-def _gen_ec_key(path: Path) -> None:
-    _run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(path)])
-
-
-def _sign_b64(key_path: Path, data_path: Path) -> str:
-    res = subprocess.run(
-        ["openssl", "dgst", "-sha256", "-sign", str(key_path), str(data_path)],
-        capture_output=True,
-        check=True,
-    )
-    return base64.b64encode(res.stdout).decode("ascii") + "\n"
-
-
-class _QuietHandler(http.server.SimpleHTTPRequestHandler):
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        pass
-
-
-class _ChannelServer:
-    def __init__(self, root_dir: Path) -> None:
-        handler = lambda *a, **kw: _QuietHandler(*a, directory=str(root_dir), **kw)
-        self.httpd = socketserver.TCPServer(("127.0.0.1", 0), handler)
-        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
-
-    def __enter__(self) -> "_ChannelServer":
-        self.thread.start()
-        return self
-
-    def __exit__(self, *args: object) -> None:
-        self.httpd.shutdown()
-        self.httpd.server_close()
 
 
 class OsSignedCacheTests(unittest.TestCase):
@@ -79,18 +40,7 @@ class OsSignedCacheTests(unittest.TestCase):
         # Ephemeral PKI: Root CA -> Leaf (codeSigning) + TLS Leaf (serverAuth) + Ed25519
         pki = self.tmp / "pki"
         pki.mkdir()
-        self.root_key = pki / "root.key"
-        self.root_cert = pki / "root.pem"
-        _gen_ec_key(self.root_key)
-        root_cfg = pki / "root.cnf"
-        root_cfg.write_text(
-            "[req]\ndistinguished_name=dn\nx509_extensions=v3_ca\nprompt=no\n"
-            "[dn]\nCN=Keystone OS Test Root CA\n"
-            "[v3_ca]\nbasicConstraints=critical,CA:TRUE\n"
-            "keyUsage=critical,keyCertSign,cRLSign\n",
-            encoding="utf-8",
-        )
-        _run(["openssl", "req", "-x509", "-new", "-key", str(self.root_key), "-sha256", "-days", "30", "-config", str(root_cfg), "-out", str(self.root_cert)])
+        self.root_key, self.root_cert = make_root(pki, "Keystone OS Test Root CA")
 
         self.leaf_key = pki / "leaf.key"
         self.leaf_csr = pki / "leaf.csr"

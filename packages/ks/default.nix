@@ -11,6 +11,7 @@
   makeWrapper,
   age-plugin-yubikey,
   coreutils,
+  curl,
   git,
   hostname,
   nix,
@@ -34,6 +35,7 @@ let
   runtimePath = lib.makeBinPath [
     age-plugin-yubikey
     coreutils
+    curl
     git
     hostname
     nix

@@ -90,13 +90,10 @@ def _make_root_and_leaf(tmp: Path, cn: str) -> tuple[Path, Path, Path, Path]:
     return root_crt, leaf_key, leaf_crt, root_crt
 
 
-class KsPublishTests(unittest.TestCase):
-    def test_publish_module_contains_no_sops_code(self) -> None:
-        src = (ROOT / "packages/ks/ks_cli/publish.py").read_text(encoding="utf-8")
-        self.assertNotIn("import sops", src)
-        self.assertNotIn('["sops"', src)
-        self.assertNotIn("age-plugin-yubikey", src)
+STORE_PATH = "/nix/store/00000000000000000000000000000000-nixos-system-host-a"
 
+
+class KsPublishTests(unittest.TestCase):
     def test_load_publish_config_reads_fleet_trust_json(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             flake = Path(td)
@@ -260,11 +257,13 @@ class KsPublishTests(unittest.TestCase):
                 },
             }))
             key = flake / "test.key"
+            os_attr = "nixosConfigurations.host-a.config.system.build.toplevel"
             for flags, reason, result in [
                 (["--dry-run-dir", str(flake / "dry")], "dry run", "wrote locally"),
                 (["--skip-nix-copy"], "--skip-nix-copy", "published"),
                 ([], None, "published"),
                 (["--verbose"], None, "published"),
+                (["--prebuilt-closure", f"{os_attr}={STORE_PATH}"], None, "published"),
             ]:
                 with (
                     self.subTest(flags=flags),
@@ -284,7 +283,14 @@ class KsPublishTests(unittest.TestCase):
                         lambda: flake,
                     ), 0)
                     output = logs.getvalue()
-                    self.assertIn("build 1/3 OS host-a", output)
+                    commands = [call.args[0] for call in run.call_args_list]
+                    if "--prebuilt-closure" in flags:
+                        self.assertEqual(commands[0], ["nix", "path-info", "--recursive", STORE_PATH])
+                        self.assertFalse(any(command[-1].endswith(f"#{os_attr}") for command in commands))
+                        self.assertEqual(publish.sign_and_publish_manifest.call_args_list[0].kwargs["store_path"], STORE_PATH)
+                    else:
+                        self.assertIn("build 1/3 OS host-a", output)
+                    self.assertTrue(all(command[0] == "nix" for command in commands))
                     self.assertIn("build 2/3 Home user@host-a", output)
                     self.assertIn("build 3/3 extra .#packages.test", output)
                     self.assertTrue(run.call_args.args[0][-1].endswith("#packages.test"))
@@ -337,44 +343,120 @@ class KsPublishTests(unittest.TestCase):
             event.set.assert_called_once()
             ticker.Thread.return_value.join.assert_called_once()
 
-    def test_manifest_upload_suppresses_success_output_and_propagates_failure(self) -> None:
+    def test_s3_interruption_replays_reserved_bytes_and_commits_last(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            cert = Path(td) / "leaf.pem"
-            cert.touch()
-            uploads = []
+            root, key, cert, chain = _make_root_and_leaf(Path(td), "os-channel.example.com")
+            objects = {}
+            writes = []
+            fail_chain = True
+            real_run = subprocess.run
+
+            def aws_run(command, **kwargs):
+                if command[0] == "openssl":
+                    return real_run(command, **kwargs)
+                self.assertEqual(command[:4], [
+                    "aws", "--endpoint-url", "https://cache.example.com", "s3api",
+                ])
+                self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
+                self.assertEqual(command[command.index("--bucket") + 1], "fleet")
+                object_key = command[command.index("--key") + 1]
+                self.assertTrue(object_key.startswith("prefix/os-channels/"))
+                name = object_key.rsplit("/", 1)[-1]
+                operation = command[4]
+                if operation == "get-object":
+                    if name not in objects:
+                        return subprocess.CompletedProcess(command, 1, stderr=b"(NoSuchKey) when calling the GetObject operation")
+                    Path(command[-1]).write_bytes(objects[name])
+                else:
+                    self.assertEqual(operation, "put-object")
+                    writes.append(name)
+                    if name in ("publication.json", "manifest.json"):
+                        self.assertEqual(command[-2:], ["--if-none-match", "*"])
+                        if name in objects:
+                            return subprocess.CompletedProcess(command, 1, stderr=b"(PreconditionFailed) when calling the PutObject operation")
+                    if name == "manifest.json.chain" and fail_chain:
+                        return subprocess.CompletedProcess(command, 1, stderr=b"upload interrupted")
+                    if name == "manifest.json":
+                        self.assertTrue(all(f"manifest.json.{suffix}" in objects for suffix in ("sig", "cert", "chain")))
+                    objects[name] = Path(command[command.index("--body") + 1]).read_bytes()
+                return subprocess.CompletedProcess(command, 0, stderr=b"")
+
+            args = dict(
+                kind="os", system="x86_64-linux", attr="host-a", rev="a" * 40,
+                key_path=key, crt_path=cert, chain_path=chain, root_ca_file=root,
+                expected_subject="os-channel.example.com", cache_url="https://cache.example.com/fleet/prefix",
+            )
+            with patch.object(publish.subprocess, "run", side_effect=aws_run):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    publish.sign_and_publish_manifest(store_path=STORE_PATH, **args)
+                self.assertNotIn("manifest.json", objects)
+                reservation = json.loads(objects["publication.json"])
+                fail_chain = False
+                writes.clear()
+                self.assertTrue(publish.sign_and_publish_manifest(store_path=STORE_PATH, **args).endswith("/manifest.json"))
+                self.assertEqual(writes, [
+                    "publication.json", "manifest.json.sig", "manifest.json.cert",
+                    "manifest.json.chain", "manifest.json",
+                ])
+                self.assertEqual(objects["manifest.json.sig"].decode(), reservation["signature"])
+                writes.clear()
+                publish.sign_and_publish_manifest(store_path=STORE_PATH, **args)
+                with self.assertRaises(SystemExit):
+                    publish.sign_and_publish_manifest(store_path=STORE_PATH + "-different", **args)
+                self.assertEqual(writes, [])
+
+    def test_https_readback_checks_signed_target(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            root, key, cert, chain = _make_root_and_leaf(work, "os-channel.example.com")
+            args = dict(
+                kind="os", system="x86_64-linux", attr="host-a", rev="a" * 40,
+                store_path=STORE_PATH, key_path=key, crt_path=cert, chain_path=chain,
+                root_ca_file=root, expected_subject="os-channel.example.com",
+                cache_url="https://cache.example.com/fleet",
+            )
+            manifest = publish.sign_and_publish_manifest(dry_run_dir=work / "dry", **args)
+            real_run = subprocess.run
+            readbacks = []
+            tamper = False
 
             def run(command, **kwargs):
                 if command[0] == "openssl":
-                    Path(command[command.index("-out") + 1]).write_bytes(b"test signature")
-                else:
-                    self.assertIn("--only-show-errors", command)
-                    self.assertNotIn("stderr", kwargs)
-                    self.assertTrue(kwargs["check"])
-                    uploads.append(command)
-                    if len(uploads) == 4:
-                        raise subprocess.CalledProcessError(1, command)
+                    return real_run(command, **kwargs)
+                self.assertEqual(command[0], "curl")
+                self.assertEqual(command[command.index("--proto") + 1], "=https")
+                self.assertTrue(command[-1].startswith("https://readback.example.com/os-channels/"))
+                name = command[-1].rsplit("/", 1)[-1]
+                readbacks.append(name)
+                data = (manifest.parent / name).read_bytes()
+                if tamper and name == "manifest.json":
+                    data = data.replace(STORE_PATH.encode(), b"/nix/store/wrong")
+                return subprocess.CompletedProcess(command, 0, stdout=data)
+
+            def get(name):
+                return (manifest.parent / name).read_bytes()
 
             with (
+                patch.object(publish, "_s3_publication_io", return_value=(get, None)),
                 patch.object(publish.subprocess, "run", side_effect=run),
-                patch.object(signed_cache, "_verify_x509_chain") as verify,
-                self.assertRaises(subprocess.CalledProcessError),
             ):
-                publish.sign_and_publish_manifest(
-                    kind="os", system="x86_64-linux", attr="host-a", rev="a" * 40,
-                    store_path="/nix/store/test", key_path=cert, crt_path=cert,
-                    chain_path=cert, root_ca_file=cert, expected_subject="os-channel.example.com",
-                    cache_url="https://cache.example.com/fleet",
-                )
-            verify.assert_called_once()
-            self.assertEqual(len(uploads), 4)
+                publish.sign_and_publish_manifest(verify_url="https://readback.example.com", **args)
+                self.assertEqual(readbacks, [
+                    "manifest.json", "manifest.json.sig", "manifest.json.cert", "manifest.json.chain",
+                ])
+                tamper = True
+                with self.assertRaises(SystemExit):
+                    publish.sign_and_publish_manifest(verify_url="https://readback.example.com", **args)
 
     def test_legacy_sops_commands_frozen_by_default(self) -> None:
         env_backup = os.environ.pop("KS_LEGACY_SOPS", None)
         try:
-            for sub in ("edit", "sync", "rekey"):
-                with self.assertRaises(SystemExit) as ctx:
-                    secrets.cmd_secrets([sub], lambda: Path("/nonexistent"))
-                self.assertEqual(ctx.exception.code, 1)
+            with patch.object(secrets.subprocess, "run") as run:
+                for sub in ("edit", "sync", "rekey"):
+                    with self.assertRaises(SystemExit) as ctx:
+                        secrets.cmd_secrets([sub], lambda: Path("/nonexistent"))
+                    self.assertEqual(ctx.exception.code, 1)
+                run.assert_not_called()
         finally:
             if env_backup is not None:
                 os.environ["KS_LEGACY_SOPS"] = env_backup

@@ -279,6 +279,7 @@ in
   imports = [
     ../keys.nix
     ../hardware-keys.nix
+    ../devices.nix
     ../secrets.nix
     ./storage.nix
     ./zfs-datasets.nix

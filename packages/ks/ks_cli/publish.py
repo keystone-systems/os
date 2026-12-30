@@ -403,6 +403,68 @@ def issue_openbao_leaf(
     return key_path, crt_path, chain_path
 
 
+_PUBLICATION_FILES = {
+    "manifest": ("manifest.json", "application/json"),
+    "signature": ("manifest.json.sig", "text/plain"),
+    "certificate": ("manifest.json.cert", "application/x-pem-file"),
+    "chain": ("manifest.json.chain", "application/x-pem-file"),
+}
+
+
+def _s3_publication_io(cache_url: str, rel_dir: str, creds: Mapping[str, str], tmp: Path):
+    url = urllib.parse.urlsplit(cache_url)
+    endpoint = f"{url.scheme}://{url.netloc}"
+    bucket, _, prefix = url.path.strip("/").partition("/")
+    key_dir = f"{prefix}/{rel_dir}" if prefix else rel_dir
+    env = {**os.environ, **creds, "AWS_EC2_METADATA_DISABLED": "true"}
+    body = tmp / "s3-body"
+
+    def command(operation: str, name: str, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["aws", "--endpoint-url", endpoint, "s3api", operation,
+             "--bucket", bucket, "--key", f"{key_dir}/{name}", *args],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False,
+        )
+
+    def get(name: str) -> bytes | None:
+        result = command("get-object", name, str(body))
+        if result.returncode:
+            if re.search(rb"\((?:NoSuchKey|404)\) when calling the GetObject operation", result.stderr):
+                return None
+            result.check_returncode()
+        return body.read_bytes()
+
+    def put(name: str, data: bytes, content_type: str, *, immutable: bool) -> bool:
+        body.write_bytes(data)
+        condition = ["--if-none-match", "*"] if immutable else []
+        result = command(
+            "put-object", name, "--body", str(body), "--cache-control", "no-cache",
+            "--content-type", content_type, *condition,
+        )
+        if immutable and result.returncode and re.search(
+            rb"\((?:PreconditionFailed|ConditionalRequestConflict|412|409)\) when calling the PutObject operation",
+            result.stderr,
+        ):
+            return False
+        result.check_returncode()
+        return True
+
+    return get, put
+
+
+def _read_back_publication(base_url: str, rel_dir: str) -> dict[str, str]:
+    result = {}
+    for field, (name, _) in _PUBLICATION_FILES.items():
+        url = f"{base_url.rstrip('/')}/{rel_dir}/{name}"
+        response = subprocess.run(
+            ["curl", "-qfsS", "--proto", "=https", "--max-time", "20",
+             "--retry", "2", "--max-filesize", str(signed_cache.MAX_FILE_BYTES), url],
+            capture_output=True, check=True,
+        )
+        result[field] = response.stdout.decode("utf-8")
+    return result
+
+
 def sign_and_publish_manifest(
     *,
     kind: str,
@@ -418,91 +480,144 @@ def sign_and_publish_manifest(
     cache_url: str,
     s3_env: Mapping[str, str] | None = None,
     dry_run_dir: Path | None = None,
+    verify_url: str | None = None,
 ) -> Path | str:
     if kind not in ("os", "home"):
         die(f"invalid channel kind: {kind!r}")
-    if not SYSTEM_RE.match(system) or not REV_RE.match(rev):
+    if not SYSTEM_RE.fullmatch(system) or not REV_RE.fullmatch(rev):
         die(f"invalid system ({system!r}) or rev ({rev!r})")
-    if not ATTR_RE.match(attr) or ".." in attr:
+    if not ATTR_RE.fullmatch(attr) or ".." in attr:
         die(f"invalid attr: {attr!r}")
+    if not signed_cache.STORE_PATH_RE.fullmatch(store_path):
+        die(f"invalid store path: {store_path!r}")
 
-    manifest_obj = {
+    expected = {
         "schemaVersion": 1,
         "attr": attr,
         "system": system,
         "rev": rev,
         "storePath": store_path,
+    }
+    manifest = {
+        **expected,
         "timestamp": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    manifest_bytes = (json.dumps(manifest_obj, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    rel_dir = f"{kind}-channels/{system}/{attr}/{rev}"
 
     with tempfile.TemporaryDirectory(prefix="ks-publish-sign.") as td:
         tmp = Path(td)
-        m_file = tmp / "manifest.json"
+        manifest_file = tmp / "manifest.json"
         sig_bin = tmp / "manifest.sig.bin"
-        sig_b64_file = tmp / "manifest.json.sig"
-        m_file.write_bytes(manifest_bytes)
-        subprocess.run(
-            ["openssl", "dgst", "-sha256", "-sign", str(key_path), "-out", str(sig_bin), str(m_file)],
-            check=True,
-        )
-        sig_b64 = base64.b64encode(sig_bin.read_bytes()).decode("ascii") + "\n"
-        sig_b64_file.write_text(sig_b64, encoding="utf-8")
 
-        # Strict offline verification using the EXACT host verifier (`ks_cli.signed_cache`)!
-        verify_work = tmp / "verify"
-        verify_work.mkdir(mode=0o700)
-        signed_cache._verify_x509_chain(
-            manifest_path=m_file,
-            sig_bin_path=sig_bin,
-            cert_bytes=crt_path.read_bytes(),
-            chain_bytes=chain_path.read_bytes(),
-            root_ca_path=root_ca_file,
-            allowed_subjects=[f"CN={expected_subject}"],
-            allowed_san_uris=[],
-            work_dir=verify_work,
-        )
+        def verify(publication: dict[str, str]) -> None:
+            for field in _PUBLICATION_FILES:
+                if not isinstance(publication.get(field), str) or not publication[field]:
+                    die(f"missing {field} for {rel_dir}")
+            payload = json.loads(
+                publication["manifest"], object_pairs_hook=signed_cache._reject_duplicate_json_keys,
+            )
+            if not isinstance(payload, dict) or any(
+                payload.get(key) != value for key, value in expected.items()
+            ):
+                die(f"conflicting immutable publication for {rel_dir}")
+            timestamp = payload.get("timestamp")
+            if not isinstance(timestamp, str) or not signed_cache.RFC3339_RE.fullmatch(timestamp):
+                die(f"invalid manifest timestamp for {rel_dir}")
+            manifest_file.write_text(publication["manifest"], encoding="utf-8")
+            sig_bin.write_bytes(signed_cache._decode_signature(publication["signature"].encode()))
+            signed_cache._verify_x509_chain(
+                manifest_path=manifest_file,
+                sig_bin_path=sig_bin,
+                cert_bytes=publication["certificate"].encode(),
+                chain_bytes=publication["chain"].encode(),
+                root_ca_path=root_ca_file,
+                allowed_subjects=[f"CN={expected_subject}"],
+                allowed_san_uris=[],
+                work_dir=tmp,
+            )
 
-        rel_dir = f"{kind}-channels/{system}/{attr}/{rev}"
         if dry_run_dir is not None:
             dest_dir = dry_run_dir / rel_dir
             dest_dir.mkdir(parents=True, exist_ok=True)
-            (dest_dir / "manifest.json").write_bytes(manifest_bytes)
-            (dest_dir / "manifest.json.sig").write_text(sig_b64, encoding="utf-8")
-            (dest_dir / "manifest.json.cert").write_bytes(crt_path.read_bytes())
-            (dest_dir / "manifest.json.chain").write_bytes(chain_path.read_bytes())
-            return dest_dir / "manifest.json"
+            out_ref = dest_dir / "manifest.json"
 
-        parsed = urllib.parse.urlparse(cache_url)
-        endpoint = f"{parsed.scheme}://{parsed.netloc}"
-        bucket = parsed.path.strip("/").split("/")[0]
-        env = {**os.environ, **(s3_env or {}), "AWS_EC2_METADATA_DISABLED": "true"}
-        uploads = [
-            (m_file, "manifest.json", "application/json"),
-            (sig_b64_file, "manifest.json.sig", "text/plain"),
-            (crt_path, "manifest.json.cert", "application/x-pem-file"),
-            (chain_path, "manifest.json.chain", "application/x-pem-file"),
-        ]
-        for local_src, name, ctype in uploads:
+            def get(name: str) -> bytes | None:
+                try:
+                    return (dest_dir / name).read_bytes()
+                except FileNotFoundError:
+                    return None
+
+            def put(name: str, data: bytes, content_type: str, *, immutable: bool) -> bool:
+                # Stage on the destination filesystem so publish is atomic.
+                with tempfile.NamedTemporaryFile(dir=dest_dir, delete=False) as file:
+                    staged = Path(file.name)
+                    file.write(data)
+                try:
+                    if immutable:
+                        (dest_dir / name).hardlink_to(staged)
+                    else:
+                        staged.replace(dest_dir / name)
+                except FileExistsError:
+                    return False
+                finally:
+                    staged.unlink(missing_ok=True)
+                return True
+        else:
+            get, put = _s3_publication_io(cache_url, rel_dir, s3_env or {}, tmp)
+            out_ref = f"{cache_url}/{rel_dir}/manifest.json"
+
+        def verify_committed(manifest_bytes: bytes) -> None:
+            publication = {"manifest": manifest_bytes.decode("utf-8")}
+            for field, (name, _) in _PUBLICATION_FILES.items():
+                if field != "manifest":
+                    sidecar = get(name)
+                    if sidecar is None:
+                        die(f"missing {name} for {rel_dir}")
+                    publication[field] = sidecar.decode("utf-8")
+            verify(publication)
+
+        existing = get("manifest.json")
+        if existing is not None:
+            verify_committed(existing)
+        else:
+            manifest_file.write_text(
+                json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
             subprocess.run(
-                [
-                    "aws",
-                    "--endpoint-url",
-                    endpoint,
-                    "s3",
-                    "cp",
-                    str(local_src),
-                    f"s3://{bucket}/{rel_dir}/{name}",
-                    "--only-show-errors",
-                    "--content-type",
-                    ctype,
-                    "--cache-control",
-                    "no-cache",
-                ],
-                env=env,
+                ["openssl", "dgst", "-sha256", "-sign", str(key_path),
+                 "-out", str(sig_bin), str(manifest_file)],
                 check=True,
             )
-        return f"{cache_url}/{rel_dir}/manifest.json"
+            publication = {
+                "manifest": manifest_file.read_text(encoding="utf-8"),
+                "signature": base64.b64encode(sig_bin.read_bytes()).decode("ascii") + "\n",
+                "certificate": crt_path.read_text(encoding="utf-8"),
+                "chain": chain_path.read_text(encoding="utf-8"),
+            }
+            verify(publication)
+
+            # Match the fleet publisher's reservation format. Every writer
+            # replays the same signed bytes even after a failed upload or race.
+            if not put("publication.json", json.dumps(publication).encode(), "application/json", immutable=True):
+                reserved = get("publication.json")
+                if reserved is None:
+                    die(f"publication reservation unavailable for {rel_dir}; retry")
+                publication = json.loads(reserved)
+                verify(publication)
+
+            for field in ("signature", "certificate", "chain"):
+                name, content_type = _PUBLICATION_FILES[field]
+                put(name, publication[field].encode(), content_type, immutable=False)
+            if not put("manifest.json", publication["manifest"].encode(), "application/json", immutable=True):
+                committed = get("manifest.json")
+                if committed is None:
+                    die(f"manifest commit unavailable for {rel_dir}; retry")
+                verify_committed(committed)
+
+        if verify_url is not None:
+            verify(_read_back_publication(verify_url, rel_dir))
+        return out_ref
 
 
 def _s3_nix_target_url(cache_url: str, signing_key_file: Path) -> str:
@@ -610,10 +725,25 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
     parser.add_argument("-v", "--verbose", action="store_true", help="Show full manifest URLs or local paths")
     parser.add_argument("--ci", action="store_true", help="Use Forgejo Actions OIDC instead of interactive Kanidm OIDC")
     parser.add_argument("--days", type=int, default=30, help="Leaf cert validity in days for --signer yubikey (default: 30)")
+    parser.add_argument(
+        "--prebuilt-closure", metavar="FLAKE_ATTR=STORE_PATH", action="append", default=[],
+        help="Reuse a realized closure from the current Nix store (repeatable)",
+    )
+    parser.add_argument(
+        "--verify-url", metavar="HTTPS_CACHE_URL",
+        help="Read back and verify each published manifest and its sidecars over HTTPS",
+    )
     parser.add_argument("--skip-nix-copy", action="store_true", help="Skip uploading NARs to S3 (publish signed manifests only)")
     parser.add_argument("--dry-run-dir", type=Path, default=None, help="Write signed manifests locally instead of S3 and verify offline")
     parser.add_argument("--rev", default="", help="Override 40-hex git revision (default: git rev-parse HEAD)")
     parsed = parser.parse_args(list(args))
+
+    if parsed.verify_url is not None:
+        url = urllib.parse.urlsplit(parsed.verify_url)
+        if url.scheme != "https" or not url.hostname or url.username or url.query or url.fragment:
+            parser.error("--verify-url must be an HTTPS cache base URL")
+        if parsed.dry_run_dir is not None:
+            parser.error("--verify-url requires remote publication")
 
     flake: Path = resolve_flake()
     cfg = load_publish_config(flake)
@@ -627,6 +757,31 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
 
     home_targets = () if parsed.no_home else cfg.home_targets
     rev = parsed.rev or _git_head_rev(flake, allow_dirty=parsed.dry_run_dir is not None)
+
+    build_targets = [
+        ("OS", host, f"nixosConfigurations.{host}.config.system.build.toplevel")
+        for host in target_hosts
+    ] + [
+        ("Home", target, f'homeConfigurations."{target}".activationPackage')
+        for target in home_targets
+    ] + [
+        ("extra", extra, extra.removeprefix(".#")) for extra in parsed.extra_attr
+    ]
+    known_attrs = {attr for _, _, attr in build_targets}
+    prebuilt = {}
+    for mapping in parsed.prebuilt_closure:
+        attr, separator, path = mapping.partition("=")
+        attr = attr.removeprefix(".#")
+        if not separator or attr not in known_attrs or attr in prebuilt:
+            parser.error(f"invalid or duplicate --prebuilt-closure target: {attr!r}")
+        if not signed_cache.STORE_PATH_RE.fullmatch(path):
+            parser.error(f"invalid --prebuilt-closure store path: {path!r}")
+        prebuilt[attr] = path
+    if prebuilt:
+        subprocess.run(
+            ["nix", "path-info", "--recursive", *dict.fromkeys(prebuilt.values())],
+            stdout=subprocess.DEVNULL, check=True,
+        )
 
     mode = (
         "dry run (write signed manifests locally)" if parsed.dry_run_dir is not None
@@ -664,26 +819,21 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
                         need_nix_signing_key=not parsed.skip_nix_copy,
                     )
 
-            build_targets = [
-                ("OS", host, f"nixosConfigurations.{host}.config.system.build.toplevel")
-                for host in target_hosts
-            ] + [
-                ("Home", target, f'homeConfigurations."{target}".activationPackage')
-                for target in home_targets
-            ] + [
-                ("extra", extra, extra.removeprefix(".#")) for extra in parsed.extra_attr
-            ]
             os_paths: dict[str, str] = {}
             home_paths: dict[str, str] = {}
             channel_paths = {"OS": os_paths, "Home": home_paths}
             all_closures: list[str] = []
             for index, (kind, target, attr) in enumerate(build_targets, start=1):
-                store_path = _build_flake_attr(
-                    flake,
-                    attr,
-                    label=f"build {index}/{len(build_targets)} {kind} {target}",
-                    ci=parsed.ci,
-                )
+                store_path = prebuilt.get(attr)
+                if store_path is None:
+                    store_path = _build_flake_attr(
+                        flake,
+                        attr,
+                        label=f"build {index}/{len(build_targets)} {kind} {target}",
+                        ci=parsed.ci,
+                    )
+                elif parsed.ci or parsed.verbose:
+                    note(f"reuse {index}/{len(build_targets)} {kind} {target}")
                 all_closures.append(store_path)
                 if kind in channel_paths:
                     channel_paths[kind][target] = store_path
@@ -777,6 +927,7 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
                             cache_url=cfg.cache_url,
                             s3_env=creds,
                             dry_run_dir=parsed.dry_run_dir,
+                            verify_url=parsed.verify_url,
                         )
                     if parsed.verbose:
                         note(f"verified {label} manifest: {out_ref}")

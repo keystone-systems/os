@@ -687,7 +687,7 @@ pkgs.runCommand "out-of-band-home-contract"
     KS_TEST_HOME_DIR="$HOME_ALICE" \
     KS_HOME_APPLY_SH="${../../modules/os/scripts/ks-home-apply.sh}" \
     KS_VERIFY_PY="${../../modules/os/scripts/ks-home-verify-manifest.py}" \
-      python3 ${../unit/test_signed_home_cache.py} -v
+      python3 ${../unit}/test_signed_home_cache.py -v
 
     touch "$out"
   ''
