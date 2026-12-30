@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.server
+import io
 import json
 import os
 import subprocess
@@ -10,7 +11,10 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "packages/ks"))
@@ -240,6 +244,113 @@ class KsPublishTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_publish_progress_counts_builds_and_distinguishes_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            flake = Path(td)
+            (flake / "fleet-root-ca.pem").touch()
+            (flake / "fleet-trust.json").write_text(json.dumps({
+                "cache": "https://cache.example.com/fleet",
+                "trustedPublicKeys": ["test:key"],
+                "modes": {"host-a": "signed"},
+                "publish": {
+                    "openbaoUrl": "https://bao.example.com",
+                    "osChannelSubject": "os-channel.example.com",
+                    "homeTargets": ["user@host-a"],
+                },
+            }))
+            key = flake / "test.key"
+            for flags, reason, result in [
+                (["--dry-run-dir", str(flake / "dry")], "dry run", "wrote locally"),
+                (["--skip-nix-copy"], "--skip-nix-copy", "published"),
+                ([], None, "published"),
+            ]:
+                with (
+                    self.subTest(flags=flags),
+                    redirect_stderr(io.StringIO()) as logs,
+                    patch.object(publish.os, "umask"),
+                    patch.object(publish, "acquire_openbao_token", return_value=("test", False)),
+                    patch.object(publish, "load_cache_creds_from_openbao", return_value={}),
+                    patch.object(publish, "issue_openbao_leaf", return_value=(key, key, key)),
+                    patch.object(publish, "sign_and_publish_manifest", return_value="manifest.json"),
+                    patch.object(publish, "_publish_nix_closures") as copy,
+                    patch.object(publish.subprocess, "run", return_value=SimpleNamespace(
+                        returncode=0, stdout="/nix/store/test\n",
+                    )) as run,
+                ):
+                    self.assertEqual(publish.cmd_publish(
+                        ["--ci", "--rev", "a" * 40, "--extra-attr", ".#packages.test", *flags],
+                        lambda: flake,
+                    ), 0)
+                    output = logs.getvalue()
+                    self.assertIn("build 1/3 OS host-a", output)
+                    self.assertIn("build 2/3 Home user@host-a", output)
+                    self.assertIn("build 3/3 extra .#packages.test", output)
+                    self.assertTrue(run.call_args.args[0][-1].endswith("#packages.test"))
+                    self.assertIn("manifest 2/2 Home user@host-a", output)
+                    self.assertIn(f"verified and {result} 2 manifest(s)", output)
+                    self.assertNotIn("\r", output)
+                    self.assertNotIn("\x1b", output)
+                    if reason:
+                        copy.assert_not_called()
+                        self.assertIn(f"skipping Nix cache upload and verification ({reason})", output)
+                    else:
+                        copy.assert_called_once()
+
+    def test_interactive_build_progress_refreshes_and_ends_before_failure(self) -> None:
+        with (
+            redirect_stderr(io.StringIO()) as logs,
+            patch.object(logs, "isatty", return_value=True),
+            patch.dict(os.environ, {"CI": "", "TERM": "xterm"}),
+            patch.object(publish.shutil, "get_terminal_size", return_value=os.terminal_size((80, 24))),
+            patch.object(publish, "time") as clock,
+            patch.object(publish, "threading") as ticker,
+            patch.object(publish.subprocess, "run", return_value=SimpleNamespace(
+                returncode=1, stderr="test build error",
+            )),
+        ):
+            clock.monotonic.side_effect = [10, 10, 11, 72]
+            event = ticker.Event.return_value
+            event.wait.side_effect = [False, True]
+            ticker.Thread.return_value.start.side_effect = lambda: ticker.Thread.call_args.kwargs["target"]()
+            with self.assertRaises(SystemExit):
+                publish._build_flake_attr(Path("."), "packages.test", label="build 1/1 extra test", ci=False)
+            output = logs.getvalue()
+            self.assertIn("\r\x1b[2Kks publish: build 1/1 extra test [0m 01s]", output)
+            self.assertIn("[1m 02s]\nks publish: nix build packages.test failed:\ntest build error", output)
+            event.set.assert_called_once()
+            ticker.Thread.return_value.join.assert_called_once()
+
+    def test_manifest_upload_suppresses_success_output_and_propagates_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cert = Path(td) / "leaf.pem"
+            cert.touch()
+            uploads = []
+
+            def run(command, **kwargs):
+                if command[0] == "openssl":
+                    Path(command[command.index("-out") + 1]).write_bytes(b"test signature")
+                else:
+                    self.assertIn("--only-show-errors", command)
+                    self.assertNotIn("stderr", kwargs)
+                    self.assertTrue(kwargs["check"])
+                    uploads.append(command)
+                    if len(uploads) == 4:
+                        raise subprocess.CalledProcessError(1, command)
+
+            with (
+                patch.object(publish.subprocess, "run", side_effect=run),
+                patch.object(signed_cache, "_verify_x509_chain") as verify,
+                self.assertRaises(subprocess.CalledProcessError),
+            ):
+                publish.sign_and_publish_manifest(
+                    kind="os", system="x86_64-linux", attr="host-a", rev="a" * 40,
+                    store_path="/nix/store/test", key_path=cert, crt_path=cert,
+                    chain_path=cert, root_ca_file=cert, expected_subject="os-channel.example.com",
+                    cache_url="https://cache.example.com/fleet",
+                )
+            verify.assert_called_once()
+            self.assertEqual(len(uploads), 4)
 
     def test_legacy_sops_commands_frozen_by_default(self) -> None:
         env_backup = os.environ.pop("KS_LEGACY_SOPS", None)

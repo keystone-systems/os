@@ -25,13 +25,16 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 from ks_cli import signed_cache
 
@@ -43,6 +46,42 @@ ATTR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]*$")
 
 def note(msg: str) -> None:
     print(f"ks publish: {msg}", file=sys.stderr, flush=True)
+
+
+@contextmanager
+def _build_progress(label: str, *, ci: bool) -> Iterator[None]:
+    if ci or os.environ.get("CI") or os.environ.get("TERM") == "dumb" or not sys.stderr.isatty():
+        note(label)
+        yield
+        return
+
+    stream = sys.stderr
+    started = time.monotonic()
+    finished = threading.Event()
+
+    def render(end: str = "") -> None:
+        elapsed = int(time.monotonic() - started)
+        timer = f" [{elapsed // 60}m {elapsed % 60:02d}s]"
+        description = f"ks publish: {label}"
+        width = shutil.get_terminal_size().columns - 1
+        if len(description) + len(timer) > width:
+            description = description[:max(0, width - len(timer) - 1)] + "…"
+        status = (description + timer)[:width]
+        print(f"\r\033[2K{status}", file=stream, end=end, flush=True)
+
+    def refresh() -> None:
+        while not finished.wait(1):
+            render()
+
+    render()
+    ticker = threading.Thread(target=refresh)
+    ticker.start()
+    try:
+        yield
+    finally:
+        finished.set()
+        ticker.join()
+        render("\n")
 
 
 def die(msg: str, code: int = 1) -> None:
@@ -449,6 +488,7 @@ def sign_and_publish_manifest(
                     "cp",
                     str(local_src),
                     f"s3://{bucket}/{rel_dir}/{name}",
+                    "--only-show-errors",
                     "--content-type",
                     ctype,
                     "--cache-control",
@@ -470,13 +510,14 @@ def _s3_nix_target_url(cache_url: str, signing_key_file: Path) -> str:
     )
 
 
-def _build_flake_attr(flake: Path, attr: str) -> str:
-    res = subprocess.run(
-        ["nix", "build", "--no-link", "--no-write-lock-file", "--print-out-paths", f"{flake}#{attr}"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+def _build_flake_attr(flake: Path, attr: str, *, label: str, ci: bool) -> str:
+    with _build_progress(label, ci=ci):
+        res = subprocess.run(
+            ["nix", "build", "--no-link", "--no-write-lock-file", "--print-out-paths", f"{flake}#{attr}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     if res.returncode != 0:
         die(f"nix build {attr} failed:\n{res.stderr.strip()}")
     paths = [line.strip() for line in res.stdout.splitlines() if line.strip()]
@@ -510,6 +551,7 @@ def _publish_nix_closures(
         }
         target = _s3_nix_target_url(cache_url, key_file)
         subprocess.run(["nix", "copy", "--to", target, *closures], env=env, check=True)
+        note(f"verifying {len(closures)} Nix closure(s) in the cache")
         subprocess.run(
             [
                 "nix",
@@ -579,6 +621,13 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
     home_targets = () if parsed.no_home else cfg.home_targets
     rev = parsed.rev or _git_head_rev(flake, allow_dirty=parsed.dry_run_dir is not None)
 
+    mode = (
+        "dry run (write signed manifests locally)" if parsed.dry_run_dir is not None
+        else "manifests only (--skip-nix-copy)" if parsed.skip_nix_copy
+        else "publish to cache"
+    )
+    note(f"{mode} for rev {rev[:10]}")
+
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="ks-publish.") as td:
         work = Path(td)
@@ -593,6 +642,7 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
             if need_openbao:
                 if not cfg.openbao_url:
                     die("OpenBao URL not configured (set fleet-trust.json publish.openbaoUrl or OPENBAO_URL)")
+                note("authenticating to OpenBao")
                 token, revoke_token = acquire_openbao_token(
                     cfg.openbao_url,
                     ci_mode=parsed.ci,
@@ -606,22 +656,29 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
                         need_nix_signing_key=not parsed.skip_nix_copy,
                     )
 
-            note(f"building {len(target_hosts)} OS host closure(s) at rev {rev[:10]}")
+            build_targets = [
+                ("OS", host, f"nixosConfigurations.{host}.config.system.build.toplevel")
+                for host in target_hosts
+            ] + [
+                ("Home", target, f'homeConfigurations."{target}".activationPackage')
+                for target in home_targets
+            ] + [
+                ("extra", extra, extra.removeprefix(".#")) for extra in parsed.extra_attr
+            ]
             os_paths: dict[str, str] = {}
-            all_closures: list[str] = []
-            for host in target_hosts:
-                store_path = _build_flake_attr(flake, f"nixosConfigurations.{host}.config.system.build.toplevel")
-                os_paths[host] = store_path
-                all_closures.append(store_path)
-
             home_paths: dict[str, str] = {}
-            for target in home_targets:
-                store_path = _build_flake_attr(flake, f'homeConfigurations."{target}".activationPackage')
-                home_paths[target] = store_path
+            channel_paths = {"OS": os_paths, "Home": home_paths}
+            all_closures: list[str] = []
+            for index, (kind, target, attr) in enumerate(build_targets, start=1):
+                store_path = _build_flake_attr(
+                    flake,
+                    attr,
+                    label=f"build {index}/{len(build_targets)} {kind} {target}",
+                    ci=parsed.ci,
+                )
                 all_closures.append(store_path)
-
-            for extra in parsed.extra_attr:
-                all_closures.append(_build_flake_attr(flake, extra.removeprefix(".#")))
+                if kind in channel_paths:
+                    channel_paths[kind][target] = store_path
 
             if not parsed.skip_nix_copy and parsed.dry_run_dir is None:
                 note(f"publishing {len(all_closures)} signed Nix closure(s) to {cfg.cache_url}")
@@ -633,6 +690,11 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
                     work_dir=work,
                 )
 
+            else:
+                reason = "dry run" if parsed.dry_run_dir is not None else "--skip-nix-copy"
+                note(f"skipping Nix cache upload and verification ({reason})")
+
+            note(f"preparing manifest signer ({parsed.signer})")
             certs: dict[str, tuple[Path, Path, Path]] = {}
             if parsed.signer == "openbao":
                 if os_paths:
@@ -682,8 +744,11 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
                 if home_paths:
                     certs["home"] = (work / "home.key", work / "home.crt", work / "home.chain")
 
+            manifest_total = len(os_paths) + len(home_paths)
+            manifest_action = "write locally" if parsed.dry_run_dir is not None else "upload"
             try:
-                for host, store_path in os_paths.items():
+                for index, (host, store_path) in enumerate(os_paths.items(), start=1):
+                    note(f"manifest {index}/{manifest_total} OS {host} (sign, verify, {manifest_action})")
                     key_p, crt_p, chain_p = certs["os"]
                     out_ref = sign_and_publish_manifest(
                         kind="os",
@@ -702,7 +767,8 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
                     )
                     note(f"verified OS manifest: {out_ref}")
 
-                for target, store_path in home_paths.items():
+                for index, (target, store_path) in enumerate(home_paths.items(), start=len(os_paths) + 1):
+                    note(f"manifest {index}/{manifest_total} Home {target} (sign, verify, {manifest_action})")
                     key_p, crt_p, chain_p = certs["home"]
                     out_ref = sign_and_publish_manifest(
                         kind="home",
@@ -727,5 +793,6 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
             if revoke_token and token:
                 _revoke_openbao_token(cfg.openbao_url, token)
 
-    note(f"done! published and verified rev {rev[:10]}")
+    result = "wrote locally" if parsed.dry_run_dir is not None else "published"
+    note(f"done: verified and {result} {manifest_total} manifest(s) for rev {rev[:10]}")
     return 0
