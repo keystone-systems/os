@@ -374,6 +374,7 @@ class OperatorContext:
     local_signer_supports_deferred: Callable[[], bool] | None = None
     remote_signer_supports_deferred: bool = False
     verbose: bool = False
+    local_services_eligible: bool = False
 
 
 def _compact_json(obj: Any) -> str:
@@ -566,6 +567,7 @@ def operator_update(ctx: OperatorContext) -> int:
 
         # 2. Decide between approve-before-build (deferred) and legacy post-build flow.
         use_deferred = False
+        up_to_date = "No signed work pending" if ctx.local_services_eligible else "Fleet up to date"
         if ctx.check_auth:
             prepare_op = "probe"
             protocol = PROTOCOL_CHECK
@@ -578,7 +580,7 @@ def operator_update(ctx: OperatorContext) -> int:
                 digests[h] = "0" * 64
         else:
             if not changed:
-                print("Fleet up to date", file=ctx.stdout, flush=True)
+                print(up_to_date, file=ctx.stdout, flush=True)
                 if ctx.remote_signature:
                     os.write(ctx.remote_plan_fd, b"null\n")
                 return 0
@@ -651,7 +653,7 @@ def operator_update(ctx: OperatorContext) -> int:
                 still_changed.append(h)
             changed = still_changed
             if not changed:
-                print("Fleet up to date", file=ctx.stdout, flush=True)
+                print(up_to_date, file=ctx.stdout, flush=True)
                 if ctx.remote_signature:
                     os.write(ctx.remote_plan_fd, b"null\n")
                 return 0

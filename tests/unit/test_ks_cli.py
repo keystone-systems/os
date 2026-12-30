@@ -343,6 +343,138 @@ class KsUpdateIntegrationTests(unittest.TestCase):
         finally:
             runner_ok.cleanup()
 
+    def _local_service_runner(self, integration: Any, *args: str) -> update.UpdateRunner:
+        (self.tmp / "fleet-trust.json").write_text(
+            json.dumps({"operatorApproval": True, "modes": {"nas": "switch"}}),
+            encoding="utf-8",
+        )
+        cfg = update.parse_args(
+            [*args, "nas"], explicit_flake=str(self.tmp),
+            stdin_isatty=False, geteuid=lambda: 1000,
+        )
+        runner = update.UpdateRunner(cfg, local_host="workstation", integration=integration)
+        runner.operator_client = sys.executable
+        self.addCleanup(runner.cleanup)
+        return runner
+
+    def test_signed_local_only_services_skip_ssh_and_key_selection(self) -> None:
+        # Same API shape as ks-config: an optional, idempotent apply-only hook.
+        integ_dir = self.tmp / "lib/ks_update"
+        integ_dir.mkdir(parents=True)
+        (integ_dir / "integration.py").write_text(
+            "KS_UPDATE_API = 1\n"
+            "class ApplyOnly:\n"
+            "    service_host = 'nas'\n"
+            "    def plan_hosts(self, repo_root, targets, **kwargs):\n"
+            "        return {'nas': {'os_needed': True, 'svc_supported': True}}\n"
+            "    def apply_local_services(self, repo_root, host, *, stderr):\n"
+            "        (repo_root / 'local-services-applied').write_text(host)\n"
+            "def get_integration():\n"
+            "    return ApplyOnly()\n",
+            encoding="utf-8",
+        )
+
+        runner = self._local_service_runner(None, "--services-only")
+        with (
+            patch.object(runner, "_sync_repo"),
+            patch.object(update.subprocess, "check_output", return_value="revision"),
+            patch.object(operator_plan, "check_clean_head", return_value=True) as clean_head,
+            patch.object(runner, "_ssh_setup", side_effect=AssertionError("SSH probe")),
+            patch.object(runner, "select_operator_key", side_effect=AssertionError("YubiKey")),
+        ):
+            self.assertEqual(runner.run(), 0)
+        clean_head.assert_called_once()
+        self.assertEqual((self.tmp / "local-services-applied").read_text(), "nas")
+
+    def test_signed_completion_rechecks_pending_local_services(self) -> None:
+        class Integration(update.DefaultIntegration):
+            service_host = "nas"
+            pending = True
+            calls = 0
+
+            def plan_hosts(self, repo_root, targets, **kwargs):
+                return {
+                    "nas": update.HostPlan(
+                        False, "unchanged", svc_supported=True, svc_components=("core",), svc_tree="tree",
+                    ),
+                }
+
+            def has_local_services(self, host):
+                return self.pending
+
+            def apply_local_services(self, repo_root, host, *, stderr):
+                self.calls += 1
+                self.pending = False
+
+            def on_signed_applied(self, repo_root, host, target, closure, *, plan, state_dir, stderr):
+                self.apply_local_services(repo_root, host, stderr=stderr)
+
+        for result in (0, 1):
+            with self.subTest(signed_result=result):
+                integration = Integration()
+                runner = self._local_service_runner(integration, "--services-only")
+
+                def signed_update(ctx):
+                    self.assertEqual(ctx.hosts, ["nas"])
+                    self.assertEqual(ctx.targets["nas"].svc_components, ("core",))
+                    self.assertEqual(integration.calls, 0)
+                    if result == 0:
+                        ctx.on_applied("nas", ctx.targets["nas"], None)
+                    return result
+
+                with (
+                    patch.object(runner, "_sync_repo"),
+                    patch.object(update.subprocess, "check_output", return_value="revision"),
+                    patch.object(runner, "_capture_fleet_heartbeats", return_value={}),
+                    patch.object(operator_plan, "operator_update", side_effect=signed_update),
+                ):
+                    self.assertEqual(runner.run(), result)
+                self.assertEqual(integration.calls, int(result == 0))
+
+    def test_legacy_integration_and_default_have_no_pending_local_services(self) -> None:
+        class Legacy:
+            service_host = "nas"
+
+            def plan_hosts(self, repo_root, targets, **kwargs):
+                return {"nas": update.HostPlan(False, "unchanged", svc_supported=True)}
+
+        default = update.DefaultIntegration()
+        for integration in (update._IntegrationAdapter(Legacy(), default), default):
+            with self.subTest(integration=type(integration).__name__):
+                runner = self._local_service_runner(integration, "--signed-plan")
+                with (
+                    patch.object(runner, "_sync_repo"),
+                    patch.object(update.subprocess, "check_output", return_value="revision"),
+                    patch.object(runner, "_read_current_system", return_value="/nix/store/current"),
+                    patch.object(runner, "_capture_fleet_heartbeats", return_value={}),
+                    patch.object(operator_plan, "operator_update", return_value=0) as signed_update,
+                ):
+                    self.assertEqual(runner.run(), 0)
+                ctx = signed_update.call_args.args[0]
+                self.assertEqual(ctx.hosts, ["nas"])
+                self.assertFalse(ctx.local_services_eligible)
+
+    def test_normal_signed_switch_still_fails_closed_on_os_probe_failure(self) -> None:
+        class Integration(update.DefaultIntegration):
+            def has_local_services(self, host):
+                return True
+
+            def apply_local_services(self, repo_root, host, *, stderr):
+                raise AssertionError("local work must wait for successful OS planning")
+
+        runner = self._local_service_runner(Integration(), "--signed-plan")
+        with (
+            patch.object(runner, "_sync_repo"),
+            patch.object(update.subprocess, "check_output", return_value="revision"),
+            patch.object(runner, "_ssh_setup", return_value=("nas", [])) as ssh,
+            patch.object(update.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)),
+            patch.object(operator_plan, "operator_update", side_effect=AssertionError("continued after probe failure")),
+            self.assertRaises(SystemExit) as error,
+        ):
+            runner.run()
+        ssh.assert_called_once_with("nas")
+        self.assertEqual(error.exception.code, 1)
+
 
 class KsOperatorPlanTests(unittest.TestCase):
     def setUp(self) -> None:

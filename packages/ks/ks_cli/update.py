@@ -267,6 +267,13 @@ class DefaultIntegration:
     ) -> None:
         del repo_root, host, target, closure, plan, state_dir, stderr
 
+    def has_local_services(self, host: str) -> bool:
+        """Report pending local work after planning and after any apply callback."""
+        return False
+
+    def apply_local_services(self, repo_root: Path, host: str, *, stderr: TextIO) -> None:
+        """Apply pending consumer services using operator-side credentials."""
+
     def apply_service_component(
         self,
         repo_root: Path,
@@ -378,6 +385,10 @@ class _IntegrationAdapter:
     def __getattr__(self, name: str) -> Any:
         if hasattr(self._inner, name):
             return getattr(self._inner, name)
+        # Preserve the distinction between an absent pending-work hook and
+        # a consumer that explicitly reports no pending local work.
+        if name in ("has_local_services", "apply_local_services"):
+            raise AttributeError(name)
         return getattr(self._fallback, name)
 
 
@@ -1071,7 +1082,6 @@ class UpdateRunner:
                     file=sys.stderr,
                 )
                 sys.exit(2)
-            print("Signed fleet plan. Review the selected changes before approval.", file=sys.stderr)
             self.revision = subprocess.check_output(
                 ["git", "-C", str(self.repo_root), "rev-parse", "HEAD"], text=True
             ).strip()
@@ -1297,6 +1307,8 @@ class UpdateRunner:
                     else "skip"
                 )
                 summary += f", services={svc_str}"
+            if self._has_local_services(host):
+                summary += ", local services eligible"
             if cfg.check_auth:
                 summary = "checking authentication only"
             print(f"=== {host}: {summary} ===", file=sys.stderr, flush=True)
@@ -1312,6 +1324,29 @@ class UpdateRunner:
                     for c in eff_plan.svc_components
                 )
                 print(f"  service reasons: {reasons_str}", file=sys.stderr, flush=True)
+
+    def _has_local_services(self, host: str) -> bool:
+        cfg = self.cfg
+        if (
+            cfg.os_only
+            or cfg.offline
+            or cfg.check_auth
+            or cfg.prepare_only
+            or cfg.store_path
+            or self.modes[host] != "switch"
+            or not callable(getattr(self.integration, "apply_local_services", None))
+        ):
+            return False
+        pending = getattr(self.integration, "has_local_services", None)
+        if callable(pending):
+            return pending(host)
+        # API 1 consumers with only the apply hook decide whether work is
+        # pending inside that hook. It must be safe to call after another hook.
+        return self.plans[host].svc_supported
+
+    def _apply_local_services(self, host: str) -> None:
+        if self._has_local_services(host):
+            self.integration.apply_local_services(self.repo_root, host, stderr=sys.stderr)
 
     def _try_signed_os_cache(self, host: str) -> str | None:
         cfg = self.cfg
@@ -1448,6 +1483,8 @@ class UpdateRunner:
             or cfg.mode == "build"
         ):
             return False
+        if any(self._has_local_services(h) for h in self.hosts):
+            return any(self.plans[h].os_needed or self.plans[h].svc_components for h in self.hosts)
         return True
 
     def _capture_fleet_heartbeats(self) -> dict[str, heartbeat.HostHeartbeat]:
@@ -1912,13 +1949,22 @@ class UpdateRunner:
             )
             for h in self.hosts
         }
+        local_services = [h for h in self.hosts if self._has_local_services(h)]
+        # A local-only target has no work for the host-side verifier. Normal
+        # switch planning has already checked generation drift for this host.
+        signed_hosts = [
+            h for h, target in targets.items()
+            if h not in local_services or target.os_needed or target.svc_components
+        ]
+        if signed_hosts:
+            print("Signed fleet plan. Review the selected changes before approval.", file=sys.stderr)
         service_host = getattr(self.integration, "service_host", None)
         ctx = operator_plan.OperatorContext(
             repo_root=self.repo_root,
             fleet=self.fleet_name,
             revision=self.revision,
             local_host=self.local_host,
-            hosts=self.hosts,
+            hosts=signed_hosts,
             targets=targets,
             dry_run=self.cfg.dry_run,
             offline=self.cfg.offline,
@@ -1940,9 +1986,14 @@ class UpdateRunner:
             package_services=self.integration.package_services if service_host else None,
             on_applied=_on_applied,
             verbose=self.cfg.verbose,
+            local_services_eligible=bool(local_services),
         )
         try:
-            return operator_plan.operator_update(ctx)
+            rc = operator_plan.operator_update(ctx)
+            if rc == 0 and not self.cfg.dry_run:
+                for host in local_services:
+                    self._apply_local_services(host)
+            return rc
         except operator_plan.OperatorPlanError as exc:
             print(str(exc), file=sys.stderr, flush=True)
             return 1
@@ -2238,7 +2289,7 @@ class UpdateRunner:
             plan = self.plans[host]
             mode = self.modes[host]
             current_sys = self.current_systems[host]
-            if not plan.os_needed and not plan.svc_components:
+            if not plan.os_needed and not plan.svc_components and not self._has_local_services(host):
                 print(f"{host}: up to date", flush=True)
                 continue
 
@@ -2295,6 +2346,8 @@ class UpdateRunner:
                     force=cfg.force,
                     state_dir=self.state_dir,
                 )
+
+            self._apply_local_services(host)
 
         self.integration.post_update(
             self.repo_root,
