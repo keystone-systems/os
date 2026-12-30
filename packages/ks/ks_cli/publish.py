@@ -388,7 +388,7 @@ def sign_and_publish_manifest(
         "system": system,
         "rev": rev,
         "storePath": store_path,
-        "publishedAt": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "timestamp": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     manifest_bytes = (json.dumps(manifest_obj, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
 
