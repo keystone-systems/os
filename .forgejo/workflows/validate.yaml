@@ -27,8 +27,9 @@ jobs:
           github-server-url: https://git.ncrmro.com
           persist-credentials: false
       - name: Run flake checks
-        # Keep fast checks independent of the fleet cache and its cold tier.
-        run: nix flake check --no-update-lock-file --keep-going -L --option substituters https://cache.nixos.org
+        # Use the runner's configured local RustFS pull-through cache + fleet cache
+        # (with automatic fallback to cache.nixos.org).
+        run: nix flake check --no-update-lock-file --keep-going -L
 
   shellcheck:
     if: forgejo.event_name != 'pull_request' || forgejo.event.pull_request.head.repo.full_name == forgejo.repository

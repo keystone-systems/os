@@ -297,6 +297,7 @@ in
     ./remote-unlock.nix
     ./users.nix
     ./home-manager.nix
+    ./signed-cache.nix
     ./dotfiles-preflight.nix
     ./ssh.nix
     ./airplay.nix

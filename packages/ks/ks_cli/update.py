@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TextIO
 
-from ks_cli import heartbeat, operator_plan
+from ks_cli import heartbeat, operator_plan, signed_cache
 from ks_cli.sudo_session import SudoSessionManager
 
 UpdateMode = Literal["switch", "boot", "test", "build"]
@@ -1311,7 +1311,20 @@ class UpdateRunner:
                 )
                 print(f"  service reasons: {reasons_str}", file=sys.stderr, flush=True)
 
+    def _try_signed_os_cache(self, host: str) -> str | None:
+        cfg = self.cfg
+        if cfg.dev_mode or cfg.offline or cfg.local_build or cfg.store_path or cfg.extra_args:
+            return None
+        try:
+            return signed_cache.resolve_os_closure(repo_root=self.repo_root, host=host)
+        except signed_cache.SignedCacheVerificationError as exc:
+            print(f"ks: {host}: signed OS cache verification failed (fail closed): {exc}", file=sys.stderr, flush=True)
+            sys.exit(1)
+
     def _build_host(self, host: str) -> str:
+        cached = self._try_signed_os_cache(host)
+        if cached is not None:
+            return cached
         cmd = [
             "nix",
             "build",
@@ -1503,6 +1516,11 @@ class UpdateRunner:
         built: dict[str, str] = {}
         pending: list[str] = []
         for h in changed_os:
+            cached = self._try_signed_os_cache(h)
+            if cached is not None:
+                built[h] = cached
+                self.closures[h] = cached
+                continue
             drv = evaluated_drvs.get(h)
             if not drv:
                 print(f"{h}: evaluating OS closure...", file=sys.stderr, flush=True)

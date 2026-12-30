@@ -16,6 +16,7 @@
   nix,
   nixos-rebuild,
   openssh,
+  openssl,
   pam_u2f,
   python3,
   sops,
@@ -31,6 +32,7 @@ let
     nix
     nixos-rebuild
     openssh
+    openssl
     pam_u2f
     python3
     sops

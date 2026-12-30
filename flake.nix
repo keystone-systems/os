@@ -479,12 +479,17 @@
                   pkgs.python3
                   pkgs.git
                   pkgs.openssh
+                  pkgs.openssl
                 ];
               }
               ''
                 PYTHONPATH=${./packages/ks} python3 ${./tests/unit/test_ks_cli.py} -v
+                PYTHONPATH=${./packages/ks} python3 ${./tests/unit/test_os_signed_cache.py} -v
                 touch "$out"
               '';
+          os-signed-cache = import ./tests/module/os-signed-cache.nix {
+            inherit pkgs lib;
+          };
           keystone-installer =
             pkgs.runCommand "keystone-installer-unit-tests"
               {
