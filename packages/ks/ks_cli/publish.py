@@ -221,17 +221,15 @@ def _revoke_openbao_token(base_url: str, token: str) -> None:
 
 def _oidc_browser_login(base_url: str, *, role: str = "admin") -> str:
     redirect_uri = f"http://localhost:{OIDC_CALLBACK_PORT}/oidc/callback"
+    client_nonce = py_secrets.token_urlsafe(32)
     init = _openbao_request(
         base_url,
         "auth/oidc/oidc/auth_url",
-        payload={"role": role, "redirect_uri": redirect_uri},
+        payload={"role": role, "redirect_uri": redirect_uri, "client_nonce": client_nonce},
     )
     auth_url = (init.get("data") or {}).get("auth_url")
     if not auth_url:
         die("OpenBao OIDC auth_url response missing data.auth_url")
-    parsed_init = urllib.parse.urlparse(auth_url)
-    qs_init = urllib.parse.parse_qs(parsed_init.query)
-    client_nonce = (qs_init.get("nonce") or [""])[0]
 
     callback_params: dict[str, str] = {}
 
@@ -662,11 +660,39 @@ def _s3_nix_target_url(cache_url: str, signing_key_file: Path) -> str:
     )
 
 
-def _build_flake_attr(flake: Path, attr: str, *, label: str, ci: bool) -> str:
+def _pinned_flake_ref(flake: Path, rev: str) -> str:
+    root = Path(subprocess.check_output(
+        ["git", "-C", str(flake), "rev-parse", "--show-toplevel"], text=True,
+    ).rstrip("\n")).resolve()
+    params = {"rev": rev}
+    relative_flake = flake.resolve().relative_to(root)
+    if relative_flake != Path("."):
+        params["dir"] = relative_flake.as_posix()
+    query = urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+    return f"git+{root.as_uri()}?{query}"
+
+
+def _eval_flake_output(flake_ref: str, attr: str) -> str:
+    try:
+        result = subprocess.run(
+            ["nix", "eval", "--raw", "--no-write-lock-file", f"{flake_ref}#{attr}.outPath"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        die(f"nix eval {attr}.outPath failed:\n{(exc.stderr or '').strip()}")
+    return result.stdout
+
+
+def _build_flake_attr(
+    flake: Path, attr: str, *, label: str, ci: bool, source_store: str | None = None,
+) -> str:
+    store_args = ["--store", source_store] if source_store else []
     try:
         with _progress(label, ci=ci):
             res = subprocess.run(
-                ["nix", "build", "--no-link", "--no-write-lock-file", "--print-out-paths", f"{flake}#{attr}"],
+                ["nix", "build", *store_args, "--no-link", "--no-write-lock-file", "--print-out-paths", f"{flake}#{attr}"],
                 capture_output=True,
                 text=True,
                 check=True,
@@ -686,52 +712,54 @@ def _publish_nix_closures(
     trusted_public_keys: Sequence[str],
     creds: Mapping[str, str],
     work_dir: Path,
+    source_store: str | None = None,
 ) -> None:
+    env = {
+        **os.environ,
+        "AWS_ACCESS_KEY_ID": creds["AWS_ACCESS_KEY_ID"],
+        "AWS_SECRET_ACCESS_KEY": creds["AWS_SECRET_ACCESS_KEY"],
+        "AWS_EC2_METADATA_DISABLED": "true",
+        "XDG_CACHE_HOME": str(work_dir / "nix-cache-verify"),
+    }
+    env.pop("NIX_CACHE_SIGNING_KEY", None)
+    from_args = ["--from", source_store] if source_store else []
     key_file = work_dir / "nix-signing-key"
-    fd = os.open(str(key_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        os.fchmod(fd, 0o600)
-        os.write(fd, creds["NIX_CACHE_SIGNING_KEY"].encode("utf-8"))
-    finally:
-        os.close(fd)
-    try:
-        env = {
-            **os.environ,
-            "AWS_ACCESS_KEY_ID": creds["AWS_ACCESS_KEY_ID"],
-            "AWS_SECRET_ACCESS_KEY": creds["AWS_SECRET_ACCESS_KEY"],
-            "AWS_EC2_METADATA_DISABLED": "true",
-            "XDG_CACHE_HOME": str(work_dir / "nix-cache-verify"),
-        }
+        fd = os.open(str(key_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as key:
+            os.fchmod(key.fileno(), 0o600)
+            key.write(creds["NIX_CACHE_SIGNING_KEY"])
         target = _s3_nix_target_url(cache_url, key_file)
-        subprocess.run(["nix", "copy", "--to", target, *closures], env=env, check=True)
-        note(f"verifying {len(closures)} Nix closure(s) in the cache")
-        subprocess.run(
-            [
-                "nix",
-                "store",
-                "verify",
-                "--store",
-                cache_url,
-                "--option",
-                "http2",
-                "false",
-                "--option",
-                "http-connections",
-                "4",
-                "--option",
-                "trusted-public-keys",
-                " ".join(trusted_public_keys),
-                "--recursive",
-                "--no-contents",
-                "--sigs-needed",
-                "1",
-                *closures,
-            ],
-            env=env,
-            check=True,
-        )
+        subprocess.run(["nix", "copy", *from_args, "--to", target, *closures], env=env, check=True)
     finally:
         key_file.unlink(missing_ok=True)
+
+    note(f"verifying {len(closures)} Nix closure(s) in the cache")
+    subprocess.run(
+        [
+            "nix",
+            "store",
+            "verify",
+            "--store",
+            cache_url,
+            "--option",
+            "http2",
+            "false",
+            "--option",
+            "http-connections",
+            "4",
+            "--option",
+            "trusted-public-keys",
+            " ".join(trusted_public_keys),
+            "--recursive",
+            "--no-contents",
+            "--sigs-needed",
+            "1",
+            *closures,
+        ],
+        env=env,
+        check=True,
+    )
 
 
 def _git_head_rev(flake: Path, allow_dirty: bool) -> str:
@@ -759,26 +787,36 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
     parser.add_argument("--days", type=int, default=30, help="Leaf cert validity in days for --signer yubikey (default: 30)")
     parser.add_argument(
         "--prebuilt-closure", metavar="FLAKE_ATTR=STORE_PATH", action="append", default=[],
-        help="Reuse a realized closure from the current Nix store (repeatable)",
+        help="Reuse a realized closure that matches the Git revision (repeatable)",
     )
     parser.add_argument(
+        "--source-store", metavar="URI", default=os.environ.get("NIX_BUILDER_STORE"),
+        help="Nix store for building, checking and copying closures (default: NIX_BUILDER_STORE or the default Nix store)",
+    )
+    readback = parser.add_mutually_exclusive_group()
+    readback.add_argument(
         "--verify-url", metavar="HTTPS_CACHE_URL",
-        help="Read back and verify each published manifest and its sidecars over HTTPS",
+        help="Override the public HTTPS URL for manifest readback (default: fleet-trust.json cache)",
+    )
+    readback.add_argument(
+        "--skip-verify", action="store_true", help="Skip public HTTPS manifest readback",
     )
     parser.add_argument("--skip-nix-copy", action="store_true", help="Skip uploading NARs to S3 (publish signed manifests only)")
     parser.add_argument("--dry-run-dir", type=Path, default=None, help="Write signed manifests locally instead of S3 and verify offline")
     parser.add_argument("--rev", default="", help="Expected 40-hex git HEAD revision (default: git rev-parse HEAD)")
     parsed = parser.parse_args(list(args))
 
-    if parsed.verify_url is not None:
-        url = urllib.parse.urlsplit(parsed.verify_url)
-        if url.scheme != "https" or not url.hostname or url.username or url.query or url.fragment:
-            parser.error("--verify-url must be an HTTPS cache base URL")
-        if parsed.dry_run_dir is not None:
-            parser.error("--verify-url requires remote publication")
+    if parsed.verify_url is not None and parsed.dry_run_dir is not None:
+        parser.error("--verify-url requires remote publication")
 
     flake: Path = resolve_flake()
     cfg = load_publish_config(flake)
+    verify_url = None
+    if not parsed.skip_verify and parsed.dry_run_dir is None:
+        verify_url = cfg.cache_url if parsed.verify_url is None else parsed.verify_url
+        url = urllib.parse.urlsplit(verify_url)
+        if url.scheme != "https" or not url.hostname or url.username is not None or url.query or url.fragment:
+            parser.error("manifest readback requires an HTTPS cache base URL")
     if not cfg.root_ca_file.is_file():
         die(f"missing root CA bundle: {cfg.root_ca_file}")
 
@@ -802,11 +840,6 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
         ("extra", extra, extra.removeprefix(".#")) for extra in parsed.extra_attr
     ]
     known_attrs = {attr for _, _, attr in build_targets}
-    os_attrs = {attr: host for kind, host, attr in build_targets if kind == "OS"}
-    # A longer configured hostname can share the requested host's prefix.
-    host_prefixes = [
-        (host, f"nixos-system-{host}-") for host in sorted(cfg.hosts, key=len, reverse=True)
-    ]
     prebuilt = {}
     for mapping in parsed.prebuilt_closure:
         attr, separator, path = mapping.partition("=")
@@ -815,19 +848,19 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
             parser.error(f"invalid or duplicate --prebuilt-closure target: {attr!r}")
         if not signed_cache.STORE_PATH_RE.fullmatch(path):
             parser.error(f"invalid --prebuilt-closure store path: {path!r}")
-        if attr in os_attrs:
-            store_name = Path(path).name.partition("-")[2]
-            matched_host = next(
-                (host for host, prefix in host_prefixes
-                 if store_name.startswith(prefix) and len(store_name) > len(prefix)),
-                None,
-            )
-            if matched_host != os_attrs[attr]:
-                parser.error(f"--prebuilt-closure for {os_attrs[attr]!r} has a mismatched NixOS system name: {path!r}")
         prebuilt[attr] = path
     if prebuilt:
+        flake_ref = _pinned_flake_ref(flake, rev)
+        for attr, path in prebuilt.items():
+            expected = _eval_flake_output(flake_ref, attr)
+            if path != expected:
+                parser.error(
+                    f"--prebuilt-closure for {attr!r} does not match revision {rev}: "
+                    f"expected {expected!r}, got {path!r}"
+                )
+        store_args = ["--store", parsed.source_store] if parsed.source_store else []
         subprocess.run(
-            ["nix", "path-info", "--recursive", *dict.fromkeys(prebuilt.values())],
+            ["nix", "path-info", *store_args, "--recursive", *dict.fromkeys(prebuilt.values())],
             stdout=subprocess.DEVNULL, check=True,
         )
 
@@ -857,6 +890,7 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
                         attr,
                         label=f"build {index}/{len(build_targets)} {kind} {target}",
                         ci=parsed.ci,
+                        source_store=parsed.source_store,
                     )
                 elif parsed.ci or parsed.verbose:
                     note(f"reuse {index}/{len(build_targets)} {kind} {target}")
@@ -888,6 +922,7 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
                     trusted_public_keys=cfg.trusted_public_keys,
                     creds=creds,
                     work_dir=work,
+                    source_store=parsed.source_store,
                 )
 
             elif parsed.verbose or parsed.ci:
@@ -970,7 +1005,7 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
                             cache_url=cfg.cache_url,
                             s3_env=creds,
                             dry_run_dir=parsed.dry_run_dir,
-                            verify_url=parsed.verify_url,
+                            verify_url=verify_url,
                         )
                     if parsed.verbose:
                         note(f"verified {label} manifest: {out_ref}")

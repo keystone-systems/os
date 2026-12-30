@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
@@ -258,40 +259,55 @@ class KsPublishTests(unittest.TestCase):
             }))
             key = flake / "test.key"
             os_attr = "nixosConfigurations.host-a.config.system.build.toplevel"
-            for flags, reason, result in [
-                (["--dry-run-dir", str(flake / "dry")], "dry run", "wrote locally"),
-                (["--skip-nix-copy"], "--skip-nix-copy", "published"),
-                ([], None, "published"),
-                (["--verbose"], None, "published"),
-                (["--prebuilt-closure", f"{os_attr}={STORE_PATH}-26.11"], None, "published"),
+            rev = "a" * 40
+            cache_url = "https://cache.example.com/fleet"
+            for flags, reason, result, verify_url in [
+                (["--dry-run-dir", str(flake / "dry")], "dry run", "wrote locally", None),
+                (["--skip-nix-copy"], "--skip-nix-copy", "published", cache_url),
+                ([], None, "published", cache_url),
+                (["--verbose"], None, "published", cache_url),
+                (["--skip-verify"], None, "published", None),
+                (["--verify-url", "https://public.example.com"], None, "published", "https://public.example.com"),
+                (["--prebuilt-closure", f"{os_attr}={STORE_PATH}-26.11"], None, "published", cache_url),
             ]:
                 with (
                     self.subTest(flags=flags),
                     redirect_stderr(io.StringIO()) as logs,
+                    patch.dict(os.environ, {"NIX_BUILDER_STORE": ""}),
                     patch.object(publish.os, "umask"),
-                    patch.object(publish, "_git_head_rev", return_value="a" * 40),
+                    patch.object(publish, "_git_head_rev", return_value=rev),
                     patch.object(publish, "acquire_openbao_token", return_value=("test", False)),
                     patch.object(publish, "load_cache_creds_from_openbao", return_value={}),
                     patch.object(publish, "issue_openbao_leaf", return_value=(key, key, key)),
                     patch.object(publish, "sign_and_publish_manifest", return_value="manifest.json"),
                     patch.object(publish, "_publish_nix_closures") as copy,
-                    patch.object(publish.subprocess, "run", return_value=SimpleNamespace(
-                        returncode=0, stdout="/nix/store/test\n",
-                    )) as run,
+                    patch.object(publish.subprocess, "check_output", return_value=str(flake) + "\n"),
+                    patch.object(publish.subprocess, "run") as run,
                 ):
+                    run.side_effect = lambda command, **kwargs: SimpleNamespace(
+                        stdout=STORE_PATH + "-26.11" if command[1] == "eval" else "/nix/store/test\n",
+                    )
                     self.assertEqual(publish.cmd_publish(
-                        ["--ci", "--rev", "a" * 40, "--extra-attr", ".#packages.test", *flags],
+                        ["--ci", "--rev", rev, "--extra-attr", ".#packages.test", *flags],
                         lambda: flake,
                     ), 0)
                     output = logs.getvalue()
                     commands = [call.args[0] for call in run.call_args_list]
                     if "--prebuilt-closure" in flags:
-                        self.assertEqual(commands[0], ["nix", "path-info", "--recursive", STORE_PATH + "-26.11"])
-                        self.assertFalse(any(command[-1].endswith(f"#{os_attr}") for command in commands))
+                        self.assertEqual(commands[0], [
+                            "nix", "eval", "--raw", "--no-write-lock-file",
+                            f"git+{flake.as_uri()}?rev={rev}#{os_attr}.outPath",
+                        ])
+                        self.assertEqual(commands[1], ["nix", "path-info", "--recursive", STORE_PATH + "-26.11"])
+                        self.assertFalse(any(command[-1].endswith(f"#{os_attr}") for command in commands[2:]))
                         self.assertEqual(publish.sign_and_publish_manifest.call_args_list[0].kwargs["store_path"], STORE_PATH + "-26.11")
                     else:
                         self.assertIn("build 1/3 OS host-a", output)
                     self.assertTrue(all(command[0] == "nix" for command in commands))
+                    self.assertEqual(
+                        [call.kwargs["verify_url"] for call in publish.sign_and_publish_manifest.call_args_list],
+                        [verify_url, verify_url],
+                    )
                     self.assertIn("build 2/3 Home user@host-a", output)
                     self.assertIn("build 3/3 extra .#packages.test", output)
                     self.assertTrue(run.call_args.args[0][-1].endswith("#packages.test"))
@@ -317,6 +333,7 @@ class KsPublishTests(unittest.TestCase):
             "publish": {
                 "openbaoUrl": "https://bao.example.com",
                 "osChannelSubject": "os-channel.example.com",
+                "homeTargets": ["user@host-a", "user@host-a-backup"],
             },
         }))
 
@@ -354,7 +371,8 @@ class KsPublishTests(unittest.TestCase):
                     events.append(("login", token))
                     return token, True
 
-                def nix(command, **kwargs):
+                def nix(command, *, env, **kwargs):
+                    self.assertNotIn("NIX_CACHE_SIGNING_KEY", env)
                     events.append(("nix", command[1]))
                     if command[1] == failed_command:
                         raise subprocess.CalledProcessError(1, command)
@@ -370,7 +388,7 @@ class KsPublishTests(unittest.TestCase):
                 sign.side_effect = lambda **kwargs: events.append(("sign", "manifest"))
                 run.side_effect = nix
                 issue.side_effect = issue_leaf
-                flags = ["--ci", "--host", "host-a"]
+                flags = ["--ci", "--host", "host-a", "--no-home"]
                 if failed_command:
                     with self.assertRaises(subprocess.CalledProcessError):
                         publish.cmd_publish(flags, lambda: flake)
@@ -390,24 +408,120 @@ class KsPublishTests(unittest.TestCase):
                     ])
                 self.assertEqual(events, expected)
 
-    def test_prebuilt_os_closure_rejects_swapped_host_with_shared_prefix(self) -> None:
-        with (
-            tempfile.TemporaryDirectory() as td,
-            patch.object(publish, "_git_head_rev", return_value="a" * 40),
-            patch.object(publish.subprocess, "run") as run,
-            redirect_stderr(io.StringIO()) as logs,
+    def test_prebuilt_closure_must_match_exact_output_for_revision(self) -> None:
+        os_attr = "nixosConfigurations.host-a.config.system.build.toplevel"
+        home_attr = 'homeConfigurations."user@host-a".activationPackage'
+        current_hash = "/nix/store/" + "1" * 32
+        rev = "a" * 40
+        for attr, supplied, expected in (
+            (os_attr, STORE_PATH + "-26.11", current_hash + "-nixos-system-host-a-26.11"),
+            (os_attr, STORE_PATH + "-backup-26.11", current_hash + "-nixos-system-host-a-26.11"),
+            (home_attr, current_hash + "-home-manager-generation", "/nix/store/" + "2" * 32 + "-home-manager-generation"),
         ):
-            flake = Path(td)
-            self._write_publish_fixture(flake)
-            attr = "nixosConfigurations.host-a.config.system.build.toplevel"
-            with self.assertRaises(SystemExit) as error:
-                publish.cmd_publish(
-                    ["--host", "host-a", "--prebuilt-closure", f"{attr}={STORE_PATH}-backup-26.11"],
-                    lambda: flake,
+            with (
+                self.subTest(attr=attr, supplied=supplied),
+                tempfile.TemporaryDirectory() as td,
+                patch.object(publish, "_git_head_rev", return_value=rev),
+                patch.object(publish, "acquire_openbao_token") as login,
+                patch.object(publish, "issue_openbao_leaf") as issue,
+                patch.object(publish.subprocess, "check_output", return_value=td + "\n"),
+                patch.object(publish.subprocess, "run", return_value=SimpleNamespace(stdout=expected)) as run,
+                redirect_stderr(io.StringIO()) as logs,
+            ):
+                flake = Path(td)
+                self._write_publish_fixture(flake)
+                with self.assertRaises(SystemExit) as error:
+                    publish.cmd_publish(
+                        ["--rev", rev, "--host", "host-a", "--prebuilt-closure", f"{attr}={supplied}"],
+                        lambda: flake,
+                    )
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(f"does not match revision {rev}", logs.getvalue())
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0][-1], f"git+{flake.as_uri()}?rev={rev}#{attr}.outPath")
+                login.assert_not_called()
+                issue.assert_not_called()
+
+    def test_source_store_used_for_prebuilt_paths_builds_and_copy(self) -> None:
+        attr = "nixosConfigurations.host-a.config.system.build.toplevel"
+        for flags, store in (
+            ([], "ssh-ng://default-builder"),
+            (["--source-store", "ssh-ng://explicit-builder"], "ssh-ng://explicit-builder"),
+        ):
+            with (
+                self.subTest(flags=flags),
+                tempfile.TemporaryDirectory() as td,
+                patch.dict(os.environ, {
+                    "NIX_BUILDER_STORE": "ssh-ng://default-builder",
+                    "AWS_ACCESS_KEY_ID": "test-access",
+                    "AWS_SECRET_ACCESS_KEY": "test-secret",
+                    "NIX_CACHE_SIGNING_KEY": "test:key",
+                }),
+                patch.object(publish.os, "umask"),
+                patch.object(publish, "_git_head_rev", return_value="a" * 40),
+                patch.object(publish, "acquire_openbao_token", return_value=("test", False)),
+                patch.object(publish, "issue_openbao_leaf", return_value=(Path(td) / "unused",) * 3),
+                patch.object(publish, "sign_and_publish_manifest"),
+                patch.object(publish.subprocess, "check_output", return_value=td + "\n"),
+                patch.object(publish.subprocess, "run") as run,
+                redirect_stderr(io.StringIO()),
+            ):
+                flake = Path(td) / "fleet config"
+                flake.mkdir()
+                self._write_publish_fixture(flake)
+                extra_path = "/nix/store/" + "2" * 32 + "-extra"
+                run.side_effect = [
+                    SimpleNamespace(stdout=STORE_PATH), None, SimpleNamespace(stdout=extra_path), None, None,
+                ]
+                self.assertEqual(publish.cmd_publish([
+                    "--ci", "--host", "host-a", "--no-home", "--extra-attr", "packages.test",
+                    "--prebuilt-closure", f"{attr}={STORE_PATH}", *flags,
+                ], lambda: flake), 0)
+
+                evaluate, path_info, build, copy, verify = [call.args[0] for call in run.call_args_list]
+                rev = "a" * 40
+                self.assertEqual(
+                    evaluate[-1], f"git+{Path(td).as_uri()}?rev={rev}&dir=fleet%20config#{attr}.outPath",
                 )
-            self.assertEqual(error.exception.code, 2)
-            self.assertIn("for 'host-a' has a mismatched NixOS system name", logs.getvalue())
-            run.assert_not_called()
+                self.assertEqual(path_info, ["nix", "path-info", "--store", store, "--recursive", STORE_PATH])
+                self.assertEqual(build[:4], ["nix", "build", "--store", store])
+                self.assertEqual(copy[:4], ["nix", "copy", "--from", store])
+                self.assertEqual(copy[-2:], [STORE_PATH, extra_path])
+                self.assertEqual(verify[:5], ["nix", "store", "verify", "--store", "https://cache.example.com/fleet"])
+
+    def test_browser_oidc_sends_same_client_nonce_in_both_requests(self) -> None:
+        auth_url = "https://idp.example.com/authorize?nonce=provider-nonce"
+        bao_url = "https://bao.example.com"
+        with (
+            patch.object(publish, "_openbao_request") as request,
+            patch.object(publish.http.server, "HTTPServer") as server,
+            patch.object(publish.shutil, "which", return_value=None),
+            patch.object(publish.webbrowser, "open"),
+            redirect_stderr(io.StringIO()),
+        ):
+            request.side_effect = [{"data": {"auth_url": auth_url}}, {"auth": {"client_token": "test-token"}}]
+
+            def callback():
+                handler_class = server.call_args.args[1]
+                handler = handler_class.__new__(handler_class)
+                handler.path = "/oidc/callback?code=test-code&state=test-state"
+                handler.wfile = io.BytesIO()
+                with patch.object(handler, "send_response"), patch.object(handler, "send_header"), patch.object(handler, "end_headers"):
+                    handler.do_GET()
+
+            server.return_value.handle_request.side_effect = callback
+            self.assertEqual(publish._oidc_browser_login(bao_url), "test-token")
+
+        initiate, complete = request.call_args_list
+        self.assertEqual(initiate.args, (bao_url, "auth/oidc/oidc/auth_url"))
+        nonce = initiate.kwargs["payload"]["client_nonce"]
+        self.assertGreaterEqual(len(nonce), 32)
+        self.assertNotEqual(nonce, "provider-nonce")
+        callback_url = urllib.parse.urlsplit(complete.args[1])
+        self.assertEqual(callback_url.path, "auth/oidc/oidc/callback")
+        self.assertEqual(urllib.parse.parse_qs(callback_url.query), {
+            "code": ["test-code"], "state": ["test-state"], "client_nonce": [nonce],
+        })
 
     def test_explicit_rev_requires_clean_checkout_and_matching_head(self) -> None:
         with (
