@@ -264,6 +264,7 @@ class KsPublishTests(unittest.TestCase):
                 (["--dry-run-dir", str(flake / "dry")], "dry run", "wrote locally"),
                 (["--skip-nix-copy"], "--skip-nix-copy", "published"),
                 ([], None, "published"),
+                (["--verbose"], None, "published"),
             ]:
                 with (
                     self.subTest(flags=flags),
@@ -288,7 +289,10 @@ class KsPublishTests(unittest.TestCase):
                     self.assertIn("build 3/3 extra .#packages.test", output)
                     self.assertTrue(run.call_args.args[0][-1].endswith("#packages.test"))
                     self.assertIn("manifest 2/2 Home user@host-a", output)
-                    self.assertIn(f"verified and {result} 2 manifest(s)", output)
+                    self.assertIn(f"verified and {result} 2 manifests", output)
+                    self.assertEqual("manifest.json" in output, "--verbose" in flags)
+                    self.assertIn("aaaaaaaa", output)
+                    self.assertNotIn("aaaaaaaaa", output)
                     self.assertNotIn("\r", output)
                     self.assertNotIn("\x1b", output)
                     if reason:
@@ -296,6 +300,18 @@ class KsPublishTests(unittest.TestCase):
                         self.assertIn(f"skipping Nix cache upload and verification ({reason})", output)
                     else:
                         copy.assert_called_once()
+
+    def test_interactive_success_clears_each_target_without_scrollback(self) -> None:
+        with (
+            redirect_stderr(io.StringIO()) as logs,
+            patch.object(logs, "isatty", return_value=True),
+            patch.dict(os.environ, {"CI": "", "TERM": "xterm"}),
+        ):
+            for label in ("build 1/1 OS host-a", "manifest 1/1 OS host-a"):
+                with publish._progress(label, ci=False):
+                    pass
+            self.assertNotIn("\n", logs.getvalue())
+            self.assertTrue(logs.getvalue().endswith("\r\x1b[2K"))
 
     def test_interactive_build_progress_refreshes_and_ends_before_failure(self) -> None:
         with (
@@ -305,8 +321,8 @@ class KsPublishTests(unittest.TestCase):
             patch.object(publish.shutil, "get_terminal_size", return_value=os.terminal_size((80, 24))),
             patch.object(publish, "time") as clock,
             patch.object(publish, "threading") as ticker,
-            patch.object(publish.subprocess, "run", return_value=SimpleNamespace(
-                returncode=1, stderr="test build error",
+            patch.object(publish.subprocess, "run", side_effect=subprocess.CalledProcessError(
+                1, ["nix", "build"], stderr="test build error",
             )),
         ):
             clock.monotonic.side_effect = [10, 10, 11, 72]
