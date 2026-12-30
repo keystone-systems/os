@@ -1,4 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-act workflow_dispatch --action-offline-mode --var "CI_RUNNER=${CI_RUNNER:-ubuntu-latest}" -W .forgejo/workflows/essential-digital-twin.yaml "$@"
+act workflow_dispatch --action-offline-mode --var "CI_RUNNER=${CI_RUNNER:-ubuntu-latest}" -W .forgejo/workflows/validate.yaml -j smoke --input suite=essential-digital-twin "$@"

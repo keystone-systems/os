@@ -49,8 +49,8 @@ The verifier requires the authenticated user presence flag reported by OpenSSH a
 Run unit and VM checks:
 
 - `node --test tests/operator-fleet.test.mjs tests/fleet-activation.test.mjs` (`[ci-offline]`)
-- `nix build --no-link -L .#vmTests.operator-fleet-boot .#vmTests.operator-fleet-switch` (`[ci-vm]` in `vm-gates.yaml` — single-node VM with disposable test signer, verifies signed activation, `serviceHandler`, and local `ks_cli.heartbeat` staged/running deltas; does not prove hardware YubiKey touch or multi-host SSH)
-- `nix build --no-link -L .#vmTests.ks-update` (`[ci-vm]` in `vm-gates.yaml` — two-node `admin` → `target` VM over CA-signed SSH user certificate and pinned host key with deferred-build signing, convergence no-op, and wrong-host-key/rogue-signer/substituted-closure rejections; stubs Nix evaluation/build and uses a disposable software signer in offline `boot` mode, so it does not prove real Nix builds, YubiKey touch, `switch` mode, or K8s services)
+- `nix build --no-link -L .#vmTests.operator-fleet-boot .#vmTests.operator-fleet-switch` (`[ci-vm]` in `validate.yaml` — single-node VM with disposable test signer, verifies signed activation, `serviceHandler`, and local `ks_cli.heartbeat` staged/running deltas; does not prove hardware YubiKey touch or multi-host SSH)
+- `nix build --no-link -L .#vmTests.ks-update` (`[ci-vm]` in `validate.yaml` — two-node `admin` → `target` VM over CA-signed SSH user certificate and pinned host key with deferred-build signing, convergence no-op, and wrong-host-key/rogue-signer/substituted-closure rejections; stubs Nix evaluation/build and uses a disposable software signer in offline `boot` mode, so it does not prove real Nix builds, YubiKey touch, `switch` mode, or K8s services)
 
 The production socket always rejects test software keys; the VM tests bind a
 disposable signer only for the positive activation path after confirming the

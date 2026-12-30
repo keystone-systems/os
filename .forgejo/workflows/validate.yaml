@@ -1,24 +1,33 @@
 name: Validate
-
 # Supersede checks only within a PR. Other events keep independent runs.
 concurrency:
   group: validate-${{ forgejo.event_name }}-${{ forgejo.event.pull_request.number || forgejo.run_id }}
   cancel-in-progress: ${{ forgejo.event_name == 'pull_request' }}
-
 on:
+  workflow_call:
+    inputs:
+      suite:
+        type: string
+        required: true
   pull_request:
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
+    inputs:
+      suite:
+        description: Validation suite to run
+        type: choice
+        options: [standard, vm-gates, essential-digital-twin, ks-cli-preview]
+        default: standard
   schedule:
     - cron: "0 8 * * 1"
-
 # Each job skips pull requests from forks: runner-latest shares one Nix daemon.
 jobs:
   # The fast tier only: evaluation, formatting and sandboxed script tests.
   # VM tests and slow evaluations are not flake checks; see CONTRIBUTOR.md.
   flake-check:
-    if: forgejo.event_name != 'pull_request' || forgejo.event.pull_request.head.repo.full_name == forgejo.repository
+    if: ${{ (forgejo.event_name != 'pull_request' || forgejo.event.pull_request.head.repo.full_name == forgejo.repository) && !startsWith(github.ref, 'refs/tags/') && (inputs.suite == '' || inputs.suite == 'standard') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -30,9 +39,8 @@ jobs:
         # Use the runner's configured local RustFS pull-through cache + fleet cache
         # (with automatic fallback to cache.nixos.org).
         run: nix flake check --no-update-lock-file --keep-going -L
-
   shellcheck:
-    if: forgejo.event_name != 'pull_request' || forgejo.event.pull_request.head.repo.full_name == forgejo.repository
+    if: ${{ (forgejo.event_name != 'pull_request' || forgejo.event.pull_request.head.repo.full_name == forgejo.repository) && !startsWith(github.ref, 'refs/tags/') && (inputs.suite == '' || inputs.suite == 'standard') }}
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-slim' }}
     timeout-minutes: 5
     steps:
@@ -44,3 +52,130 @@ jobs:
         # --severity=error matches bin/pre-commit. --shell=bash: some scripts
         # are script bodies with no shebang.
         run: git ls-files -z -- '*.sh' '*.bash' | xargs -0 nix shell --inputs-from . nixpkgs#shellcheck --command shellcheck --shell=bash --severity=error
+  u1-single-node:
+    if: >-
+      (github.event_name != 'pull_request' || forgejo.event.pull_request.head.repo.full_name == forgejo.repository) && (github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.suite == 'vm-gates')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          github-server-url: https://git.ncrmro.com
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check path gate
+        id: gate
+        env:
+          EVENT_NAME: ${{ forgejo.event_name }}
+          BASE_SHA: ${{ forgejo.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git diff --name-only "${BASE_SHA}...HEAD")
+          if grep -Eq '^(flake\.(nix|lock)|\.forgejo/workflows/validate\.yaml|modules/(installer|iso-installer|installed-machine)|modules/os/(storage|zfs-datasets|zfs-encrypted-pools|secure-boot|tpm|remote-unlock)\.nix|modules/os/scripts/|tests/unified-installer\.nix)' <<<"$changed"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build unified-installer VM test
+        if: steps.gate.outputs.run == 'true'
+        run: nix build --no-link -L .#vmTests.unified-installer
+  u1-fleet-two-node:
+    if: >-
+      (github.event_name != 'pull_request' || forgejo.event.pull_request.head.repo.full_name == forgejo.repository) && (github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.suite == 'vm-gates')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          github-server-url: https://git.ncrmro.com
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check path gate
+        id: gate
+        env:
+          EVENT_NAME: ${{ forgejo.event_name }}
+          BASE_SHA: ${{ forgejo.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git diff --name-only "${BASE_SHA}...HEAD")
+          if grep -Eq '^(flake\.(nix|lock)|\.forgejo/workflows/validate\.yaml|modules/os/(tailscale|zfs-backup|fleet-activation|operator-fleet|remote-administration|privileged-approval)\.nix|modules/os/scripts/(remote-admin\.py|operator-fleet\.mjs)|packages/ks/|tests/remote-administration\.nix|tests/integration/(operator-fleet\.nix|operator-fixture\.sh|ks-update\.nix))' <<<"$changed"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build two-node fleet VM tests
+        if: steps.gate.outputs.run == 'true'
+        run: nix build --no-link -L .#vmTests.operator-fleet-boot .#vmTests.operator-fleet-switch .#vmTests.ks-update .#vmTests.remote-administration
+  smoke:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.suite == 'essential-digital-twin' }}
+    runs-on: ${{ vars.CI_RUNNER }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: https://github.com/actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Check Essential software fixtures
+        run: |
+          set -euo pipefail
+          node scripts/generate-pcr-matrix.mjs --check
+          node scripts/run-essential-twin-smoke.mjs
+  changed-paths:
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-slim' }}
+    outputs:
+      cli-preview: ${{ steps.paths.outputs.cli-preview }}
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Match changed paths
+        id: paths
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          base=$(git merge-base "$BASE_SHA" HEAD)
+          match() {
+            local output=$1 status=0
+            shift
+            git diff --quiet "$base" HEAD -- "$@" || status=$?
+            case "$status" in
+              0) printf '%s=false\n' "$output" ;;
+              1) printf '%s=true\n' "$output" ;;
+              *) return "$status" ;;
+            esac >> "$GITHUB_OUTPUT"
+          }
+          match cli-preview ':(glob)packages/ks/**' ':(glob)tests/cli-preview/**' ':(glob)tests/integration/software_piv.py' ':(glob)bin/ks-cli-dry-run' ':(glob).forgejo/workflows/validate.yaml' ':(glob)uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262' ':(glob)name: Build CLI and capture simulated enrollment' ':(glob)name: Save screenshots and tested revision'
+  screenshots:
+    needs: changed-paths
+    if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.suite == 'ks-cli-preview') || needs.changed-paths.outputs.cli-preview == 'true') && (forgejo.event_name != 'pull_request' || forgejo.event.pull_request.head.repo.full_name == forgejo.repository) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          github-server-url: https://git.ncrmro.com
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ forgejo.event.pull_request.head.sha || forgejo.sha }}
+      - name: Build CLI and capture simulated enrollment
+        run: nix shell --inputs-from . nixpkgs#nodejs nixpkgs#util-linux -c bash bin/ks-cli-dry-run
+      - name: Save screenshots and tested revision
+        uses: https://github.com/actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5
+        with:
+          name: ks-cli-preview
+          path: ks-cli-preview/
+          if-no-files-found: error
+          retention-days: 14
