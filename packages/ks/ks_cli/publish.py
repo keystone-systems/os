@@ -31,7 +31,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
@@ -107,7 +107,6 @@ class PublishConfig:
     os_pki_role: str
     home_pki_role: str
     os_jwt_role: str
-    home_jwt_role: str
     home_targets: tuple[str, ...]
     system: str
 
@@ -164,7 +163,6 @@ def load_publish_config(flake: Path) -> PublishConfig:
         os_pki_role=str(pub.get("osPkiRole") or "os-channel-signing"),
         home_pki_role=str(pub.get("homePkiRole") or "home-channel-signing"),
         os_jwt_role=str(pub.get("osJwtRole") or "ks-config-os-channel"),
-        home_jwt_role=str(pub.get("homeJwtRole") or "ks-config-home-channel"),
         home_targets=home_targets,
         system=str(pub.get("system") or "x86_64-linux"),
     )
@@ -332,6 +330,18 @@ def acquire_openbao_token(
     return _oidc_browser_login(base_url, role=oidc_role), True
 
 
+@contextmanager
+def _openbao_session(cfg: PublishConfig, *, ci: bool) -> Iterator[str]:
+    if ci:
+        note("authenticating to OpenBao")
+    token, revoke = acquire_openbao_token(cfg.openbao_url, ci_mode=ci, jwt_role=cfg.os_jwt_role)
+    try:
+        yield token
+    finally:
+        if revoke:
+            _revoke_openbao_token(cfg.openbao_url, token)
+
+
 def load_cache_creds_from_openbao(
     base_url: str,
     token: str,
@@ -411,12 +421,31 @@ _PUBLICATION_FILES = {
 }
 
 
+def _publication_failure(
+    operation: str, result: subprocess.CompletedProcess, env: Mapping[str, str],
+) -> None:
+    stderr = (result.stderr or b"").decode("utf-8", errors="replace")
+    sensitive = {
+        env.get(key, "") for key in (
+            "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN",
+            "NIX_CACHE_SIGNING_KEY", "BAO_TOKEN", "VAULT_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+        )
+    }
+    for value in sorted(sensitive - {""}, key=len, reverse=True):
+        stderr = stderr.replace(value, "[redacted]")
+    stderr = "".join(char if char.isprintable() else " " for char in stderr).strip()
+    detail = f": {stderr[:2000]}" if stderr else ""
+    die(f"{operation} failed (exit {result.returncode}){detail}")
+
+
 def _s3_publication_io(cache_url: str, rel_dir: str, creds: Mapping[str, str], tmp: Path):
     url = urllib.parse.urlsplit(cache_url)
     endpoint = f"{url.scheme}://{url.netloc}"
     bucket, _, prefix = url.path.strip("/").partition("/")
     key_dir = f"{prefix}/{rel_dir}" if prefix else rel_dir
-    env = {**os.environ, **creds, "AWS_EC2_METADATA_DISABLED": "true"}
+    diagnostic_env = {**os.environ, **creds}
+    env = {**diagnostic_env, "AWS_EC2_METADATA_DISABLED": "true"}
+    env.pop("NIX_CACHE_SIGNING_KEY", None)
     body = tmp / "s3-body"
 
     def command(operation: str, name: str, *args: str) -> subprocess.CompletedProcess:
@@ -431,7 +460,7 @@ def _s3_publication_io(cache_url: str, rel_dir: str, creds: Mapping[str, str], t
         if result.returncode:
             if re.search(rb"\((?:NoSuchKey|404)\) when calling the GetObject operation", result.stderr):
                 return None
-            result.check_returncode()
+            _publication_failure(f"S3 get-object {name}", result, diagnostic_env)
         return body.read_bytes()
 
     def put(name: str, data: bytes, content_type: str, *, immutable: bool) -> bool:
@@ -446,7 +475,8 @@ def _s3_publication_io(cache_url: str, rel_dir: str, creds: Mapping[str, str], t
             result.stderr,
         ):
             return False
-        result.check_returncode()
+        if result.returncode:
+            _publication_failure(f"S3 put-object {name}", result, diagnostic_env)
         return True
 
     return get, put
@@ -459,8 +489,10 @@ def _read_back_publication(base_url: str, rel_dir: str) -> dict[str, str]:
         response = subprocess.run(
             ["curl", "-qfsS", "--proto", "=https", "--max-time", "20",
              "--retry", "2", "--max-filesize", str(signed_cache.MAX_FILE_BYTES), url],
-            capture_output=True, check=True,
+            capture_output=True, check=False,
         )
+        if response.returncode:
+            _publication_failure(f"HTTPS readback {name}", response, os.environ)
         result[field] = response.stdout.decode("utf-8")
     return result
 
@@ -735,7 +767,7 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
     )
     parser.add_argument("--skip-nix-copy", action="store_true", help="Skip uploading NARs to S3 (publish signed manifests only)")
     parser.add_argument("--dry-run-dir", type=Path, default=None, help="Write signed manifests locally instead of S3 and verify offline")
-    parser.add_argument("--rev", default="", help="Override 40-hex git revision (default: git rev-parse HEAD)")
+    parser.add_argument("--rev", default="", help="Expected 40-hex git HEAD revision (default: git rev-parse HEAD)")
     parsed = parser.parse_args(list(args))
 
     if parsed.verify_url is not None:
@@ -756,7 +788,9 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
         die(f"unknown fleet host(s) not in fleet-trust.json: {', '.join(unknown)}")
 
     home_targets = () if parsed.no_home else cfg.home_targets
-    rev = parsed.rev or _git_head_rev(flake, allow_dirty=parsed.dry_run_dir is not None)
+    rev = _git_head_rev(flake, allow_dirty=parsed.dry_run_dir is not None)
+    if parsed.rev and parsed.rev != rev:
+        parser.error("--rev must match git HEAD")
 
     build_targets = [
         ("OS", host, f"nixosConfigurations.{host}.config.system.build.toplevel")
@@ -768,6 +802,11 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
         ("extra", extra, extra.removeprefix(".#")) for extra in parsed.extra_attr
     ]
     known_attrs = {attr for _, _, attr in build_targets}
+    os_attrs = {attr: host for kind, host, attr in build_targets if kind == "OS"}
+    # A longer configured hostname can share the requested host's prefix.
+    host_prefixes = [
+        (host, f"nixos-system-{host}-") for host in sorted(cfg.hosts, key=len, reverse=True)
+    ]
     prebuilt = {}
     for mapping in parsed.prebuilt_closure:
         attr, separator, path = mapping.partition("=")
@@ -776,12 +815,24 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
             parser.error(f"invalid or duplicate --prebuilt-closure target: {attr!r}")
         if not signed_cache.STORE_PATH_RE.fullmatch(path):
             parser.error(f"invalid --prebuilt-closure store path: {path!r}")
+        if attr in os_attrs:
+            store_name = Path(path).name.partition("-")[2]
+            matched_host = next(
+                (host for host, prefix in host_prefixes
+                 if store_name.startswith(prefix) and len(store_name) > len(prefix)),
+                None,
+            )
+            if matched_host != os_attrs[attr]:
+                parser.error(f"--prebuilt-closure for {os_attrs[attr]!r} has a mismatched NixOS system name: {path!r}")
         prebuilt[attr] = path
     if prebuilt:
         subprocess.run(
             ["nix", "path-info", "--recursive", *dict.fromkeys(prebuilt.values())],
             stdout=subprocess.DEVNULL, check=True,
         )
+
+    if parsed.signer == "openbao" and not cfg.openbao_url:
+        die("OpenBao URL not configured (set fleet-trust.json publish.openbaoUrl or OPENBAO_URL)")
 
     mode = (
         "dry run (write signed manifests locally)" if parsed.dry_run_dir is not None
@@ -793,32 +844,7 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="ks-publish.") as td:
         work = Path(td)
-        token = ""
-        revoke_token = False
-        creds: dict[str, str] = {}
-        try:
-            need_openbao = parsed.signer == "openbao" or (
-                parsed.dry_run_dir is None
-                and (not os.environ.get("AWS_ACCESS_KEY_ID") or not os.environ.get("NIX_CACHE_SIGNING_KEY"))
-            )
-            if need_openbao:
-                if not cfg.openbao_url:
-                    die("OpenBao URL not configured (set fleet-trust.json publish.openbaoUrl or OPENBAO_URL)")
-                if parsed.ci:
-                    note("authenticating to OpenBao")
-                token, revoke_token = acquire_openbao_token(
-                    cfg.openbao_url,
-                    ci_mode=parsed.ci,
-                    jwt_role=cfg.os_jwt_role if target_hosts else cfg.home_jwt_role,
-                )
-                if parsed.dry_run_dir is None:
-                    creds = load_cache_creds_from_openbao(
-                        cfg.openbao_url,
-                        token,
-                        cfg.kv_path,
-                        need_nix_signing_key=not parsed.skip_nix_copy,
-                    )
-
+        with ExitStack() as signing_session:
             os_paths: dict[str, str] = {}
             home_paths: dict[str, str] = {}
             channel_paths = {"OS": os_paths, "Home": home_paths}
@@ -839,6 +865,21 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
                     channel_paths[kind][target] = store_path
 
             note(f"{len(all_closures)} closures ready")
+            need_nix_key = not parsed.skip_nix_copy
+            creds = {}
+            if parsed.dry_run_dir is None:
+                required = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]
+                if need_nix_key:
+                    required.append("NIX_CACHE_SIGNING_KEY")
+                creds = {name: os.environ.get(name, "") for name in required}
+                if not all(creds.values()):
+                    if not cfg.openbao_url:
+                        die("OpenBao URL not configured (set fleet-trust.json publish.openbaoUrl or OPENBAO_URL)")
+                    with _openbao_session(cfg, ci=parsed.ci) as token:
+                        creds = load_cache_creds_from_openbao(
+                            cfg.openbao_url, token, cfg.kv_path, need_nix_signing_key=need_nix_key,
+                        )
+
             if not parsed.skip_nix_copy and parsed.dry_run_dir is None:
                 note(f"publishing {len(all_closures)} signed Nix closure(s) to {cfg.cache_url}")
                 _publish_nix_closures(
@@ -856,6 +897,8 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
             note(f"signing with {parsed.signer}")
             certs: dict[str, tuple[Path, Path, Path]] = {}
             if parsed.signer == "openbao":
+                # The CI JWT session is short-lived. Authenticate after copying and verifying NARs.
+                token = signing_session.enter_context(_openbao_session(cfg, ci=parsed.ci))
                 if os_paths:
                     certs["os"] = issue_openbao_leaf(
                         cfg.openbao_url,
@@ -934,9 +977,6 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
             finally:
                 for key_p, _, _ in certs.values():
                     key_p.unlink(missing_ok=True)
-        finally:
-            if revoke_token and token:
-                _revoke_openbao_token(cfg.openbao_url, token)
 
     result = "wrote locally" if parsed.dry_run_dir is not None else "published"
     noun = "manifest" if manifest_total == 1 else "manifests"

@@ -263,12 +263,13 @@ class KsPublishTests(unittest.TestCase):
                 (["--skip-nix-copy"], "--skip-nix-copy", "published"),
                 ([], None, "published"),
                 (["--verbose"], None, "published"),
-                (["--prebuilt-closure", f"{os_attr}={STORE_PATH}"], None, "published"),
+                (["--prebuilt-closure", f"{os_attr}={STORE_PATH}-26.11"], None, "published"),
             ]:
                 with (
                     self.subTest(flags=flags),
                     redirect_stderr(io.StringIO()) as logs,
                     patch.object(publish.os, "umask"),
+                    patch.object(publish, "_git_head_rev", return_value="a" * 40),
                     patch.object(publish, "acquire_openbao_token", return_value=("test", False)),
                     patch.object(publish, "load_cache_creds_from_openbao", return_value={}),
                     patch.object(publish, "issue_openbao_leaf", return_value=(key, key, key)),
@@ -285,9 +286,9 @@ class KsPublishTests(unittest.TestCase):
                     output = logs.getvalue()
                     commands = [call.args[0] for call in run.call_args_list]
                     if "--prebuilt-closure" in flags:
-                        self.assertEqual(commands[0], ["nix", "path-info", "--recursive", STORE_PATH])
+                        self.assertEqual(commands[0], ["nix", "path-info", "--recursive", STORE_PATH + "-26.11"])
                         self.assertFalse(any(command[-1].endswith(f"#{os_attr}") for command in commands))
-                        self.assertEqual(publish.sign_and_publish_manifest.call_args_list[0].kwargs["store_path"], STORE_PATH)
+                        self.assertEqual(publish.sign_and_publish_manifest.call_args_list[0].kwargs["store_path"], STORE_PATH + "-26.11")
                     else:
                         self.assertIn("build 1/3 OS host-a", output)
                     self.assertTrue(all(command[0] == "nix" for command in commands))
@@ -306,6 +307,170 @@ class KsPublishTests(unittest.TestCase):
                         self.assertIn(f"skipping Nix cache upload and verification ({reason})", output)
                     else:
                         copy.assert_called_once()
+
+    def _write_publish_fixture(self, flake: Path) -> None:
+        (flake / "fleet-root-ca.pem").touch()
+        (flake / "fleet-trust.json").write_text(json.dumps({
+            "cache": "https://cache.example.com/fleet",
+            "trustedPublicKeys": ["test:key"],
+            "modes": {"host-a": "signed", "host-a-backup": "signed"},
+            "publish": {
+                "openbaoUrl": "https://bao.example.com",
+                "osChannelSubject": "os-channel.example.com",
+            },
+        }))
+
+    def test_openbao_signing_login_follows_nix_copy_and_verification(self) -> None:
+        creds = {
+            "AWS_ACCESS_KEY_ID": "test-access",
+            "AWS_SECRET_ACCESS_KEY": "test-secret",
+            "NIX_CACHE_SIGNING_KEY": "test:key",
+        }
+        for cache_creds, failed_command in (
+            ("env", None), ("openbao", None), ("env", "copy"), ("openbao", "store"),
+        ):
+            with (
+                self.subTest(cache_creds=cache_creds, failed_command=failed_command),
+                tempfile.TemporaryDirectory() as td,
+                patch.dict(os.environ, creds if cache_creds == "env" else {}, clear=True),
+                patch.object(publish.os, "umask"),
+                patch.object(publish, "_git_head_rev", return_value="a" * 40),
+                patch.object(publish, "_build_flake_attr", return_value=STORE_PATH),
+                patch.object(publish, "acquire_openbao_token") as login,
+                patch.object(publish, "_revoke_openbao_token") as revoke,
+                patch.object(publish, "load_cache_creds_from_openbao") as load_creds,
+                patch.object(publish, "issue_openbao_leaf") as issue,
+                patch.object(publish, "sign_and_publish_manifest") as sign,
+                patch.object(publish.subprocess, "run") as run,
+                redirect_stderr(io.StringIO()),
+            ):
+                flake = Path(td)
+                self._write_publish_fixture(flake)
+                events = []
+                tokens = iter(["cache-token", "signing-token"] if cache_creds == "openbao" else ["signing-token"])
+
+                def acquire(*args, **kwargs):
+                    token = next(tokens)
+                    events.append(("login", token))
+                    return token, True
+
+                def nix(command, **kwargs):
+                    events.append(("nix", command[1]))
+                    if command[1] == failed_command:
+                        raise subprocess.CalledProcessError(1, command)
+                    return subprocess.CompletedProcess(command, 0)
+
+                def issue_leaf(url, token, **kwargs):
+                    events.append(("issue", token))
+                    return (flake / "unused",) * 3
+
+                login.side_effect = acquire
+                revoke.side_effect = lambda url, token: events.append(("revoke", token))
+                load_creds.side_effect = lambda url, token, *args, **kwargs: events.append(("kv", token)) or creds
+                sign.side_effect = lambda **kwargs: events.append(("sign", "manifest"))
+                run.side_effect = nix
+                issue.side_effect = issue_leaf
+                flags = ["--ci", "--host", "host-a"]
+                if failed_command:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        publish.cmd_publish(flags, lambda: flake)
+                else:
+                    self.assertEqual(publish.cmd_publish(flags, lambda: flake), 0)
+
+                expected = []
+                if cache_creds == "openbao":
+                    expected.extend([("login", "cache-token"), ("kv", "cache-token"), ("revoke", "cache-token")])
+                expected.append(("nix", "copy"))
+                if failed_command != "copy":
+                    expected.append(("nix", "store"))
+                if not failed_command:
+                    expected.extend([
+                        ("login", "signing-token"), ("issue", "signing-token"),
+                        ("sign", "manifest"), ("revoke", "signing-token"),
+                    ])
+                self.assertEqual(events, expected)
+
+    def test_prebuilt_os_closure_rejects_swapped_host_with_shared_prefix(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.object(publish, "_git_head_rev", return_value="a" * 40),
+            patch.object(publish.subprocess, "run") as run,
+            redirect_stderr(io.StringIO()) as logs,
+        ):
+            flake = Path(td)
+            self._write_publish_fixture(flake)
+            attr = "nixosConfigurations.host-a.config.system.build.toplevel"
+            with self.assertRaises(SystemExit) as error:
+                publish.cmd_publish(
+                    ["--host", "host-a", "--prebuilt-closure", f"{attr}={STORE_PATH}-backup-26.11"],
+                    lambda: flake,
+                )
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("for 'host-a' has a mismatched NixOS system name", logs.getvalue())
+            run.assert_not_called()
+
+    def test_explicit_rev_requires_clean_checkout_and_matching_head(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.object(publish, "_build_flake_attr") as build,
+            redirect_stderr(io.StringIO()) as logs,
+        ):
+            flake = Path(td)
+            self._write_publish_fixture(flake)
+            git = ["git", "-C", td]
+            subprocess.run([*git, "init", "-q"], check=True)
+            subprocess.run([*git, "add", "."], check=True)
+            subprocess.run([
+                *git, "-c", "user.name=Publish Test", "-c", "user.email=test@example.com",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "Test fixture",
+            ], check=True)
+            head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+            with self.assertRaises(SystemExit):
+                publish.cmd_publish(["--rev", "0" * 40], lambda: flake)
+            self.assertIn("--rev must match git HEAD", logs.getvalue())
+
+            (flake / "untracked").touch()
+            with self.assertRaises(SystemExit):
+                publish.cmd_publish(["--rev", head], lambda: flake)
+            self.assertIn("working tree is dirty", logs.getvalue())
+            build.assert_not_called()
+
+    def test_s3_and_readback_errors_report_sanitized_stderr(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.dict(os.environ, {"NIX_CACHE_SIGNING_KEY": "inherited-key", "AWS_SESSION_TOKEN": "session-value"}),
+            patch.object(publish.subprocess, "run") as run,
+            redirect_stderr(io.StringIO()) as logs,
+        ):
+            creds = {"NIX_CACHE_SIGNING_KEY": "kv-key", "AWS_SECRET_ACCESS_KEY": "aws-value"}
+            get, put = publish._s3_publication_io("https://cache.example.com/fleet", "channel", creds, Path(td))
+            for operation, request in (
+                ("S3 get-object manifest.json", lambda: get("manifest.json")),
+                ("S3 put-object manifest.json", lambda: put("manifest.json", b"{}", "application/json", immutable=True)),
+                ("HTTPS readback manifest.json", lambda: publish._read_back_publication(
+                    "https://cache.example.com/fleet", "channel",
+                )),
+            ):
+                with self.subTest(operation=operation):
+                    logs.seek(0)
+                    logs.truncate()
+                    secrets_in_stderr = b"session-value"
+                    if operation.startswith("S3"):
+                        secrets_in_stderr += b" aws-value kv-key"
+                    run.return_value = subprocess.CompletedProcess(
+                        [], 1, stderr=b"request denied\x1b " + secrets_in_stderr,
+                    )
+                    with self.assertRaises(SystemExit):
+                        request()
+                    self.assertIn(f"{operation} failed (exit 1): request denied", logs.getvalue())
+                    self.assertIn("[redacted]", logs.getvalue())
+                    for secret in secrets_in_stderr.decode().split():
+                        self.assertNotIn(secret, logs.getvalue())
+                    self.assertNotIn("\x1b", logs.getvalue())
+                    if operation.startswith("S3"):
+                        aws_env = run.call_args.kwargs["env"]
+                        self.assertNotIn("NIX_CACHE_SIGNING_KEY", aws_env)
+                        self.assertEqual(aws_env["AWS_SECRET_ACCESS_KEY"], "aws-value")
 
     def test_interactive_success_clears_each_target_without_scrollback(self) -> None:
         with (
@@ -387,7 +552,7 @@ class KsPublishTests(unittest.TestCase):
                 expected_subject="os-channel.example.com", cache_url="https://cache.example.com/fleet/prefix",
             )
             with patch.object(publish.subprocess, "run", side_effect=aws_run):
-                with self.assertRaises(subprocess.CalledProcessError):
+                with self.assertRaises(SystemExit):
                     publish.sign_and_publish_manifest(store_path=STORE_PATH, **args)
                 self.assertNotIn("manifest.json", objects)
                 reservation = json.loads(objects["publication.json"])
