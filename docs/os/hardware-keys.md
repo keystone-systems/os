@@ -9,6 +9,53 @@ This guide covers using hardware security keys (YubiKey, SoloKey, etc.) with Key
 
 > **Credential boundaries:** A hardware key can hold independent credentials for SSH, signed deployment plans, disk recovery, and browser WebAuthn sign-in. Enroll and recover each credential separately, and keep a tested recovery method before depending on a single device. Pre-imaged NAS appliance owners can complete browser onboarding with a platform passkey without a hardware security key; see [Keystone Services: Identity, Access, and Secret Architecture](https://git.ncrmro.com/ks/services/src/branch/main/docs/identity-and-access.md) for browser and service authentication.
 
+For independent hardware CA roots, see [dual-root enrollment and fully offline preparation](root-ca.md).
+
+## Check attempts before using a key
+
+Run `ks secrets` (or `ks secrets tui`) from a local Linux terminal.
+Press **e** for [guided root enrollment](root-ca.md). The status view reads the connected USB
+YubiKeys every three seconds. Press **r** to refresh, **↑/↓** to scroll,
+or **q** to quit before using another smart-card tool. Use
+`ks secrets tui --once` for a single snapshot. Existing `ks secrets status`
+output is unchanged.
+
+PIN and PUK counts show remaining attempts out of the configured total.
+They belong to PIV, independently of FIDO2, login or sudo. Disconnected and
+busy devices have unknown counts. The dashboard never submits a PIN or PUK.
+The dashboard groups credentials by purpose. Press **d** for slot 9C and
+82 metadata and certificate fingerprints, or **?** for help. Press the same
+key again to return. Use `ks secrets tui --once --summary` for a plain
+capability report. An occupied
+slot alone does not establish a trusted CA. A PIV reset destroys existing
+PIV credentials.
+
+### Compare fleet access
+
+Use `ks secrets tui --fleet` and press **f** to bring the fleet table to the
+top. Add `--once` for plain text. The installed fleet path supplies the
+configuration by default. To select another checkout, use
+`ks --flake PATH secrets tui --fleet`. The table reads the local flake once
+at startup without updating its lock, building systems or connecting to
+remote hosts. Restart to refresh the fleet snapshot.
+
+Columns follow the displayed key order. Root SSH checks the OpenSSH enable
+flag, public-key and root policy, and matches registered security-key public
+keys to the root account by algorithm and key blob. An authorization entry
+cannot establish reachability, effective Match rules or possession. The
+local section checks the installed root key file and SSH client handle paths
+and their public companions without opening private keys.
+
+LUKS numbers are recorded FIDO2 token IDs, including zero. A dash means
+no per-key record. The boot column checks `fido2-device=auto` separately.
+An exclamation mark flags disagreement. No managed target means no volume
+is covered by this policy. It says nothing about other disks or encryption.
+
+Use `ks secrets tui --fleet --check-luks` from a local terminal to read
+the local header with sudo. It checks the recorded UUID path, token type
+and keyslot reference. This cannot prove which physical device unlocks a
+token. No unlock, enrollment or SSH authentication is attempted.
+
 ## Prerequisites
 
 Enable each hardware key by its stable name and numeric serial:
@@ -26,35 +73,37 @@ This enables:
 - FIDO2 device access.
 - YubiKey management tools such as `ykman` and `age-plugin-yubikey`.
 
-## Multi-Key Strategy (Carry + Deskside)
+## Using multiple YubiKeys
 
-Use two YubiKeys: a **primary** for daily carry and a **second** that is always available — either stored securely off-site as a backup, or kept at the workstation as a deskside key. Pick deliberately; the two have different threat models (see the note under the table). Distinguish them with color stickers (YubiKey sells sticker packs) and use color names throughout your configuration.
+Give each device a distinct label you can recognize during enrollment. Colors
+such as Green and Black are examples. Yubico sells stickers for marking keys,
+and you can use any visible mark and a matching name in your configuration.
+The label identifies the physical device.
 
-| Key Name     | Role                   | Storage        | Color           | Example Serial |
-| ------------ | ---------------------- | -------------- | --------------- | -------------- |
-| `yubi-black` | Primary - daily carry  | Keychain       | Black (default) | `12345678`     |
-| `yubi-green` | Deskside - stays put   | At workstation | Green sticker   | `87654321`     |
+| Example label | Physical marker | Where you might keep it |
+| ------------- | --------------- | ---------------------- |
+| `yubi-black` | Unmarked black key | On your keychain |
+| `yubi-green` | Green sticker | At your workstation |
 
-`yubi-green` is a deskside key, not an off-site backup: it stays at the
-workstation rather than living in a safe. That keeps a second key always within
-reach for unlock and re-keying, but it means neither key is stored away from the
-machine — an attacker with physical desk access has the deskside key too, so for
-disk unlock it is closer to a convenience factor than an independent one. If you
-want a true lost-both-keys recovery path, it has to be something other than
-these two (recovery passphrase, or a third key stored elsewhere).
+Keeping one key on your keychain and another at your workstation makes both
+easy to use. Pick locations that fit how you work. Someone with physical access
+to your desk may also have access to the workstation key. For access after both
+keys are lost, keep a separate method such as a disk recovery passphrase or a
+third key stored elsewhere.
 
 If two keys are physically identical (for example, two YubiKey 5C NFC keys of
 the same firmware and form factor), the connector cannot tell them apart: rely
-on a color sticker physically and on the serial in tooling. Note that USB often
+on the physical marker and on the serial in tooling. Note that USB often
 does not expose the serial in its descriptors, so `/sys/bus/usb/devices/*/serial`
 may be empty and a `hidraw` path cannot be mapped back to a serial — enroll one
 key at a time.
 
-Both keys should be enrolled for SSH, age encryption, and authorized on all hosts. If the primary is lost, the second key can decrypt all secrets and re-key without downtime.
+Enroll each key for the access it needs. If both are enrolled for SSH and age
+encryption, either can provide that access while you replace a lost key.
 
 ### Naming Convention
 
-Use `yubi-<color>` as the key name everywhere:
+Use a consistent device label across configuration and tooling. For example:
 
 - NixOS module: `keystone.hardwareKeys.yubi-black`, `keystone.hardwareKeys.yubi-green`
 - SSH application: `-O application=ssh:operator-yubi-black`, `-O application=ssh:operator-yubi-green`

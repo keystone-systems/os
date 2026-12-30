@@ -379,6 +379,7 @@
             module = self.nixosModules.sshInstaller;
           };
           unified-installer = import ./tests/unified-installer.nix { inherit pkgs; };
+          root-ca = import ./tests/integration/root-ca.nix { inherit pkgs ks; };
           remote-administration = import ./tests/remote-administration.nix { inherit pkgs; };
           standard-fleet = import ./tests/twins/standard-fleet.nix {
             inherit pkgs lib;
@@ -530,6 +531,7 @@
         "operator-fleet-switch"
         "out-of-band-home-vm"
         "remote-administration"
+        "root-ca"
         "standard-fleet"
         "theme-hook-transaction"
         "unified-installer"

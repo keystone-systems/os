@@ -75,6 +75,10 @@ Channel entries are addressed by `(system, attr, rev)`:
 - `outputs` is optional; every listed output must be a strict `/nix/store/...`
   path and is also substituted with `require-sigs = true`.
 
+See [artifact signing and build provenance](artifact-provenance.md) for the
+relationship between manifests, closure signatures, OCI artifacts and build
+attestations.
+
 ## NixOS Module Configuration
 
 ### Posture 2: Dual-YubiKey OpenBao Root CA (X.509 Cert-Chain Verification)

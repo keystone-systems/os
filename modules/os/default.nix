@@ -916,6 +916,9 @@ in
         mkDefault (head adminFlaggedUserNames)
       );
 
+      # Offline enrollment must not evaluate the fleet flake during the ceremony.
+      environment.etc."keystone/admin-username".text = "${cfg.adminUsername}\n";
+
       nix.settings.substituters = mkBefore (
         optional (binaryCache.usable cfg.binaryCaches.ksSystems) cfg.binaryCaches.ksSystems.url
         ++ map (cache: cache.url) enabledExtraBinaryCaches

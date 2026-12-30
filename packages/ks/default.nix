@@ -22,8 +22,15 @@
   sops,
   ssh-to-age,
   yubikey-manager,
+  nftables,
+  systemd,
+  bash,
 }:
 let
+  ceremonyPython = python3.withPackages (ps: [
+    yubikey-manager
+    ps.cryptography
+  ]);
   runtimePath = lib.makeBinPath [
     age-plugin-yubikey
     coreutils
@@ -59,6 +66,29 @@ stdenvNoCC.mkDerivation {
     makeWrapper "${python3}/bin/python3" "$out/bin/ks" \
       --add-flags "$out/lib/ks/ks.py" \
       --prefix PATH : "${runtimePath}"
+    ${lib.optionalString stdenvNoCC.hostPlatform.isLinux ''
+      substitute root-ca-guard.sh "$out/lib/ks/root-ca-guard" \
+        --replace-fail '/bin/bash' '${bash}/bin/bash' \
+        --replace-fail '@nft@' '${nftables}/bin/nft'
+      chmod 0555 "$out/lib/ks/root-ca-guard"
+      substitute root_ca.py "$out/lib/ks/root_ca.py" \
+        --replace-fail '@systemdRun@' '${systemd}/bin/systemd-run' \
+        --replace-fail '@nft@' '${nftables}/bin/nft'
+      makeWrapper "${ceremonyPython}/bin/python3" "$out/lib/ks/init-root-ca" \
+        --unset PYTHONPATH --unset PYTHONHOME \
+        --add-flags "-sP $out/lib/ks/root_ca.py"
+      install -m 0444 sign_intermediate.py "$out/lib/ks/sign_intermediate.py"
+      makeWrapper "${ceremonyPython}/bin/python3" "$out/lib/ks/sign-intermediate" \
+        --unset PYTHONPATH --unset PYTHONHOME \
+        --add-flags "-sP $out/lib/ks/sign_intermediate.py" \
+        --prefix PATH : "${lib.makeBinPath [ openssl ]}"
+      install -m 0444 root_wizard.py "$out/lib/ks/root_wizard.py"
+      install -m 0444 secrets_tui.py "$out/lib/ks/secrets_tui.py"
+      makeWrapper "${ceremonyPython}/bin/python3" "$out/lib/ks/tui" \
+        --unset PYTHONPATH --unset PYTHONHOME \
+        --add-flags "-sP $out/lib/ks/secrets_tui.py"
+      install -m 0444 ${../../docs/os/root-ca.md} "$out/lib/ks/root-ca.md"
+    ''}
     runHook postInstall
   '';
 

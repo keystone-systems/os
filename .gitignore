@@ -93,3 +93,5 @@ assets/tui/
 # Local subagent task plans
 TASKS.md
 TASK.md
+
+/ks-cli-preview/

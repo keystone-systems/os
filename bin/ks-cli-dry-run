@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+out="$PWD/ks-cli-preview"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+ks=$(nix build .#ks --no-write-lock-file --no-link --print-out-paths)
+"$ks/bin/ks" secrets init-root-ca --help >/dev/null
+python=$(nix build --impure --no-link --print-out-paths --expr '
+  let pkgs = (builtins.getFlake (toString ./.)).inputs.nixpkgs.legacyPackages.${builtins.currentSystem};
+  in pkgs.python3.withPackages (ps: [ pkgs.yubikey-manager ps.cryptography ])')
+export CHROMIUM_PATH
+CHROMIUM_PATH=${CHROMIUM_PATH:-"$(nix build --inputs-from . nixpkgs#chromium --no-link --print-out-paths)/bin/chromium"}
+export FONTCONFIG_FILE
+FONTCONFIG_FILE=$(nix build --impure --no-link --print-out-paths --expr '
+  let pkgs = (builtins.getFlake (toString ./.)).inputs.nixpkgs.legacyPackages.${builtins.currentSystem};
+  in pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }')
+export PREVIEW_FONT
+PREVIEW_FONT="$(nix build --inputs-from . nixpkgs#dejavu_fonts --no-link --print-out-paths)/share/fonts/truetype/DejaVuSansMono.ttf"
+cp -r tests/cli-preview/. "$tmp/"
+mkdir -p "$out"
+script -qec "$python/bin/python3 -IB tests/cli-preview/capture.py $ks/lib/ks" /dev/null >"$tmp/frames"
+git rev-parse HEAD >"$out/revision.txt"
+cliff=$(nix build --inputs-from . nixpkgs#git-cliff --no-link --print-out-paths)
+base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^ 2>/dev/null || true)
+"$cliff/bin/git-cliff" --config packages/ks/cliff.toml --include-path 'packages/ks/**' \
+  --include-path 'bin/ks-cli-dry-run' --include-path 'tests/cli-preview/**' \
+  --output "$out/CHANGELOG.md" "${base:+$base..}HEAD"
+cd "$tmp"
+npm ci --ignore-scripts --no-audit --no-fund
+node render.cjs frames "$out"

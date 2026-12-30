@@ -855,7 +855,7 @@ def format_usage(integration: Any) -> str:
     lines = [
         "Usage: ks secrets [command] [options]",
         "",
-        "Default (no command): runs `status`.",
+        "Default: interactive Linux dashboard when installed, otherwise `status`.",
         "",
         "Built-in commands:",
         "  status                     show local TPM2/Secure Boot state, YubiKeys, and OpenBao seal status",
@@ -864,6 +864,9 @@ def format_usage(integration: Any) -> str:
         "  rekey                      sync, then re-encrypt every file under secrets/",
         "  enroll-tpm [OPTIONS]       show or apply (--apply) LUKS2 TPM2 / FIDO2 enrollment",
         "  seal-share [--apply]       seal an OpenBao Shamir share into systemd-creds",
+        "  tui [--once]               interactive default: hardware status and guided root enrollment",
+        "  init-root-ca [OPTIONS]     enroll two independent YubiKey roots with temporary network isolation",
+        "  sign-intermediate [OPTS]   sign an OpenBao intermediate CSR with an enrolled YubiKey root",
         "  ssh-cert [OPTIONS]         sign and load a short-lived OpenBao SSH certificate",
     ]
     extra = integration.subcommands() if hasattr(integration, "subcommands") else {}
@@ -883,6 +886,19 @@ def _try_resolve_flake(resolve_flake: Callable[[], Path]) -> Path | None:
 
 
 def cmd_secrets(args: Sequence[str], resolve_flake: Callable[[], Path]) -> int:
+    if (not args and sys.stdin.isatty() and sys.stdout.isatty()
+            and (Path(__file__).resolve().parents[1] / "tui").is_file()):
+        args = ["tui"]
+    if args and args[0] in ("init-root-ca", "sign-intermediate", "tui"):
+        # Never load consumer code or resolve a flake during the ceremony.
+        helper = Path(__file__).resolve().parents[1] / args[0]
+        if not helper.is_file():
+            die(f"{args[0]} requires the installed Linux ks package")
+        options = list(args[1:])
+        if args[0] == "tui" and "--fleet" in options:
+            options.extend(["--fleet-root", str(resolve_flake().resolve())])
+        os.execv(str(helper), [str(helper), *options])
+
     flake = _try_resolve_flake(resolve_flake)
     integration = load_integration(flake)
     openbao_url = resolve_openbao_url(integration)

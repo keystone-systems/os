@@ -472,6 +472,12 @@ in
       keystone.hardwareKeyFindings = findings;
       keystone.hardwareKeyProjection = projection;
 
+      # Bind the offline enrollment prompt to the configured devices without
+      # evaluating a consumer flake or copying age identities into the helper.
+      environment.etc."keystone/root-ca-devices.json" = mkIf (enabledNames != [ ]) {
+        text = builtins.toJSON (mapAttrs (_: serial: builtins.hashString "sha256" serial) enabled);
+      };
+
       assertions = [
         {
           assertion = builtins.length (unique (lib.attrValues enabled)) == builtins.length enabledNames;
