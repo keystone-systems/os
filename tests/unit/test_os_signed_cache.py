@@ -312,6 +312,109 @@ class OsSignedCacheTests(unittest.TestCase):
             )
             self.assertEqual(out, FAKE_TOPLEVEL)
 
+    def _plan_runner(self):
+        cfg = update.parse_args(
+            ["--signed-plan", "ocean"], explicit_flake=str(self.repo),
+            env={}, stdin_isatty=False, system_name="Linux", geteuid=lambda: 1000,
+        )
+        runner = update.UpdateRunner(cfg, local_host="controller")
+        self.addCleanup(runner.cleanup)
+        runner.hosts = ["ocean"]
+        runner.modes["ocean"] = "switch"
+        runner.plans["ocean"] = update.HostPlan(os_needed=True, os_reason="changed")
+        runner.revision = self.rev
+        return runner
+
+    def test_signed_plan_reuses_verified_path_for_remote_substitution(self):
+        self._write_cfg()
+        self._publish(cert=self.leaf_cert)
+        runner = self._plan_runner()
+        resolve = signed_cache.resolve_os_closure
+        real_run = subprocess.run
+        imports = []
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd[:2] == ["nix", "copy"]:
+                imports.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0)
+            return real_run(cmd, *args, **kwargs)
+
+        def exercise(ctx):
+            expected = ctx.evaluate_closures(["ocean"])["ocean"]
+            self.assertEqual(expected, FAKE_TOPLEVEL)
+            nix.assert_not_called()
+            built = ctx.build_changed_fleet(["ocean"])
+            path = built.get("ocean") or ctx.build_host("ocean")
+            self.assertEqual(path, expected)
+            ctx.copy_closure("ocean", path, False)
+            return 0
+
+        with (
+            patch.object(update.operator_plan, "operator_update", side_effect=exercise),
+            patch.object(runner, "_ssh_setup", return_value=("operator@ocean", [])),
+            patch.object(runner, "_pin_remote_gcroot"),
+            patch.object(runner, "_run_nix_checked") as nix,
+            patch.object(signed_cache.subprocess, "run", side_effect=fake_run),
+            patch.object(signed_cache, "resolve_os_closure",
+                         side_effect=lambda **kw: resolve(config_path=self.cfg_path, **kw)) as lookup,
+        ):
+            self.assertEqual(runner._run_signed_plan(), 0)
+        lookup.assert_called_once_with(repo_root=self.repo, host="ocean")
+        self.assertEqual(len(imports), 1)
+        nix.assert_called_once()
+        cmd = nix.call_args.args[0]
+        self.assertIn("--substitute-on-destination", cmd)
+        self.assertNotIn("--no-check-sigs", cmd)
+        self.assertEqual(cmd[-2:], ["ssh-ng://operator@ocean", FAKE_TOPLEVEL])
+
+    def test_mixed_fleet_keeps_evaluated_miss_and_verified_hit(self):
+        runner = self._plan_runner()
+        hosts = ["ocean", "laptop"]
+        drv = "/nix/store/laptop.drv"
+        out = "/nix/store/laptop"
+        results = json.dumps([{"drvPath": drv, "outputs": {"out": out}}])
+        with (
+            patch.object(signed_cache, "resolve_os_closure", side_effect=[FAKE_TOPLEVEL, None]),
+            patch.object(runner, "_run_nix_checked", side_effect=[drv, "", results]) as nix,
+            patch.object(subprocess, "check_output", return_value=out),
+        ):
+            expected = runner._evaluate_changed_fleet(hosts)
+            self.assertEqual(expected, {"ocean": FAKE_TOPLEVEL, "laptop": out})
+            self.assertEqual(runner._build_changed_fleet(hosts), expected)
+        self.assertIn(drv + "^out", nix.call_args.args[0])
+        self.assertNotIn(FAKE_TOPLEVEL, nix.call_args.args[0])
+
+    def test_offline_and_local_copies_do_not_request_remote_substitution(self):
+        runner = self._plan_runner()
+
+        def exercise(ctx):
+            for offline in (True, False):
+                ctx.copy_closure("ocean", FAKE_TOPLEVEL, offline)
+                cmd = nix.call_args.args[0]
+                self.assertEqual("--offline" in cmd, offline)
+                self.assertNotIn("--substitute-on-destination", cmd)
+            return 0
+
+        with (
+            patch.object(update.operator_plan, "operator_update", side_effect=exercise),
+            patch.object(runner, "_ssh_setup", return_value=("operator@ocean", [])),
+            patch.object(runner, "_pin_remote_gcroot"),
+            patch.object(runner, "_run_nix_checked") as nix,
+        ):
+            self.assertEqual(runner._run_signed_plan(), 0)
+
+    def test_signed_plan_rejects_invalid_manifest_before_evaluation(self):
+        runner = self._plan_runner()
+        with (
+            patch.object(signed_cache, "resolve_os_closure",
+                         side_effect=signed_cache.SignedCacheVerificationError("invalid signature")),
+            patch.object(runner, "_run_nix_checked") as nix,
+            self.assertRaises(SystemExit),
+        ):
+            runner._evaluate_changed_fleet(["ocean"])
+        nix.assert_not_called()
+        self.assertEqual(runner.closures, {})
+
 
 if __name__ == "__main__":
     unittest.main()

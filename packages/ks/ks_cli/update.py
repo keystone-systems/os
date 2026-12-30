@@ -799,6 +799,8 @@ class UpdateRunner:
         self.plans: dict[str, HostPlan] = {}
         self.current_systems: dict[str, str] = {}
         self.closures: dict[str, str] = {}
+        # Only authenticated channel hits for this invocation, never local build outputs.
+        self._signed_os_closures: dict[str, str] = {}
         self.revision = ""
         self.fleet_name = ""
 
@@ -1315,8 +1317,13 @@ class UpdateRunner:
         cfg = self.cfg
         if cfg.dev_mode or cfg.offline or cfg.local_build or cfg.store_path or cfg.extra_args:
             return None
+        if host in self._signed_os_closures:
+            return self._signed_os_closures[host]
         try:
-            return signed_cache.resolve_os_closure(repo_root=self.repo_root, host=host)
+            path = signed_cache.resolve_os_closure(repo_root=self.repo_root, host=host)
+            if path is not None:
+                self._signed_os_closures[host] = path
+            return path
         except signed_cache.SignedCacheVerificationError as exc:
             print(f"ks: {host}: signed OS cache verification failed (fail closed): {exc}", file=sys.stderr, flush=True)
             sys.exit(1)
@@ -1476,6 +1483,11 @@ class UpdateRunner:
             self._evaluated_drvs: dict[str, str] = {}
         outputs: dict[str, str] = {}
         for h in changed_os:
+            cached = self._try_signed_os_cache(h)
+            if cached is not None:
+                outputs[h] = cached
+                self.closures[h] = cached
+                continue
             drv = self._evaluated_drvs.get(h)
             if not drv:
                 print(f"{h}: evaluating OS closure...", file=sys.stderr, flush=True)
@@ -1516,7 +1528,8 @@ class UpdateRunner:
         built: dict[str, str] = {}
         pending: list[str] = []
         for h in changed_os:
-            cached = self._try_signed_os_cache(h)
+            # Keep a previously evaluated miss bound to its approved derivation.
+            cached = None if h in evaluated_drvs else self._try_signed_os_cache(h)
             if cached is not None:
                 built[h] = cached
                 self.closures[h] = cached
@@ -1865,10 +1878,16 @@ class UpdateRunner:
 
         def _copy_closure(host: str, path: str, offline: bool) -> None:
             target, ssh_opts = self._ssh_setup(host)
-            copy_opts = ["--offline", "--option", "substitute", "false"] if offline else []
+            if not offline and self._signed_os_closures.get(host) == path:
+                copy_opts = ["--substitute-on-destination", "--option", "require-sigs", "true"]
+            else:
+                # Local builds rely on the operator plan and may be unsigned.
+                copy_opts = ["--no-check-sigs"]
+                if offline:
+                    copy_opts.extend(["--offline", "--option", "substitute", "false"])
             env = {**os.environ, "NIX_SSHOPTS": shlex.join(ssh_opts)}
             self._run_nix_checked(
-                ["nix", "copy", *copy_opts, "--no-check-sigs", "--to", f"ssh-ng://{target}", path],
+                ["nix", "copy", *copy_opts, "--to", f"ssh-ng://{target}", path],
                 env=env,
             )
             self._pin_remote_gcroot(host, target, ssh_opts, path)

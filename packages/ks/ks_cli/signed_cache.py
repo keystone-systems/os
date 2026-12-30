@@ -377,7 +377,8 @@ def _http_get_bounded(url: str) -> tuple[int, bytes]:
                 )
             return resp.status, data
     except urllib.error.HTTPError as exc:
-        return exc.code, b""
+        with exc:
+            return exc.code, b""
     except (urllib.error.URLError, TimeoutError, OSError):
         return 0, b""
 
