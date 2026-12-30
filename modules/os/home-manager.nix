@@ -22,9 +22,52 @@ with lib;
 let
   osCfg = config.keystone.os;
   hmCfg = osCfg.homeManager;
+  signedCacheCfg = hmCfg.signedCache;
   usersCfg = osCfg.users;
   keysCfg = config.keystone.keys or { };
   system = pkgs.stdenv.hostPlatform.system;
+  binaryCache = import ../../lib/binary-caches.nix { inherit lib; };
+
+  enabledExtraBinaryCaches = attrValues (
+    filterAttrs (_: binaryCache.usable) osCfg.binaryCaches.extra
+  );
+  derivedSubstituter =
+    if enabledExtraBinaryCaches != [ ] then
+      (head enabledExtraBinaryCaches).url
+    else if binaryCache.usable osCfg.binaryCaches.ksSystems then
+      osCfg.binaryCaches.ksSystems.url
+    else
+      null;
+  effectiveSubstituter =
+    if signedCacheCfg.substituter != null then signedCacheCfg.substituter else derivedSubstituter;
+  hasRootCaFile = signedCacheCfg.rootCaFile != null;
+  hasRootCaPem = signedCacheCfg.rootCaPem != null && signedCacheCfg.rootCaPem != "";
+  hasRootCa = hasRootCaFile || hasRootCaPem;
+  hasPublicKeys = signedCacheCfg.publicKeys != [ ];
+
+  isImmutablePath = v: isPath v || isDerivation v;
+  channelUrlValid =
+    signedCacheCfg.channelUrl != null
+    && binaryCache.credentialFreeHttpsUrl signedCacheCfg.channelUrl
+    && !(hasInfix "?" signedCacheCfg.channelUrl)
+    && !(hasInfix "#" signedCacheCfg.channelUrl);
+
+  rootCaStoreFile =
+    if !signedCacheCfg.enable then
+      null
+    else if hasRootCaFile && isImmutablePath signedCacheCfg.rootCaFile then
+      signedCacheCfg.rootCaFile
+    else if !hasRootCaFile && hasRootCaPem then
+      pkgs.writeText "ks-home-root-ca.pem" signedCacheCfg.rootCaPem
+    else
+      null;
+
+  pubkeyStoreFiles = optionals signedCacheCfg.enable (
+    imap0 (
+      idx: key:
+      if isImmutablePath key then key else pkgs.writeText "ks-home-pubkey-${toString idx}.pem" key
+    ) signedCacheCfg.publicKeys
+  );
 
   hasDesktop = (options.keystone ? desktop) && (config.keystone.desktop.enable or false);
   desktopEnvironment =
@@ -207,27 +250,67 @@ let
     offline = hmCfg.airgap.enable;
     stateVersion = config.system.stateVersion;
     backupFileExtension = "hm-backup";
-    inherit desktopEnvironment updateChannel;
+    inherit system desktopEnvironment updateChannel;
     evalProduct =
       if evalProductNix != null then
         builtins.unsafeDiscardStringContext (toString evalProductNix)
       else
         "";
+    signedCache = {
+      enable = signedCacheCfg.enable;
+      channelUrl =
+        if signedCacheCfg.enable && signedCacheCfg.channelUrl != null then
+          removeSuffix "/" signedCacheCfg.channelUrl
+        else
+          null;
+      substituter = if signedCacheCfg.enable then effectiveSubstituter else null;
+      hasRootCa = signedCacheCfg.enable && hasRootCa;
+      publicKeyCount = if signedCacheCfg.enable then length signedCacheCfg.publicKeys else 0;
+      allowedLeafSubjects = signedCacheCfg.allowedLeafSubjects;
+      allowedLeafSanUris = signedCacheCfg.allowedLeafSanUris;
+      maxAgeSeconds = signedCacheCfg.maxAgeSeconds;
+    };
   };
 
   usersJsonFile = pkgs.writeText "ks-home-users.json" (builtins.toJSON usersManifest);
   defaultsJsonFile = pkgs.writeText "ks-home-defaults.json" (builtins.toJSON defaultsManifest);
 
+  signedCacheEtc =
+    optionalAttrs (rootCaStoreFile != null) {
+      "keystone/home/trust/root-ca.pem".source = rootCaStoreFile;
+    }
+    // listToAttrs (
+      imap0 (
+        idx: storeFile:
+        nameValuePair "keystone/home/trust/pubkeys/key-${toString idx}.pem" { source = storeFile; }
+      ) pubkeyStoreFiles
+    );
+
+  signedCacheTriggerFiles = optional (rootCaStoreFile != null) rootCaStoreFile ++ pubkeyStoreFiles;
+
+  ksHomeVerifyManifest = pkgs.writeShellApplication {
+    name = "ks-home-verify-manifest";
+    runtimeInputs = [
+      pkgs.openssl
+      pkgs.python3
+    ];
+    text = ''
+      exec python3 ${./scripts/ks-home-verify-manifest.py} "$@"
+    '';
+  };
+
   ksHomeApply = pkgs.writeShellApplication {
     name = "ks-home-apply";
     runtimeInputs = [
       pkgs.coreutils
+      pkgs.curl
       pkgs.glibc
       pkgs.gitMinimal
       pkgs.openssh
       pkgs.jq
       pkgs.nettools
       pkgs.util-linux
+      ksHomeVerifyManifest
       config.nix.package
     ];
     text = builtins.readFile ./scripts/ks-home-apply.sh;
@@ -366,6 +449,101 @@ in
       };
     };
 
+    signedCache = {
+      enable = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Enable cache-first, zero-eval Home Manager resolution for non-builtin
+          flake profiles by fetching signed channel manifests and verifying them
+          offline against pinned fleet trust anchors (OpenBao Root CA or
+          OpenBao Transit Cosign public keys). Disabled by default to preserve
+          offline/airgap appliance behavior.
+        '';
+      };
+
+      channelUrl = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "https://cache.example.com/home-channels";
+        description = ''
+          Credential-free HTTPS base URL for signed Home Manager channel
+          manifests (`<channelUrl>/<system>/<attr>/<rev>/manifest.json`).
+        '';
+      };
+
+      substituter = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "https://cache.example.com/nix-cache";
+        description = ''
+          Credential-free HTTPS Nix binary cache URL used for
+          `nix copy --option require-sigs true --from <substituter>`.
+          Defaults to the host's first usable configured binary cache when null.
+        '';
+      };
+
+      rootCaFile = mkOption {
+        type = types.nullOr types.path;
+        default = null;
+        description = ''
+          Path to a pinned PEM-encoded Root CA certificate (e.g. a dual-YubiKey
+          OpenBao Root CA) for offline X.509 certificate chain verification.
+          Mutually exclusive with `rootCaPem`.
+        '';
+      };
+
+      rootCaPem = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = ''
+          Inline PEM-encoded Root CA certificate for offline X.509 certificate
+          chain verification. Mutually exclusive with `rootCaFile`.
+        '';
+      };
+
+      allowedLeafSubjects = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "CN=home-channel-signer.example.com" ];
+        description = ''
+          Optional list of allowed X.509 leaf certificate subject patterns
+          (exact RFC2253 subject, `CN=<value>`, or bare CN). When non-empty,
+          leaf certificates outside this list are rejected.
+        '';
+      };
+
+      allowedLeafSanUris = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "https://git.example.com/org/dotfiles" ];
+        description = ''
+          Optional list of allowed X.509 leaf certificate SAN URIs. When
+          non-empty, leaf certificates without a matching URI SAN are rejected.
+        '';
+      };
+
+      publicKeys = mkOption {
+        type = types.listOf (types.either types.path types.str);
+        default = [ ];
+        description = ''
+          Pinned PEM-encoded ECDSA P-256 (or Ed25519) public keys (file paths
+          or inline PEM strings), e.g. exported from OpenBao Transit KMS, for
+          offline verification of `cosign sign-blob --tlog-upload=false`
+          manifest signatures.
+        '';
+      };
+
+      maxAgeSeconds = mkOption {
+        type = types.ints.unsigned;
+        default = 0;
+        description = ''
+          Maximum allowed manifest age in seconds based on its RFC 3339
+          `timestamp`. Set to `0` (default) to disable staleness enforcement.
+        '';
+      };
+    };
+
     _productInputs = mkOption {
       type = types.attrsOf types.raw;
       default = { };
@@ -374,160 +552,208 @@ in
     };
   };
 
-  config = mkIf (osCfg.enable && hmCfg.enable && hmCfg.mode == "out-of-band") {
-    environment.systemPackages = [ ksHomeApply ];
+  config = mkMerge [
+    (mkIf (osCfg.enable && signedCacheCfg.enable) {
+      assertions = [
+        {
+          assertion = hmCfg.enable && hmCfg.mode == "out-of-band";
+          message = "keystone.os.homeManager.signedCache requires keystone.os.homeManager.enable = true and mode = \"out-of-band\"";
+        }
+        {
+          assertion = channelUrlValid;
+          message = "keystone.os.homeManager.signedCache.channelUrl must be a valid credential-free HTTPS URL without query strings or fragments when signedCache is enabled";
+        }
+        {
+          assertion = !(hasRootCaFile && hasRootCaPem);
+          message = "keystone.os.homeManager.signedCache.rootCaFile and rootCaPem are mutually exclusive; set only one";
+        }
+        {
+          assertion = !hasRootCaFile || isImmutablePath signedCacheCfg.rootCaFile;
+          message = "keystone.os.homeManager.signedCache.rootCaFile must be a Nix path or store derivation, not a mutable string path";
+        }
+        {
+          assertion = !hasRootCaPem || hasInfix "-----BEGIN CERTIFICATE-----" signedCacheCfg.rootCaPem;
+          message = "keystone.os.homeManager.signedCache.rootCaPem must contain a PEM-encoded certificate (-----BEGIN CERTIFICATE-----)";
+        }
+        {
+          assertion = hasRootCa || hasPublicKeys;
+          message = "keystone.os.homeManager.signedCache requires at least one trust anchor (rootCaFile, rootCaPem, or non-empty publicKeys) when enabled";
+        }
+        {
+          assertion =
+            (signedCacheCfg.allowedLeafSubjects == [ ] && signedCacheCfg.allowedLeafSanUris == [ ])
+            || hasRootCa;
+          message = "keystone.os.homeManager.signedCache.allowedLeafSubjects and allowedLeafSanUris require rootCaFile or rootCaPem";
+        }
+        {
+          assertion = effectiveSubstituter != null && binaryCache.credentialFreeHttpsUrl effectiveSubstituter;
+          message = "keystone.os.homeManager.signedCache requires a valid credential-free HTTPS substituter (either signedCache.substituter or a usable host binary cache)";
+        }
+        {
+          assertion = all (
+            key: isImmutablePath key || (isString key && hasInfix "-----BEGIN PUBLIC KEY-----" key)
+          ) signedCacheCfg.publicKeys;
+          message = "keystone.os.homeManager.signedCache.publicKeys entries must be Nix paths, store derivations, or PEM public key strings (-----BEGIN PUBLIC KEY-----)";
+        }
+      ];
+    })
+    (mkIf (osCfg.enable && hmCfg.enable && hmCfg.mode == "out-of-band") {
+      environment.systemPackages = [ ksHomeApply ];
 
-    environment.etc = {
-      "keystone/home/users.json".text = builtins.toJSON usersManifest;
-      "keystone/home/defaults.json".text = builtins.toJSON defaultsManifest;
-    }
-    // optionalAttrs (evalProductNix != null) {
-      "keystone/home/eval-product.nix".source = evalProductNix;
-    };
+      environment.etc = {
+        "keystone/home/users.json".text = builtins.toJSON usersManifest;
+        "keystone/home/defaults.json".text = builtins.toJSON defaultsManifest;
+      }
+      // optionalAttrs (evalProductNix != null) {
+        "keystone/home/eval-product.nix".source = evalProductNix;
+      }
+      // signedCacheEtc;
 
-    # Pin upstream product flakes and core inputs in the host's local Nix
-    # flake registry so offline `ks-desktop` / `ks-terminal` evaluation and
-    # ad-hoc CLI invocations resolve without network access.
-    nix.registry = mkIf hasProductInputs {
-      ks-terminal = {
-        exact = true;
-        to = {
-          type = "path";
-          path = productInputs.terminal.outPath;
+      # Pin upstream product flakes and core inputs in the host's local Nix
+      # flake registry so offline `ks-desktop` / `ks-terminal` evaluation and
+      # ad-hoc CLI invocations resolve without network access.
+      nix.registry = mkIf hasProductInputs {
+        ks-terminal = {
+          exact = true;
+          to = {
+            type = "path";
+            path = productInputs.terminal.outPath;
+          };
+        };
+        ks-desktop = {
+          exact = true;
+          to = {
+            type = "path";
+            path = productInputs.desktop.outPath;
+          };
+        };
+        home-manager = mkDefault {
+          exact = true;
+          to = {
+            type = "path";
+            path = productInputs.home-manager.outPath;
+          };
+        };
+        nixpkgs = mkDefault {
+          exact = true;
+          to = {
+            type = "path";
+            path = productInputs.nixpkgs.outPath;
+          };
         };
       };
-      ks-desktop = {
-        exact = true;
-        to = {
-          type = "path";
-          path = productInputs.desktop.outPath;
-        };
-      };
-      home-manager = mkDefault {
-        exact = true;
-        to = {
-          type = "path";
-          path = productInputs.home-manager.outPath;
-        };
-      };
-      nixpkgs = mkDefault {
-        exact = true;
-        to = {
-          type = "path";
-          path = productInputs.nixpkgs.outPath;
-        };
-      };
-    };
 
-    # Template unit for reconciling any declared or imperative user out-of-band.
-    # RemainAfterExit is intentionally false so repeated on-demand starts and
-    # switch-time triggers always re-run ks-home-apply. Bounded restart handles
-    # transient early-boot failures without blocking boot or polling indefinitely.
-    systemd.services."ks-home-apply@" = {
-      description = "Reconcile out-of-band Home Manager environment for %i";
-      after = [
-        "create-user-homes.service"
-        "nix-daemon.socket"
-      ];
-      wants = [
-        "nix-daemon.socket"
-      ];
-      unitConfig = {
-        StartLimitBurst = 5;
-        StartLimitIntervalSec = 300;
-      };
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = false;
-        Restart = "on-failure";
-        RestartSec = "15s";
-        User = "%i";
-        ExecStart = "${ksHomeApply}/bin/ks-home-apply %i";
-      };
-    };
-
-    # Non-blocking dispatcher for declared users on boot and on `nixos-rebuild switch`.
-    # Uses `systemctl restart --no-block` so `multi-user.target` never waits on a
-    # slow or unreachable online flake build, and `restartTriggers` so changes to
-    # users.json, defaults.json, or eval-product.nix automatically reconcile
-    # existing users on system switch.
-    systemd.services.ks-home-reconcile = mkIf (reconciledUsers != { }) {
-      description = "Trigger non-blocking out-of-band Home Manager reconciliation";
-      wantedBy = [ "multi-user.target" ];
-      after = [
-        "create-user-homes.service"
-        "nix-daemon.socket"
-      ];
-      wants = [ "nix-daemon.socket" ];
-      restartTriggers = [
-        usersJsonFile
-        defaultsJsonFile
-      ]
-      ++ optional (evalProductNix != null) evalProductNix;
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-      };
-      script = concatMapStringsSep "\n" (
-        username: "${pkgs.systemd}/bin/systemctl restart --no-block ks-home-apply@${username}.service"
-      ) (attrNames reconciledUsers);
-    };
-
-    # Event-driven + bounded periodic recovery without blocking boot/login:
-    # - Only retries users whose `ks-home-apply@<user>.service` failed or has not
-    #   yet succeeded (healthy users with Result=success and in-flight runs are
-    #   skipped). Resets any start-limit/failed state before starting with
-    #   `--no-block` so homes that failed while offline reconcile cleanly once
-    #   connectivity returns.
-    # - On NetworkManager hosts, a dispatcher hook fires immediately on `up` /
-    #   `connectivity-change` events.
-    # - A low-frequency timer (`ks-home-reconcile-retry.timer`) covers non-NM
-    #   hosts (systemd-networkd / scripted networking) and exhausted retry windows.
-    systemd.services.ks-home-reconcile-retry = mkIf (!hmCfg.airgap.enable && reconciledUsers != { }) {
-      description = "Retry out-of-band Home Manager reconciliation for failed/pending users";
-      after = [
-        "create-user-homes.service"
-        "nix-daemon.socket"
-      ];
-      wants = [ "nix-daemon.socket" ];
-      serviceConfig = {
-        Type = "oneshot";
-      };
-      script = concatMapStringsSep "\n" (username: ''
-        state="$(${pkgs.systemd}/bin/systemctl show -p ActiveState --value ks-home-apply@${username}.service)"
-        result="$(${pkgs.systemd}/bin/systemctl show -p Result --value ks-home-apply@${username}.service)"
-        if [ "$state" = "failed" ] || { [ "$state" = "inactive" ] && [ "$result" != "success" ]; }; then
-          ${pkgs.systemd}/bin/systemctl reset-failed ks-home-apply@${username}.service 2>/dev/null || true
-          ${pkgs.systemd}/bin/systemctl start --no-block ks-home-apply@${username}.service
-        fi
-      '') (attrNames reconciledUsers);
-    };
-
-    systemd.timers.ks-home-reconcile-retry = mkIf (!hmCfg.airgap.enable && reconciledUsers != { }) {
-      description = "Periodic recovery for out-of-band Home Manager reconciliation";
-      wantedBy = [ "timers.target" ];
-      timerConfig = {
-        OnBootSec = "5min";
-        OnUnitInactiveSec = "15min";
-        RandomizedDelaySec = "2min";
-      };
-    };
-
-    networking.networkmanager.dispatcherScripts =
-      mkIf (!hmCfg.airgap.enable && reconciledUsers != { } && config.networking.networkmanager.enable)
-        [
-          {
-            source = pkgs.writeShellScript "ks-home-reconcile-nm-dispatcher" ''
-              case "''${2:-}" in
-                up|connectivity-change)
-                  ${pkgs.systemd}/bin/systemctl start --no-block ks-home-reconcile-retry.service || true
-                  ;;
-              esac
-            '';
-            type = "basic";
-          }
+      # Template unit for reconciling any declared or imperative user out-of-band.
+      # RemainAfterExit is intentionally false so repeated on-demand starts and
+      # switch-time triggers always re-run ks-home-apply. Bounded restart handles
+      # transient early-boot failures without blocking boot or polling indefinitely.
+      systemd.services."ks-home-apply@" = {
+        description = "Reconcile out-of-band Home Manager environment for %i";
+        after = [
+          "create-user-homes.service"
+          "nix-daemon.socket"
         ];
+        wants = [
+          "nix-daemon.socket"
+        ];
+        unitConfig = {
+          StartLimitBurst = 5;
+          StartLimitIntervalSec = 300;
+        };
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = false;
+          Restart = "on-failure";
+          RestartSec = "15s";
+          User = "%i";
+          ExecStart = "${ksHomeApply}/bin/ks-home-apply %i";
+        };
+      };
 
-    system.extraDependencies = airgapDependencies;
-  };
+      # Non-blocking dispatcher for declared users on boot and on `nixos-rebuild switch`.
+      # Uses `systemctl restart --no-block` so `multi-user.target` never waits on a
+      # slow or unreachable online flake build, and `restartTriggers` so changes to
+      # users.json, defaults.json, or eval-product.nix automatically reconcile
+      # existing users on system switch.
+      systemd.services.ks-home-reconcile = mkIf (reconciledUsers != { }) {
+        description = "Trigger non-blocking out-of-band Home Manager reconciliation";
+        wantedBy = [ "multi-user.target" ];
+        after = [
+          "create-user-homes.service"
+          "nix-daemon.socket"
+        ];
+        wants = [ "nix-daemon.socket" ];
+        restartTriggers = [
+          usersJsonFile
+          defaultsJsonFile
+        ]
+        ++ optional (evalProductNix != null) evalProductNix
+        ++ signedCacheTriggerFiles;
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+        };
+        script = concatMapStringsSep "\n" (
+          username: "${pkgs.systemd}/bin/systemctl restart --no-block ks-home-apply@${username}.service"
+        ) (attrNames reconciledUsers);
+      };
+
+      # Event-driven + bounded periodic recovery without blocking boot/login:
+      # - Only retries users whose `ks-home-apply@<user>.service` failed or has not
+      #   yet succeeded (healthy users with Result=success and in-flight runs are
+      #   skipped). Resets any start-limit/failed state before starting with
+      #   `--no-block` so homes that failed while offline reconcile cleanly once
+      #   connectivity returns.
+      # - On NetworkManager hosts, a dispatcher hook fires immediately on `up` /
+      #   `connectivity-change` events.
+      # - A low-frequency timer (`ks-home-reconcile-retry.timer`) covers non-NM
+      #   hosts (systemd-networkd / scripted networking) and exhausted retry windows.
+      systemd.services.ks-home-reconcile-retry = mkIf (!hmCfg.airgap.enable && reconciledUsers != { }) {
+        description = "Retry out-of-band Home Manager reconciliation for failed/pending users";
+        after = [
+          "create-user-homes.service"
+          "nix-daemon.socket"
+        ];
+        wants = [ "nix-daemon.socket" ];
+        serviceConfig = {
+          Type = "oneshot";
+        };
+        script = concatMapStringsSep "\n" (username: ''
+          state="$(${pkgs.systemd}/bin/systemctl show -p ActiveState --value ks-home-apply@${username}.service)"
+          result="$(${pkgs.systemd}/bin/systemctl show -p Result --value ks-home-apply@${username}.service)"
+          if [ "$state" = "failed" ] || { [ "$state" = "inactive" ] && [ "$result" != "success" ]; }; then
+            ${pkgs.systemd}/bin/systemctl reset-failed ks-home-apply@${username}.service 2>/dev/null || true
+            ${pkgs.systemd}/bin/systemctl start --no-block ks-home-apply@${username}.service
+          fi
+        '') (attrNames reconciledUsers);
+      };
+
+      systemd.timers.ks-home-reconcile-retry = mkIf (!hmCfg.airgap.enable && reconciledUsers != { }) {
+        description = "Periodic recovery for out-of-band Home Manager reconciliation";
+        wantedBy = [ "timers.target" ];
+        timerConfig = {
+          OnBootSec = "5min";
+          OnUnitInactiveSec = "15min";
+          RandomizedDelaySec = "2min";
+        };
+      };
+
+      networking.networkmanager.dispatcherScripts =
+        mkIf (!hmCfg.airgap.enable && reconciledUsers != { } && config.networking.networkmanager.enable)
+          [
+            {
+              source = pkgs.writeShellScript "ks-home-reconcile-nm-dispatcher" ''
+                case "''${2:-}" in
+                  up|connectivity-change)
+                    ${pkgs.systemd}/bin/systemctl start --no-block ks-home-reconcile-retry.service || true
+                    ;;
+                esac
+              '';
+              type = "basic";
+            }
+          ];
+
+      system.extraDependencies = airgapDependencies;
+    })
+  ];
 }

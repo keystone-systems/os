@@ -260,6 +260,13 @@ def cmd_update_client(args: Sequence[str]) -> int:
     parser.add_argument("--build", action="store_true", help="build without activation")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--force", action="store_true")
+    parser.add_argument(
+        "--local-build",
+        "--dev",
+        dest="local_build",
+        action="store_true",
+        help="bypass the signed cache channel and evaluate/build locally",
+    )
     parser.add_argument("--dry-run", action="store_true", help="show the command without running it")
     opts = parser.parse_args(args)
     if os.geteuid() == 0:
@@ -275,6 +282,8 @@ def cmd_update_client(args: Sequence[str]) -> int:
         command.append("--offline")
     if opts.force:
         command.append("--force")
+    if opts.local_build:
+        command.append("--local-build")
     if opts.dry_run:
         print(shlex.join(command))
         return 0

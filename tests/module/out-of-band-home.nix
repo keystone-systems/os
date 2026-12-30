@@ -108,6 +108,203 @@ let
     builtins.fromJSON
       desktopAirgapEval.config.environment.etc."keystone/home/defaults.json".text;
 
+  failedAssertions = cfg: map (a: a.message) (builtins.filter (a: !a.assertion) cfg.assertions);
+
+  # Lightweight module-only evaluator for signedCache assertion matrix.
+  # Avoids instantiating 10 full nixosSystem evaluations in `nix flake check`
+  # (which would bloat evaluator RAM on constrained CI runners) while still
+  # testing the exact `modules/os/home-manager.nix` option/assertion logic.
+  evalSignedCacheOnly =
+    extraCfg:
+    (lib.evalModules {
+      specialArgs = { inherit pkgs; };
+      modules = [
+        {
+          options = {
+            assertions = lib.mkOption {
+              type = lib.types.listOf lib.types.unspecified;
+              default = [ ];
+            };
+            system.stateVersion = lib.mkOption {
+              type = lib.types.str;
+              default = "25.05";
+            };
+            system.extraDependencies = lib.mkOption {
+              type = lib.types.listOf lib.types.unspecified;
+              default = [ ];
+            };
+            nix.package = lib.mkOption {
+              type = lib.types.package;
+              default = pkgs.nix;
+            };
+            nix.registry = lib.mkOption {
+              type = lib.types.attrsOf lib.types.unspecified;
+              default = { };
+            };
+            environment.systemPackages = lib.mkOption {
+              type = lib.types.listOf lib.types.unspecified;
+              default = [ ];
+            };
+            environment.etc = lib.mkOption {
+              type = lib.types.attrsOf lib.types.unspecified;
+              default = { };
+            };
+            systemd.services = lib.mkOption {
+              type = lib.types.attrsOf lib.types.unspecified;
+              default = { };
+            };
+            systemd.timers = lib.mkOption {
+              type = lib.types.attrsOf lib.types.unspecified;
+              default = { };
+            };
+            networking.networkmanager = {
+              enable = lib.mkOption {
+                type = lib.types.bool;
+                default = false;
+              };
+              dispatcherScripts = lib.mkOption {
+                type = lib.types.listOf lib.types.unspecified;
+                default = [ ];
+              };
+            };
+            keystone.os = {
+              enable = lib.mkOption {
+                type = lib.types.bool;
+                default = true;
+              };
+              users = lib.mkOption {
+                type = lib.types.attrsOf lib.types.unspecified;
+                default = { };
+              };
+              binaryCaches = {
+                ksSystems = {
+                  enable = lib.mkOption {
+                    type = lib.types.bool;
+                    default = true;
+                  };
+                  url = lib.mkOption {
+                    type = lib.types.str;
+                    default = "https://ks-systems.cachix.org";
+                  };
+                  publicKey = lib.mkOption {
+                    type = lib.types.str;
+                    default = "ks-systems.cachix.org-1:Abbd38auzcLIfJUtX7kSD6zdGUU4v831Sb2KfajR5Mo=";
+                  };
+                };
+                extra = lib.mkOption {
+                  type = lib.types.attrsOf lib.types.unspecified;
+                  default = { };
+                };
+              };
+            };
+          };
+        }
+        ../../modules/os/home-manager.nix
+        extraCfg
+      ];
+    }).config;
+
+  signedCacheValidEval = evalHost [
+    {
+      keystone.os.binaryCaches.extra.fleet = {
+        enable = true;
+        url = "https://cache.example.com/nix-cache";
+        publicKey = "cache.example.com-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+      };
+      keystone.os.homeManager.signedCache = {
+        enable = true;
+        channelUrl = "https://cache.example.com/home-channels/";
+        rootCaPem = "-----BEGIN CERTIFICATE-----\nTESTROOT\n-----END CERTIFICATE-----\n";
+        publicKeys = [
+          "-----BEGIN PUBLIC KEY-----\nTESTPUBKEY\n-----END PUBLIC KEY-----\n"
+        ];
+        allowedLeafSubjects = [ "CN=home-channel-signer.example.com" ];
+        allowedLeafSanUris = [ "https://git.example.com/org/dotfiles" ];
+        maxAgeSeconds = 3600;
+      };
+    }
+  ];
+  signedCacheValidDefaults =
+    builtins.fromJSON
+      signedCacheValidEval.config.environment.etc."keystone/home/defaults.json".text;
+
+  signedCacheMissingTrustCfg = evalSignedCacheOnly {
+    keystone.os.homeManager.signedCache = {
+      enable = true;
+      channelUrl = "https://cache.example.com/home-channels";
+    };
+  };
+
+  signedCacheBadUrlCfg = evalSignedCacheOnly {
+    keystone.os.homeManager.signedCache = {
+      enable = true;
+      channelUrl = "https://user:pass@cache.example.com/home-channels";
+      rootCaPem = "-----BEGIN CERTIFICATE-----\nTESTROOT\n-----END CERTIFICATE-----\n";
+    };
+  };
+
+  signedCacheMissingSubstituterCfg = evalSignedCacheOnly {
+    keystone.os.binaryCaches.ksSystems.enable = false;
+    keystone.os.homeManager.signedCache = {
+      enable = true;
+      channelUrl = "https://cache.example.com/home-channels";
+      rootCaPem = "-----BEGIN CERTIFICATE-----\nTESTROOT\n-----END CERTIFICATE-----\n";
+    };
+  };
+
+  signedCacheBothRootCaCfg = evalSignedCacheOnly {
+    keystone.os.homeManager.signedCache = {
+      enable = true;
+      channelUrl = "https://cache.example.com/home-channels";
+      rootCaFile = ./out-of-band-home.nix;
+      rootCaPem = "-----BEGIN CERTIFICATE-----\nTESTROOT\n-----END CERTIFICATE-----\n";
+    };
+  };
+
+  signedCacheQueryUrlCfg = evalSignedCacheOnly {
+    keystone.os.homeManager.signedCache = {
+      enable = true;
+      channelUrl = "https://cache.example.com/home-channels?foo=bar";
+      rootCaPem = "-----BEGIN CERTIFICATE-----\nTESTROOT\n-----END CERTIFICATE-----\n";
+    };
+  };
+
+  signedCacheMutableRootCaCfg = evalSignedCacheOnly {
+    keystone.os.homeManager.signedCache = {
+      enable = true;
+      channelUrl = "https://cache.example.com/home-channels";
+      rootCaFile = "/tmp/mutable-root.pem";
+    };
+  };
+
+  signedCacheStringPubkeyPathCfg = evalSignedCacheOnly {
+    keystone.os.homeManager.signedCache = {
+      enable = true;
+      channelUrl = "https://cache.example.com/home-channels";
+      publicKeys = [ "/etc/keys/not-a-pem.pub" ];
+    };
+  };
+
+  signedCacheEmbeddedModeCfg = evalSignedCacheOnly {
+    keystone.os.homeManager = {
+      mode = "embedded";
+      signedCache = {
+        enable = true;
+        channelUrl = "https://cache.example.com/home-channels";
+        rootCaPem = "-----BEGIN CERTIFICATE-----\nTESTROOT\n-----END CERTIFICATE-----\n";
+      };
+    };
+  };
+
+  signedCacheEmptyRootCaWithPubkeyCfg = evalSignedCacheOnly {
+    keystone.os.homeManager.signedCache = {
+      enable = true;
+      channelUrl = "https://cache.example.com/home-channels";
+      rootCaPem = "";
+      publicKeys = [ "-----BEGIN PUBLIC KEY-----\nTESTPUB\n-----END PUBLIC KEY-----\n" ];
+    };
+  };
+
   # Evaluate the generated offline product evaluator for a brand-new arbitrary
   # user ("charlie") who was never declared in keystone.os.users.
   evalProductPath = desktopAirgapEval.config.environment.etc."keystone/home/eval-product.nix".source;
@@ -248,12 +445,62 @@ assert lib.assertMsg
     && builtins.isString charlieDesktop.activationPackage.drvPath
   )
   "offline eval-product.nix must evaluate ks-desktop activationPackage and honor terminalEnable=false";
+assert lib.assertMsg (
+  !headlessDefaults.signedCache.enable
+  && !(headlessEval.config.environment.etc ? "keystone/home/trust/root-ca.pem")
+) "signedCache must default to disabled with no trust anchors materialized";
+assert lib.assertMsg
+  (
+    failedAssertions signedCacheValidEval.config == [ ]
+    && signedCacheValidDefaults.signedCache.enable
+    && signedCacheValidDefaults.signedCache.channelUrl == "https://cache.example.com/home-channels"
+    && signedCacheValidDefaults.signedCache.substituter == "https://cache.example.com/nix-cache"
+    && signedCacheValidDefaults.signedCache.hasRootCa
+    && signedCacheValidDefaults.signedCache.publicKeyCount == 1
+    && signedCacheValidDefaults.signedCache.maxAgeSeconds == 3600
+    && (signedCacheValidEval.config.environment.etc ? "keystone/home/trust/root-ca.pem")
+    && (signedCacheValidEval.config.environment.etc ? "keystone/home/trust/pubkeys/key-0.pem")
+  )
+  "valid signedCache config must pass assertions, derive substituter, and materialize immutable trust anchors";
+assert lib.assertMsg (lib.any (m: lib.hasInfix "at least one trust anchor" m) (
+  failedAssertions signedCacheMissingTrustCfg
+)) "signedCache.enable without trust anchors must fail closed";
+assert lib.assertMsg (lib.any (m: lib.hasInfix "credential-free HTTPS URL" m) (
+  failedAssertions signedCacheBadUrlCfg
+)) "signedCache.enable with credentialed URL must fail closed";
+assert lib.assertMsg (lib.any (m: lib.hasInfix "credential-free HTTPS substituter" m) (
+  failedAssertions signedCacheMissingSubstituterCfg
+)) "signedCache.enable without any usable substituter must fail closed";
+assert lib.assertMsg (lib.any (m: lib.hasInfix "mutually exclusive" m) (
+  failedAssertions signedCacheBothRootCaCfg
+)) "signedCache.rootCaFile and rootCaPem must be mutually exclusive";
+assert lib.assertMsg (lib.any (m: lib.hasInfix "without query strings or fragments" m) (
+  failedAssertions signedCacheQueryUrlCfg
+)) "signedCache.channelUrl with query string must fail closed";
+assert lib.assertMsg (lib.any (m: lib.hasInfix "not a mutable string path" m) (
+  failedAssertions signedCacheMutableRootCaCfg
+)) "signedCache.rootCaFile as a mutable string path must fail closed";
+assert lib.assertMsg (lib.any (m: lib.hasInfix "-----BEGIN PUBLIC KEY-----" m) (
+  failedAssertions signedCacheStringPubkeyPathCfg
+)) "signedCache.publicKeys string without PEM header must fail closed";
+assert lib.assertMsg (lib.any (m: lib.hasInfix "mode = \"out-of-band\"" m) (
+  failedAssertions signedCacheEmbeddedModeCfg
+)) "signedCache.enable in embedded mode must fail closed";
+assert lib.assertMsg (
+  failedAssertions signedCacheEmptyRootCaWithPubkeyCfg == [ ]
+  && !(signedCacheEmptyRootCaWithPubkeyCfg.environment.etc ? "keystone/home/trust/root-ca.pem")
+  && (signedCacheEmptyRootCaWithPubkeyCfg.environment.etc ? "keystone/home/trust/pubkeys/key-0.pem")
+) "empty rootCaPem with valid publicKeys must not materialize an empty root-ca.pem";
 pkgs.runCommand "out-of-band-home-contract"
   {
     nativeBuildInputs = [
       pkgs.bash
       pkgs.coreutils
+      pkgs.curl
+      pkgs.git
       pkgs.jq
+      pkgs.openssl
+      pkgs.python3
       pkgs.util-linux
     ];
   }
@@ -431,6 +678,16 @@ pkgs.runCommand "out-of-band-home-contract"
     test -f "$WORK/lock-released"
     wait "$HOLDER_PID"
     grep -q 'alice-after-lock@example.com' "$HOME_ALICE/.local/state/keystone/home-applied.json"
+
+    # 7. Signed home cache channel end-to-end OpenSSL crypto, fail-closed,
+    #    cache-miss fallback, dirty-repo fallback, --local-build/--dev, and
+    #    parallel --build tests.
+    KS_TEST_ACT_V1="${aliceActV1}" \
+    KS_TEST_ACT_V2="${aliceActV2}" \
+    KS_TEST_HOME_DIR="$HOME_ALICE" \
+    KS_HOME_APPLY_SH="${../../modules/os/scripts/ks-home-apply.sh}" \
+    KS_VERIFY_PY="${../../modules/os/scripts/ks-home-verify-manifest.py}" \
+      python3 ${../unit/test_signed_home_cache.py} -v
 
     touch "$out"
   ''

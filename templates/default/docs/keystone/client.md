@@ -22,7 +22,8 @@ ks update --client --build
 ```
 
 A successful build prints an activation package under `/nix/store`. It leaves
-your active profile and last successful activation record alone. If the command
+your active profile and last successful activation record alone, and runs
+without blocking on an active reconciliation lock. If the command
 says management is disabled, check the user settings below before continuing.
 
 To apply that user's declared profile, run `ks update --client` without sudo.
@@ -30,6 +31,12 @@ Look for `ks-home-apply: reconciled`, then open a fresh terminal and check a too
 you expect to have. Restart applications that inherited an old PATH. A client
 update runs Home Manager only. It does not pull Git changes, rebuild NixOS or
 deploy other hosts. **Bare `ks update` targets the fleet.**
+
+When the host enables `keystone.os.homeManager.signedCache`, clean flake
+revisions with a verified signed channel manifest are substituted directly from
+the binary cache (`require-sigs = true`) and activated with zero local Nix
+evaluation. Pass `--local-build` (or `--dev`) to bypass the signed cache
+channel and evaluate/build locally.
 
 ## Choose the source
 

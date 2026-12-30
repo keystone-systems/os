@@ -81,6 +81,9 @@ class KsCliCoreTests(unittest.TestCase):
             run.assert_called_with(
                 ["ks-home-apply", "--flake", f"ks-{product}", "--build", "--offline"], check=False
             )
+        for flag in ("--local-build", "--dev"):
+            ks_main.main(["update", "--client", flag])
+            run.assert_called_with(["ks-home-apply", "--local-build"], check=False)
         run.reset_mock()
         self.assertEqual(ks_main.main(["update", "client", "--dry-run"]), 0)
         run.assert_not_called()
