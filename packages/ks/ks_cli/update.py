@@ -23,12 +23,16 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Callable, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, TextIO
 
@@ -783,6 +787,50 @@ def _coerce_host_plan(raw: Any) -> HostPlan:
     raise TypeError(f"ks: invalid host plan object from integration: {type(raw)!r}")
 
 
+def _timings_path(state_dir: str | None) -> Path | None:
+    override = os.environ.get("KS_TIMINGS_JSONL")
+    if override is not None:
+        cleaned = override.strip()
+        return Path(cleaned) if cleaned else None
+    if state_dir:
+        return Path(state_dir) / "timings.jsonl"
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg_state) if (xdg_state and Path(xdg_state).is_absolute()) else (Path.home() / ".local/state")
+    return base / "ks/timings.jsonl"
+
+
+def _append_timing_receipt(
+    record: Mapping[str, Any],
+    state_dir: str | None = None,
+    *,
+    path: Path | None = None,
+) -> None:
+    """Best-effort append of a compact JSONL timing receipt (never breaks `ks update`)."""
+    target = path if path is not None else _timings_path(state_dir)
+    if target is None:
+        return
+    try:
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        line = (json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_APPEND
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        fd = os.open(str(target), flags, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+                return
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 class UpdateRunner:
     """Stateful execution engine for a single `ks update` invocation."""
 
@@ -823,6 +871,47 @@ class UpdateRunner:
         self._temp_dirs: list[Path] = []
         self._remote_gcroots: list[tuple[str, str]] = []
         self._nix_args: list[str] = []
+        self._phase_s: dict[str, float] = {
+            "planMs": 0.0,
+            "ciWaitMs": 0.0,
+            "buildMs": 0.0,
+            "activateMs": 0.0,
+        }
+        self._active_phase: list[list[Any]] = []
+        self._cache_misses: set[str] = set()
+
+    @contextmanager
+    def _time_phase(self, key: str) -> Iterator[None]:
+        """Stack-aware phase timer that pauses outer phases so wall time is never double-counted."""
+        if self._active_phase and self._active_phase[-1][0] == key:
+            yield
+            return
+        now = time.monotonic()
+        if self._active_phase:
+            outer = self._active_phase[-1]
+            self._phase_s[outer[0]] += max(0.0, now - outer[1])
+        frame = [key, now]
+        self._active_phase.append(frame)
+        try:
+            yield
+        finally:
+            end = time.monotonic()
+            self._phase_s[key] += max(0.0, end - frame[1])
+            self._active_phase.pop()
+            if self._active_phase:
+                self._active_phase[-1][1] = end
+
+    def _git_head(self) -> str:
+        try:
+            res = subprocess.run(
+                ["git", "-C", str(self.repo_root), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return res.stdout.strip() if res.returncode == 0 else ""
+        except OSError:
+            return ""
 
     def cleanup(self) -> None:
         self._stop_journal_follower()
@@ -1354,16 +1443,24 @@ class UpdateRunner:
             return None
         if host in self._signed_os_closures:
             return self._signed_os_closures[host]
-        try:
-            path = signed_cache.resolve_os_closure(repo_root=self.repo_root, host=host)
-            if path is not None:
-                self._signed_os_closures[host] = path
-            return path
-        except signed_cache.SignedCacheVerificationError as exc:
-            print(f"ks: {host}: signed OS cache verification failed (fail closed): {exc}", file=sys.stderr, flush=True)
-            sys.exit(1)
+        with self._time_phase("buildMs"):
+            try:
+                path = signed_cache.resolve_os_closure(repo_root=self.repo_root, host=host)
+                if path is not None:
+                    self._signed_os_closures[host] = path
+                    self._cache_misses.discard(host)
+                else:
+                    self._cache_misses.add(host)
+                return path
+            except signed_cache.SignedCacheVerificationError as exc:
+                print(f"ks: {host}: signed OS cache verification failed (fail closed): {exc}", file=sys.stderr, flush=True)
+                sys.exit(1)
 
     def _build_host(self, host: str) -> str:
+        with self._time_phase("buildMs"):
+            return self._build_host_inner(host)
+
+    def _build_host_inner(self, host: str) -> str:
         cached = self._try_signed_os_cache(host)
         if cached is not None:
             return cached
@@ -1505,6 +1602,10 @@ class UpdateRunner:
         return heartbeat.capture_fleet(entries, local_host=self.local_host)
 
     def _evaluate_changed_fleet(self, changed_os: Sequence[str]) -> dict[str, str]:
+        with self._time_phase("buildMs"):
+            return self._evaluate_changed_fleet_inner(changed_os)
+
+    def _evaluate_changed_fleet_inner(self, changed_os: Sequence[str]) -> dict[str, str]:
         if not changed_os:
             return {}
         if self._build_dir is None:
@@ -1551,6 +1652,10 @@ class UpdateRunner:
         return outputs
 
     def _build_changed_fleet(self, changed_os: Sequence[str] | None = None) -> dict[str, str]:
+        with self._time_phase("buildMs"):
+            return self._build_changed_fleet_inner(changed_os)
+
+    def _build_changed_fleet_inner(self, changed_os: Sequence[str] | None = None) -> dict[str, str]:
         if changed_os is None:
             changed_os = [h for h in self.hosts if self.plans[h].os_needed]
         if len(changed_os) <= 1 and not getattr(self, "_evaluated_drvs", None):
@@ -1649,21 +1754,31 @@ class UpdateRunner:
             or cfg.local_build
             or cfg.services_only
             or cfg.store_path
+            or cfg.extra_args
         ):
             return
-        if not any(self.plans[h].os_needed for h in self.hosts):
+        needed_os = [h for h in self.hosts if self.plans[h].os_needed]
+        if not needed_os:
             return
-        res = subprocess.run(
-            ["git", "-C", str(self.repo_root), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        head_sha = res.stdout.strip() if res.returncode == 0 else ""
+        head_sha = self._git_head()
+        # Check signed OS cache BEFORE waiting on CI: if every needed host is
+        # already verified and cached for HEAD, skip the CI wait completely.
+        all_cached = True
+        for h in needed_os:
+            if self._try_signed_os_cache(h) is None:
+                all_cached = False
+        if all_cached:
+            return
         if head_sha:
-            rc = self.integration.wait_for_ci(self.repo_root, head_sha)
+            with self._time_phase("ciWaitMs"):
+                rc = self.integration.wait_for_ci(self.repo_root, head_sha)
             if rc == 130:
                 sys.exit(130)
+            after_sha = self._git_head()
+            if after_sha and after_sha != head_sha:
+                raise RuntimeError(
+                    f"ks: checkout revision changed during CI wait ({head_sha[:8]} -> {after_sha[:8]}); re-run ks update"
+                )
 
     def _run_preview(self) -> int:
         cfg = self.cfg
@@ -2226,7 +2341,50 @@ class UpdateRunner:
         else:
             lock.write_bytes(original)
 
+    def _record_timing_receipt(self, *, started: float, exit_code: int) -> None:
+        try:
+            cfg = self.cfg
+            if cfg.dry_run or cfg.check_auth or cfg.preview:
+                return
+            target = _timings_path(self.state_dir)
+            if target is None:
+                return
+            rev = self.revision or self._git_head()
+            record = {
+                "schemaVersion": 1,
+                "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "rev": rev,
+                "hosts": list(self.hosts),
+                "mode": "prepare" if cfg.prepare_only else cfg.mode,
+                "signedPlan": bool(self.signed_plan),
+                "exitCode": exit_code,
+                "cacheHits": sorted(self._signed_os_closures),
+                "cacheMisses": sorted(self._cache_misses),
+                "phasesMs": {
+                    **{k: int(round(v * 1000)) for k, v in self._phase_s.items()},
+                    "totalMs": int(round(max(0.0, time.monotonic() - started) * 1000)),
+                },
+            }
+            _append_timing_receipt(record, path=target)
+        except Exception:
+            pass
+
     def _run_update(self) -> int:
+        run_started = time.monotonic()
+        exit_code = 1
+        try:
+            exit_code = self._run_update_inner()
+            return exit_code
+        except subprocess.CalledProcessError as exc:
+            exit_code = exc.returncode or 1
+            raise
+        except SystemExit as exc:
+            exit_code = 0 if exc.code is None else (exc.code if isinstance(exc.code, int) else 1)
+            raise
+        finally:
+            self._record_timing_receipt(started=run_started, exit_code=exit_code)
+
+    def _run_update_inner(self) -> int:
         cfg = self.cfg
         # Load consumer integration AFTER repo sync so a fast-forwarded checkout
         # takes effect immediately in-process without needing to re-exec.
@@ -2242,7 +2400,8 @@ class UpdateRunner:
                 file=sys.stderr,
                 flush=True,
             )
-        self._compute_plans()
+        with self._time_phase("planMs"):
+            self._compute_plans()
 
         if cfg.preview:
             return self._run_preview()
@@ -2253,7 +2412,8 @@ class UpdateRunner:
         if self.signed_plan:
             if self._should_capture_heartbeat():
                 before_heartbeats = self._capture_fleet_heartbeats()
-            rc = self._run_signed_plan()
+            with (nullcontext() if cfg.prepare_only else self._time_phase("activateMs")):
+                rc = self._run_signed_plan()
             if rc == 0 and before_heartbeats is not None:
                 after_heartbeats = self._capture_fleet_heartbeats()
                 table = heartbeat.render_heartbeat_delta(
@@ -2307,21 +2467,22 @@ class UpdateRunner:
                 staged_sys = "unknown"
                 if mode == "boot" and not cfg.store_path and not cfg.force:
                     staged_sys = self._read_staged_system(host)
-                if mode == "switch" and closure == current_sys:
-                    print(f"{host}: {closure} is already active", flush=True)
-                elif (
-                    mode == "boot"
-                    and not cfg.store_path
-                    and not cfg.force
-                    and closure
-                    and closure == staged_sys
-                ):
-                    print(f"{host}: {closure} is already staged", flush=True)
-                elif host == self.local_host:
-                    self._activate_local(closure, mode)
-                    switched_local = True
-                else:
-                    self._activate_remote(host, closure, mode)
+                with self._time_phase("activateMs"):
+                    if mode == "switch" and closure == current_sys:
+                        print(f"{host}: {closure} is already active", flush=True)
+                    elif (
+                        mode == "boot"
+                        and not cfg.store_path
+                        and not cfg.force
+                        and closure
+                        and closure == staged_sys
+                    ):
+                        print(f"{host}: {closure} is already staged", flush=True)
+                    elif host == self.local_host:
+                        self._activate_local(closure, mode)
+                        switched_local = True
+                    else:
+                        self._activate_remote(host, closure, mode)
                 print(f"{host}: os {mode} done ({closure})", flush=True)
 
                 if cfg.store_path:

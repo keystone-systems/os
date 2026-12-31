@@ -269,6 +269,9 @@ class KsUpdateCliTests(unittest.TestCase):
 class KsUpdateIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
+        env_patch = patch.dict(os.environ, {"KS_TIMINGS_JSONL": ""})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)

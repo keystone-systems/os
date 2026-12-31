@@ -104,7 +104,10 @@ Key options (run `ks update --help` for the complete list):
 - `--offline`: avoid network substitution/pulls where local closures exist.
 - `--os-only` / `--services-only`: restrict reconciliation to OS closures or consumer-defined service layers.
 - `--boot` / `--switch`: stage for next boot or switch immediately.
+- `--wait-ci` / `--local-build`: check the verified signed OS cache first; if any needed host misses on a clean checkout and `--wait-ci` is enabled, wait for an active Foundry CI publishing run on `HEAD` before falling back locally. Pass `--local-build` to skip both signed cache lookup and CI waiting.
 - `--verbose` / `-v`: stream full NixOS evaluation, build, and activation output (failures always print full diagnostics).
+
+Non-dry-run invocations append a compact per-run timing receipt (`planMs`, `ciWaitMs`, `buildMs`, `activateMs`, `totalMs`, signed cache hits/misses, revision, and exit code) to `${XDG_STATE_HOME:-~/.local/state}/ks/timings.jsonl` (or `${KS_UPDATE_STATE_DIR}/timings.jsonl` when `KS_UPDATE_STATE_DIR` is set; override path or disable with `KS_TIMINGS_JSONL=""`).
 
 #### Ownership model (OS first, optional consumer service hooks)
 
@@ -118,6 +121,18 @@ Key options (run `ks update --help` for the complete list):
   while keeping routine Flux-managed manifests touchless).
 - **Secrets (OpenBao + ESO / SOPS):** Runtime credentials reconcile via OpenBao
   and ESO; host-level bootstrap SOPS files use `ks secrets edit|sync|rekey`.
+
+### `ks publish`
+
+```bash
+ks publish [--ci] [--host HOST]... [--no-home] [--extra-attr ATTR]...
+           [--build-only [--json]] [--source-store URI]
+           [--prebuilt-closure ATTR=STORE_PATH]... [--signer openbao|yubikey]
+```
+
+Canonical zero-SOPS fleet publisher shared by local workstations and Foundry CI (`--ci`). Reads `fleet-trust.json`, builds OS/Home/extra closures (retrying transient network/5xx fetches without retrying auth or deterministic sandbox failures), uploads signed NARs to S3 with recursive `nix store verify`, signs canonical OS and Home `manifest.json` payloads via ephemeral OpenBao `pki_fleet_int` (or break-glass `--signer yubikey`), and verifies HTTPS readback offline.
+
+- `--build-only` (with optional `--json`): evaluate and realize the selected fleet closures without authenticating to OpenBao, uploading to S3, or signing manifests — suitable for PR validation and local prebuilds.
 
 ### `ks activate`
 

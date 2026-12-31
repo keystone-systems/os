@@ -740,6 +740,168 @@ class KsPublishTests(unittest.TestCase):
             if env_backup is not None:
                 os.environ["KS_LEGACY_SOPS"] = env_backup
 
+    def test_build_only_builds_closures_without_openbao_or_root_ca(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            flake = Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=flake, check=True)
+            subprocess.run(["git", "config", "user.email", "ops@example.com"], cwd=flake, check=True)
+            subprocess.run(["git", "config", "user.name", "Ops"], cwd=flake, check=True)
+            (flake / "fleet-trust.json").write_text(
+                json.dumps(
+                    {
+                        "cache": "https://s3.example.com/keystone-cache",
+                        "trustedPublicKeys": ["keystone-cache-1:AAAA="],
+                        "modes": {"host-a": "switch"},
+                        "publish": {
+                            "osChannelSubject": "os-channel.example.com",
+                            "homeTargets": ["alice@host-a"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "fleet-trust.json"], cwd=flake, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=flake, check=True)
+            rev = subprocess.check_output(["git", "-C", str(flake), "rev-parse", "HEAD"], text=True).strip()
+            # Dirty file allowed in --build-only mode
+            (flake / "dirty.txt").write_text("work\n", encoding="utf-8")
+
+            stdout = io.StringIO()
+            with (
+                patch.object(publish, "_build_flake_attr", return_value=STORE_PATH) as build_mock,
+                patch.object(publish, "acquire_openbao_token", side_effect=AssertionError("no OpenBao")),
+                patch.object(publish, "_publish_nix_closures", side_effect=AssertionError("no S3 upload")),
+                patch("sys.stdout", stdout),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = publish.cmd_publish(["--build-only", "--json", "--no-home"], lambda: flake)
+            self.assertEqual(rc, 0)
+            build_mock.assert_called_once()
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(payload["rev"], rev)
+            self.assertEqual(
+                payload["closures"],
+                {"nixosConfigurations.host-a.config.system.build.toplevel": STORE_PATH},
+            )
+
+    def test_build_flake_attr_retries_transient_503_but_fails_fast_on_auth(self) -> None:
+        flake = Path("/tmp/fake-flake")
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            if len(calls) == 1:
+                raise subprocess.CalledProcessError(1, cmd, stderr="error: HTTP error 503 Service Unavailable")
+            return subprocess.CompletedProcess(cmd, 0, stdout=STORE_PATH + "\n", stderr="")
+
+        with (
+            patch.object(publish.subprocess, "run", side_effect=fake_run),
+            patch.object(publish.time, "sleep") as sleep_mock,
+            redirect_stderr(io.StringIO()),
+        ):
+            out = publish._build_flake_attr(
+                flake, "packages.x86_64-linux.demo", label="demo", ci=True, retry_delays=(1,)
+            )
+        self.assertEqual(out, STORE_PATH)
+        self.assertEqual(len(calls), 2)
+        sleep_mock.assert_called_once_with(1)
+
+        # Empty retry_delays executes exactly once and calls die() on error (no AssertionError).
+        with (
+            patch.object(
+                publish.subprocess,
+                "run",
+                side_effect=subprocess.CalledProcessError(1, ["nix"], stderr="HTTP error 503"),
+            ) as run_once,
+            redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit),
+        ):
+            publish._build_flake_attr(
+                flake, "packages.x86_64-linux.demo", label="demo", ci=True, retry_delays=()
+            )
+        self.assertEqual(run_once.call_count, 1)
+
+        # Deterministic Nix 2.35+ sandbox build failure mentioning a network string MUST NOT retry.
+        nix_235_calls = 0
+
+        def nix_235_fail(cmd, **kwargs):
+            nonlocal nix_235_calls
+            nix_235_calls += 1
+            raise subprocess.CalledProcessError(
+                1,
+                cmd,
+                stderr="error: Cannot build '/nix/store/aaaa-test.drv'.\nReason: builder failed with exit code 1.\n> Failed to connect to example.com",
+            )
+
+        with (
+            patch.object(publish.subprocess, "run", side_effect=nix_235_fail),
+            patch.object(publish.time, "sleep") as sleep_mock,
+            redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit),
+        ):
+            publish._build_flake_attr(
+                flake, "packages.x86_64-linux.demo", label="demo", ci=True, retry_delays=(1,)
+            )
+        self.assertEqual(nix_235_calls, 1)
+        sleep_mock.assert_not_called()
+
+        for auth_err in (
+            "fatal: could not read Username for 'https://git.example.com': terminal prompts disabled",
+            "warning: HTTP error 503\nerror: unable to download 'https://priv.example/a.tar.gz': HTTP error 403",
+        ):
+            auth_calls = 0
+
+            def auth_fail(cmd, **kwargs):
+                nonlocal auth_calls
+                auth_calls += 1
+                raise subprocess.CalledProcessError(1, cmd, stderr=auth_err)
+
+            with (
+                self.subTest(stderr=auth_err),
+                patch.object(publish.subprocess, "run", side_effect=auth_fail),
+                patch.object(publish.time, "sleep") as sleep_mock,
+                redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                publish._build_flake_attr(
+                    flake, "packages.x86_64-linux.demo", label="demo", ci=True, retry_delays=(1,)
+                )
+            self.assertEqual(auth_calls, 1)
+            sleep_mock.assert_not_called()
+
+    def test_build_only_rejects_dirty_rev_and_incompatible_signing_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            flake = Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=flake, check=True)
+            subprocess.run(["git", "config", "user.email", "ops@example.com"], cwd=flake, check=True)
+            subprocess.run(["git", "config", "user.name", "Ops"], cwd=flake, check=True)
+            (flake / "fleet-trust.json").write_text(
+                json.dumps(
+                    {
+                        "cache": "https://s3.example.com/keystone-cache",
+                        "trustedPublicKeys": ["keystone-cache-1:AAAA="],
+                        "modes": {"host-a": "switch"},
+                        "publish": {"osChannelSubject": "os-channel.example.com"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "fleet-trust.json"], cwd=flake, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=flake, check=True)
+            rev = subprocess.check_output(["git", "-C", str(flake), "rev-parse", "HEAD"], text=True).strip()
+            (flake / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
+
+            with redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    publish.cmd_publish(["--build-only", "--rev", rev], lambda: flake)
+                for bad_args in (
+                    ["--build-only", "--skip-verify"],
+                    ["--build-only", "--signer", "yubikey"],
+                    ["--build-only", "--days", "7"],
+                ):
+                    with self.subTest(args=bad_args), self.assertRaises(SystemExit):
+                        publish.cmd_publish(bad_args, lambda: flake)
+
 
 if __name__ == "__main__":
     unittest.main()

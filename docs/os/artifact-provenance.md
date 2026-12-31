@@ -37,3 +37,12 @@ for specific purposes.
    verifier policy only after independent fingerprint confirmation and explicit
    approval. Keep the existing Transit public-key and Nix cache pins in place
    until the applicable transition is approved and verified.
+
+## UEFI Secure Boot (UKI) signing custody constraint
+
+Short-lived OpenBao PKI leaf certificates (`pki_*/issue/*` with minute-scale TTLs) MUST NOT be used as the UEFI Secure Boot `db` UKI signing model:
+
+- EDK2's OpenSSL-backed Authenticode verifier (`CryptPkcs7VerifyCommon.c` `Pkcs7Verify` / `AuthenticodeVerify`) validates chains against `db` with `X509_V_FLAG_PARTIAL_CHAIN | X509_V_FLAG_NO_CHECK_TIME` and `X509_PURPOSE_ANY`, so a leaked ephemeral leaf private key remains valid indefinitely on that implementation unless explicitly revoked via `dbx`.
+- Conversely, firmware implementations that enforce certificate `NotAfter` create an operational boot-failure compatibility risk for short-lived leaves (while UEFI `dbt`/RFC 3161 timestamps govern `dbx` time-based revocation rather than extending leaf validity).
+
+Higher-custody central UKI signing therefore keeps the Secure Boot `PK` offline on hardware custody (with `KEK` separately authorizing `db`/`dbx` updates), delegates UKI signing through a **non-exportable** hardware- or HSM/Transit-backed signing oracle (such as OpenBao Transit or PKCS#11 paired with `systemd-sbsign` v258+ external/offline signatures and a UEFI-supported asymmetric algorithm for `db`), gates release signing on explicit human release approval, and treats `dbx` updates as the revocation mechanism. Host-local `sbctl` keys remain the default baseline until central UKI custody and OVMF/hardware boot evidence are proven end-to-end.

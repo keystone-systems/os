@@ -63,7 +63,13 @@ The `secret-key` store parameter points at the publisher's temporary signing
 key. Keep that file mode `0600` and remove it after publication. Clients need
 only the corresponding public key.
 
-## Deployment fallback
+## Deployment fallback and Foundry-first lifecycle
+
+The canonical fleet delivery pipeline runs `ks publish --ci` on protected `main` in Foundry CI, signing both the Nix binary cache NARs and the per-host `manifest.json` channels. On operator workstations, `ks update` resolves each target host in strict order:
+
+1. **Verified signed OS cache first (zero-eval):** on a clean checkout, check the signed OS channel manifest and verify its X.509/Ed25519 signature, revision, system, host, and freshness before touching Nix evaluation or waiting on CI. On verification failure, fail closed.
+2. **Optional active-CI wait (`--wait-ci`):** only when at least one needed host misses the signed cache, wait for an actively running CI publishing run for the exact `HEAD` commit, then retry the signed cache.
+3. **Instant local fallback:** on cache miss, `--local-build`, `--dev`, `--offline`, or unreachable Foundry/cache, evaluate and build locally (or over a configured `ssh-ng://` remote builder) and copy directly over SSH (`ks update --dev` or normal fallback).
 
 A consuming fleet may provide a `ks-dev` helper that builds the selected host
 closure and transfers it directly over SSH when the target does not already

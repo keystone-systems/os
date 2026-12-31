@@ -365,6 +365,164 @@ class OsSignedCacheTests(unittest.TestCase):
         nix.assert_not_called()
         self.assertEqual(runner.closures, {})
 
+    def test_wait_for_ci_skips_when_all_needed_hosts_hit_signed_cache(self) -> None:
+        cfg = update.parse_args(
+            ["--wait-ci", "--build", "host-a"],
+            explicit_flake=str(self.repo),
+            env={},
+            stdin_isatty=False,
+            system_name="Linux",
+            geteuid=lambda: 1000,
+        )
+        wait_calls: list[str] = []
+
+        class FakeIntegration(update.DefaultIntegration):
+            def wait_for_ci(self, repo_root: Path, revision: str) -> int:
+                wait_calls.append(revision)
+                return 0
+
+        runner = update.UpdateRunner(cfg, local_host="host-a", integration=FakeIntegration())
+        runner.hosts = ["host-a"]
+        runner.plans["host-a"] = update.HostPlan(os_needed=True, os_reason="changed")
+        with patch.object(signed_cache, "resolve_os_closure", return_value=FAKE_TOPLEVEL) as res_mock:
+            runner._wait_for_ci_if_needed()
+        res_mock.assert_called_once_with(repo_root=self.repo.resolve(), host="host-a")
+        self.assertEqual(wait_calls, [])
+        self.assertEqual(runner._signed_os_closures["host-a"], FAKE_TOPLEVEL)
+
+    def test_wait_for_ci_runs_on_cache_miss_and_rechecks_after_ci(self) -> None:
+        cfg = update.parse_args(
+            ["--wait-ci", "--build", "host-a"],
+            explicit_flake=str(self.repo),
+            env={},
+            stdin_isatty=False,
+            system_name="Linux",
+            geteuid=lambda: 1000,
+        )
+        wait_calls: list[str] = []
+
+        class FakeIntegration(update.DefaultIntegration):
+            def wait_for_ci(self, repo_root: Path, revision: str) -> int:
+                wait_calls.append(revision)
+                return 0
+
+        runner = update.UpdateRunner(cfg, local_host="host-a", integration=FakeIntegration())
+        runner.hosts = ["host-a"]
+        runner.plans["host-a"] = update.HostPlan(os_needed=True, os_reason="changed")
+        with patch.object(signed_cache, "resolve_os_closure", side_effect=[None, FAKE_TOPLEVEL]) as res_mock:
+            runner._wait_for_ci_if_needed()
+            self.assertEqual(wait_calls, [self.rev])
+            out = runner._build_host("host-a")
+            self.assertEqual(out, FAKE_TOPLEVEL)
+        self.assertEqual(res_mock.call_count, 2)
+        self.assertEqual(set(runner._signed_os_closures), {"host-a"})
+        self.assertEqual(runner._cache_misses, set())
+
+    def test_wait_for_ci_aborts_if_head_changes_during_wait(self) -> None:
+        cfg = update.parse_args(
+            ["--wait-ci", "--build", "host-a,host-b"],
+            explicit_flake=str(self.repo),
+            env={},
+            stdin_isatty=False,
+            system_name="Linux",
+            geteuid=lambda: 1000,
+        )
+
+        class AdvancingIntegration(update.DefaultIntegration):
+            def wait_for_ci(self, repo_root: Path, revision: str) -> int:
+                (repo_root / "flake.nix").write_text("{ changed = true; }\n", encoding="utf-8")
+                _run(["git", "add", "flake.nix"], cwd=repo_root)
+                _run(["git", "commit", "-q", "-m", "advance"], cwd=repo_root)
+                return 0
+
+        runner = update.UpdateRunner(cfg, local_host="host-a", integration=AdvancingIntegration())
+        runner.hosts = ["host-a", "host-b"]
+        runner.plans["host-a"] = update.HostPlan(os_needed=True, os_reason="changed")
+        runner.plans["host-b"] = update.HostPlan(os_needed=True, os_reason="changed")
+        with (
+            patch.object(signed_cache, "resolve_os_closure", side_effect=[FAKE_TOPLEVEL, None]),
+            self.assertRaisesRegex(RuntimeError, "checkout revision changed during CI wait"),
+        ):
+            runner._wait_for_ci_if_needed()
+
+    def test_timing_receipt_written_to_ks_timings_jsonl_and_skipped_on_dry_run(self) -> None:
+        timings_file = self.tmp / "state/timings.jsonl"
+        cfg = update.parse_args(
+            ["--build", "host-a"],
+            explicit_flake=str(self.repo),
+            env={},
+            stdin_isatty=False,
+            system_name="Linux",
+            geteuid=lambda: 1000,
+        )
+        runner = update.UpdateRunner(cfg, local_host="host-a")
+        runner.hosts = ["host-a"]
+        runner.revision = self.rev
+        runner._signed_os_closures["host-a"] = FAKE_TOPLEVEL
+        with patch.dict(os.environ, {"KS_TIMINGS_JSONL": str(timings_file)}):
+            runner._record_timing_receipt(started=0.0, exit_code=0)
+        lines = timings_file.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        rec = json.loads(lines[0])
+        self.assertEqual(rec["schemaVersion"], 1)
+        self.assertEqual(rec["rev"], self.rev)
+        self.assertEqual(rec["hosts"], ["host-a"])
+        self.assertEqual(rec["mode"], "build")
+        self.assertEqual(rec["exitCode"], 0)
+        self.assertEqual(rec["cacheHits"], ["host-a"])
+        for key in ("planMs", "ciWaitMs", "buildMs", "activateMs", "totalMs"):
+            self.assertIn(key, rec["phasesMs"])
+
+        dry_cfg = update.parse_args(
+            ["--dry-run", "host-a"],
+            explicit_flake=str(self.repo),
+            env={},
+            stdin_isatty=False,
+            system_name="Linux",
+            geteuid=lambda: 1000,
+        )
+        dry_runner = update.UpdateRunner(dry_cfg, local_host="host-a")
+        dry_runner.hosts = ["host-a"]
+        with patch.dict(os.environ, {"KS_TIMINGS_JSONL": str(timings_file)}):
+            dry_runner._record_timing_receipt(started=0.0, exit_code=0)
+        self.assertEqual(len(timings_file.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_timing_receipt_rejects_symlink_and_preserves_existing_parent_dir_mode(self) -> None:
+        parent = self.tmp / "shared-parent"
+        parent.mkdir(mode=0o755)
+        os.chmod(parent, 0o755)
+        target = self.tmp / "victim.txt"
+        target.write_text("untouched\n", encoding="utf-8")
+        os.chmod(target, 0o644)
+        link = parent / "timings.jsonl"
+        link.symlink_to(target)
+
+        with patch.dict(os.environ, {"KS_TIMINGS_JSONL": str(link)}):
+            update._append_timing_receipt({"schemaVersion": 1}, None)
+        # Symlink MUST NOT be followed or modified, and existing parent dir MUST keep 0o755.
+        self.assertEqual(target.read_text(encoding="utf-8"), "untouched\n")
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o644)
+        self.assertEqual(os.stat(parent).st_mode & 0o777, 0o755)
+
+    def test_phase_timer_pauses_outer_phase_without_double_counting(self) -> None:
+        cfg = update.parse_args(
+            ["--build", "ocean"],
+            explicit_flake=str(self.repo),
+            env={},
+            stdin_isatty=False,
+            system_name="Linux",
+            geteuid=lambda: 1000,
+        )
+        runner = update.UpdateRunner(cfg, local_host="ocean")
+        ticks = iter([10.0, 10.1, 10.4, 10.5])
+        with patch.object(update.time, "monotonic", side_effect=lambda: next(ticks)):
+            with runner._time_phase("activateMs"):
+                with runner._time_phase("buildMs"):
+                    pass
+        # 100ms + 100ms in activateMs, 300ms in buildMs — total 500ms, never double-counted.
+        self.assertEqual(int(round(runner._phase_s["activateMs"] * 1000)), 200)
+        self.assertEqual(int(round(runner._phase_s["buildMs"] * 1000)), 300)
+
 
 if __name__ == "__main__":
     unittest.main()

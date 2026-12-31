@@ -42,6 +42,19 @@ OIDC_CALLBACK_PORT = 8250
 REV_RE = re.compile(r"^[0-9a-f]{40}$")
 SYSTEM_RE = re.compile(r"^[a-z0-9_]+-[a-z0-9_]+$")
 ATTR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]*$")
+_AUTH_NIX_ERROR_RE = re.compile(
+    r"fatal: (could not read (Username|Password)|Authentication failed|.*requested URL returned error: (401|403))|HTTP error (401|403)|Permission denied \(publickey",
+    re.IGNORECASE,
+)
+_TRANSIENT_NIX_ERROR_RE = re.compile(
+    r"returned error: 50[0234]|HTTP error 50[0234]|Timeout was reached|Connection timed out|Could not resolve host|Failed to connect to",
+    re.IGNORECASE,
+)
+_SANDBOX_BUILD_FAIL_RE = re.compile(
+    r"builder for '[^']+\.drv' failed|Cannot build '[^']+\.drv'",
+    re.IGNORECASE,
+)
+_BUILD_RETRY_DELAYS: tuple[int, ...] = (5, 20)
 
 
 def note(msg: str) -> None:
@@ -686,23 +699,39 @@ def _eval_flake_output(flake_ref: str, attr: str) -> str:
 
 
 def _build_flake_attr(
-    flake: Path, attr: str, *, label: str, ci: bool, source_store: str | None = None,
+    flake: Path,
+    attr: str,
+    *,
+    label: str,
+    ci: bool,
+    source_store: str | None = None,
+    retry_delays: Sequence[int] = _BUILD_RETRY_DELAYS,
 ) -> str:
     store_args = ["--store", source_store] if source_store else []
-    try:
-        with _progress(label, ci=ci):
-            res = subprocess.run(
-                ["nix", "build", *store_args, "--no-link", "--no-write-lock-file", "--print-out-paths", f"{flake}#{attr}"],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-    except subprocess.CalledProcessError as exc:
-        die(f"nix build {attr} failed:\n{(exc.stderr or '').strip()}")
-    paths = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-    if not paths:
-        die(f"nix build {attr} returned no store path")
-    return paths[-1]
+    cmd = ["nix", "build", *store_args, "--no-link", "--no-write-lock-file", "--print-out-paths", f"{flake}#{attr}"]
+    for delay in (*retry_delays, None):
+        try:
+            with _progress(label, ci=ci):
+                res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            paths = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+            if not paths:
+                die(f"nix build {attr} returned no store path")
+            return paths[-1]
+        except subprocess.CalledProcessError as exc:
+            stderr = (exc.stderr or "").strip()
+            if _AUTH_NIX_ERROR_RE.search(stderr):
+                die(f"nix build {attr} failed (git/input authentication denied):\n{stderr}")
+            if (
+                delay is not None
+                and _TRANSIENT_NIX_ERROR_RE.search(stderr)
+                and not _SANDBOX_BUILD_FAIL_RE.search(stderr)
+            ):
+                note(f"transient fetch failure building {attr}; retrying in {delay}s")
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            die(f"nix build {attr} failed:\n{stderr}")
+    raise AssertionError("unreachable")
 
 
 def _publish_nix_closures(
@@ -781,10 +810,10 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
     parser.add_argument("--host", action="append", default=[], help="Target specific fleet host(s) (repeatable; default: all hosts in fleet-trust.json)")
     parser.add_argument("--no-home", action="store_true", help="Skip Home Manager channel targets")
     parser.add_argument("--extra-attr", action="append", default=[], help="Extra flake attr to build and push to the S3 Nix cache (repeatable)")
-    parser.add_argument("--signer", choices=("openbao", "yubikey"), default="openbao", help="Manifest signing backend (default: openbao)")
+    parser.add_argument("--signer", choices=("openbao", "yubikey"), default=None, help="Manifest signing backend (default: openbao)")
     parser.add_argument("-v", "--verbose", action="store_true", help="Show full manifest URLs or local paths")
     parser.add_argument("--ci", action="store_true", help="Use Forgejo Actions OIDC instead of interactive Kanidm OIDC")
-    parser.add_argument("--days", type=int, default=30, help="Leaf cert validity in days for --signer yubikey (default: 30)")
+    parser.add_argument("--days", type=int, default=None, help="Leaf cert validity in days for --signer yubikey (default: 30)")
     parser.add_argument(
         "--prebuilt-closure", metavar="FLAKE_ATTR=STORE_PATH", action="append", default=[],
         help="Reuse a realized closure that matches the Git revision (repeatable)",
@@ -802,22 +831,37 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
         "--skip-verify", action="store_true", help="Skip public HTTPS manifest readback",
     )
     parser.add_argument("--skip-nix-copy", action="store_true", help="Skip uploading NARs to S3 (publish signed manifests only)")
+    parser.add_argument("--build-only", action="store_true", help="Build selected fleet closures only (no OpenBao auth, S3 upload, or signing)")
+    parser.add_argument("--json", dest="json_output", action="store_true", help="With --build-only, print realized attr->storePath mapping as JSON to stdout")
     parser.add_argument("--dry-run-dir", type=Path, default=None, help="Write signed manifests locally instead of S3 and verify offline")
     parser.add_argument("--rev", default="", help="Expected 40-hex git HEAD revision (default: git rev-parse HEAD)")
     parsed = parser.parse_args(list(args))
 
+    if parsed.json_output and not parsed.build_only:
+        parser.error("--json requires --build-only")
+    if parsed.build_only and (
+        parsed.dry_run_dir is not None
+        or parsed.skip_nix_copy
+        or parsed.verify_url is not None
+        or parsed.skip_verify
+        or parsed.signer is not None
+        or parsed.days is not None
+    ):
+        parser.error("--build-only cannot be combined with publishing, verification, or signing flags")
     if parsed.verify_url is not None and parsed.dry_run_dir is not None:
         parser.error("--verify-url requires remote publication")
+    signer = parsed.signer or "openbao"
+    days = 30 if parsed.days is None else parsed.days
 
     flake: Path = resolve_flake()
     cfg = load_publish_config(flake)
     verify_url = None
-    if not parsed.skip_verify and parsed.dry_run_dir is None:
+    if not parsed.build_only and not parsed.skip_verify and parsed.dry_run_dir is None:
         verify_url = cfg.cache_url if parsed.verify_url is None else parsed.verify_url
         url = urllib.parse.urlsplit(verify_url)
         if url.scheme != "https" or not url.hostname or url.username is not None or url.query or url.fragment:
             parser.error("manifest readback requires an HTTPS cache base URL")
-    if not cfg.root_ca_file.is_file():
+    if not parsed.build_only and not cfg.root_ca_file.is_file():
         die(f"missing root CA bundle: {cfg.root_ca_file}")
 
     target_hosts = tuple(parsed.host) if parsed.host else cfg.hosts
@@ -826,9 +870,22 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
         die(f"unknown fleet host(s) not in fleet-trust.json: {', '.join(unknown)}")
 
     home_targets = () if parsed.no_home else cfg.home_targets
-    rev = _git_head_rev(flake, allow_dirty=parsed.dry_run_dir is not None)
+    allow_dirty = (
+        (parsed.build_only or parsed.dry_run_dir is not None)
+        and not parsed.ci
+        and not parsed.rev
+        and not parsed.prebuilt_closure
+    )
+    rev = _git_head_rev(flake, allow_dirty=allow_dirty)
     if parsed.rev and parsed.rev != rev:
         parser.error("--rev must match git HEAD")
+
+    extra_attrs: list[tuple[str, str]] = []
+    for extra in parsed.extra_attr:
+        normalized = extra.strip().removeprefix(".#").strip()
+        if not normalized:
+            parser.error(f"invalid --extra-attr target: {extra!r}")
+        extra_attrs.append((extra, normalized))
 
     build_targets = [
         ("OS", host, f"nixosConfigurations.{host}.config.system.build.toplevel")
@@ -837,7 +894,7 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
         ("Home", target, f'homeConfigurations."{target}".activationPackage')
         for target in home_targets
     ] + [
-        ("extra", extra, extra.removeprefix(".#")) for extra in parsed.extra_attr
+        ("extra", raw, norm) for raw, norm in extra_attrs
     ]
     known_attrs = {attr for _, _, attr in build_targets}
     prebuilt = {}
@@ -864,41 +921,52 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
             stdout=subprocess.DEVNULL, check=True,
         )
 
-    if parsed.signer == "openbao" and not cfg.openbao_url:
+    if not parsed.build_only and signer == "openbao" and not cfg.openbao_url:
         die("OpenBao URL not configured (set fleet-trust.json publish.openbaoUrl or OPENBAO_URL)")
 
     mode = (
-        "dry run (write signed manifests locally)" if parsed.dry_run_dir is not None
+        "build only (--build-only)" if parsed.build_only
+        else "dry run (write signed manifests locally)" if parsed.dry_run_dir is not None
         else "manifests only (--skip-nix-copy)" if parsed.skip_nix_copy
         else "publish to cache"
     )
     note(f"{mode} · {rev[:8]}")
 
+    os_paths: dict[str, str] = {}
+    home_paths: dict[str, str] = {}
+    channel_paths = {"OS": os_paths, "Home": home_paths}
+    built_by_attr: dict[str, str] = {}
+    all_closures: list[str] = []
+    for index, (kind, target, attr) in enumerate(build_targets, start=1):
+        store_path = prebuilt.get(attr)
+        if store_path is None:
+            store_path = _build_flake_attr(
+                flake,
+                attr,
+                label=f"build {index}/{len(build_targets)} {kind} {target}",
+                ci=parsed.ci,
+                source_store=parsed.source_store,
+            )
+        elif parsed.ci or parsed.verbose:
+            note(f"reuse {index}/{len(build_targets)} {kind} {target}")
+        all_closures.append(store_path)
+        built_by_attr[attr] = store_path
+        if kind in channel_paths:
+            channel_paths[kind][target] = store_path
+
+    note(f"{len(all_closures)} closures ready")
+    if parsed.build_only:
+        if parsed.json_output:
+            print(json.dumps({"rev": rev, "closures": built_by_attr}, indent=2, sort_keys=True))
+        else:
+            for attr, store_path in built_by_attr.items():
+                print(f"{attr}={store_path}")
+        return 0
+
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="ks-publish.") as td:
         work = Path(td)
         with ExitStack() as signing_session:
-            os_paths: dict[str, str] = {}
-            home_paths: dict[str, str] = {}
-            channel_paths = {"OS": os_paths, "Home": home_paths}
-            all_closures: list[str] = []
-            for index, (kind, target, attr) in enumerate(build_targets, start=1):
-                store_path = prebuilt.get(attr)
-                if store_path is None:
-                    store_path = _build_flake_attr(
-                        flake,
-                        attr,
-                        label=f"build {index}/{len(build_targets)} {kind} {target}",
-                        ci=parsed.ci,
-                        source_store=parsed.source_store,
-                    )
-                elif parsed.ci or parsed.verbose:
-                    note(f"reuse {index}/{len(build_targets)} {kind} {target}")
-                all_closures.append(store_path)
-                if kind in channel_paths:
-                    channel_paths[kind][target] = store_path
-
-            note(f"{len(all_closures)} closures ready")
             need_nix_key = not parsed.skip_nix_copy
             creds = {}
             if parsed.dry_run_dir is None:
@@ -929,9 +997,9 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
                 reason = "dry run" if parsed.dry_run_dir is not None else "--skip-nix-copy"
                 note(f"skipping Nix cache upload and verification ({reason})")
 
-            note(f"signing with {parsed.signer}")
+            note(f"signing with {signer}")
             certs: dict[str, tuple[Path, Path, Path]] = {}
-            if parsed.signer == "openbao":
+            if signer == "openbao":
                 # The CI JWT session is short-lived. Authenticate after copying and verifying NARs.
                 token = signing_session.enter_context(_openbao_session(cfg, ci=parsed.ci))
                 if os_paths:
@@ -971,7 +1039,7 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
                         "--out-dir",
                         str(work),
                         "--days",
-                        str(parsed.days),
+                        str(days),
                         *specs,
                     ],
                     check=True,
