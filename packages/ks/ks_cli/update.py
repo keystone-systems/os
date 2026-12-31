@@ -14,6 +14,8 @@ updater or signed workflow.
 
 from __future__ import annotations
 
+import concurrent.futures
+import dataclasses
 import importlib.util
 import json
 import os
@@ -1601,6 +1603,43 @@ class UpdateRunner:
             entries.append(entry)
         return heartbeat.capture_fleet(entries, local_host=self.local_host)
 
+    def _evaluate_one_host(
+        self,
+        h: str,
+        path_info_cmd: Sequence[str],
+        existing_drv: str | None,
+        *,
+        allow_cache: bool,
+    ) -> tuple[str | None, str | None, str]:
+        """Resolve signed OS cache or evaluate derivation for a single host (thread-safe)."""
+        if allow_cache:
+            cached = self._try_signed_os_cache(h)
+            if cached is not None:
+                return cached, None, cached
+        drv = existing_drv
+        if not drv:
+            print(f"{h}: evaluating OS closure...", file=sys.stderr, flush=True)
+            drv = self._run_nix_checked(
+                [
+                    *path_info_cmd,
+                    "--derivation",
+                    "--no-update-lock-file",
+                    *self._nix_args,
+                    f"{self.repo_root}#nixosConfigurations.{h}.config.system.build.toplevel",
+                ],
+            ).strip()
+            assert self._build_dir is not None
+            self._run_nix_checked(
+                ["nix", "build", "--out-link", str(self._build_dir / f"{h}.drv"), drv],
+            )
+        out_path = subprocess.check_output(
+            ["nix-store", "--query", "--outputs", drv],
+            text=True,
+        ).strip()
+        if not out_path.startswith("/nix/store/"):
+            raise RuntimeError(f"ks: invalid evaluated closure path for {h}: {out_path}")
+        return None, drv, out_path
+
     def _evaluate_changed_fleet(self, changed_os: Sequence[str]) -> dict[str, str]:
         with self._time_phase("buildMs"):
             return self._evaluate_changed_fleet_inner(changed_os)
@@ -1619,36 +1658,32 @@ class UpdateRunner:
         )
         if not hasattr(self, "_evaluated_drvs"):
             self._evaluated_drvs: dict[str, str] = {}
+
+        def _work(h: str) -> tuple[str | None, str | None, str]:
+            return self._evaluate_one_host(
+                h, path_info_cmd, self._evaluated_drvs.get(h), allow_cache=True
+            )
+
+        if len(changed_os) == 1:
+            resolved = {changed_os[0]: _work(changed_os[0])}
+        else:
+            workers = min(len(changed_os), 6)
+            resolved = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = {h: pool.submit(_work, h) for h in changed_os}
+                for h in changed_os:
+                    resolved[h] = futs[h].result()
+
         outputs: dict[str, str] = {}
         for h in changed_os:
-            cached = self._try_signed_os_cache(h)
+            cached, drv, out_path = resolved[h]
             if cached is not None:
                 outputs[h] = cached
                 self.closures[h] = cached
-                continue
-            drv = self._evaluated_drvs.get(h)
-            if not drv:
-                print(f"{h}: evaluating OS closure...", file=sys.stderr, flush=True)
-                drv = self._run_nix_checked(
-                    [
-                        *path_info_cmd,
-                        "--derivation",
-                        "--no-update-lock-file",
-                        *self._nix_args,
-                        f"{self.repo_root}#nixosConfigurations.{h}.config.system.build.toplevel",
-                    ],
-                ).strip()
-                self._run_nix_checked(
-                    ["nix", "build", "--out-link", str(self._build_dir / f"{h}.drv"), drv],
-                )
-                self._evaluated_drvs[h] = drv
-            out_path = subprocess.check_output(
-                ["nix-store", "--query", "--outputs", drv],
-                text=True,
-            ).strip()
-            if not out_path.startswith("/nix/store/"):
-                raise RuntimeError(f"ks: invalid evaluated closure path for {h}: {out_path}")
-            outputs[h] = out_path
+            else:
+                if drv is not None:
+                    self._evaluated_drvs[h] = drv
+                outputs[h] = out_path
         return outputs
 
     def _build_changed_fleet(self, changed_os: Sequence[str] | None = None) -> dict[str, str]:
@@ -1664,48 +1699,46 @@ class UpdateRunner:
             self._build_dir = Path(tempfile.mkdtemp(prefix="ks-build."))
         cache_build = getattr(self.integration, "cache_build", None)
         cache_build_path = cache_build(self.repo_root) if cache_build else None
+        path_info_cmd = (
+            [str(cache_build_path), "path-info"]
+            if cache_build_path is not None
+            else ["nix", "path-info"]
+        )
         evaluated_drvs: dict[str, str] = getattr(self, "_evaluated_drvs", {})
+
+        def _work(h: str) -> tuple[str | None, str | None, str]:
+            # Keep a previously evaluated miss bound to its approved derivation.
+            return self._evaluate_one_host(
+                h, path_info_cmd, evaluated_drvs.get(h), allow_cache=(h not in evaluated_drvs)
+            )
+
+        if len(changed_os) == 1:
+            resolved = {changed_os[0]: _work(changed_os[0])}
+        else:
+            workers = min(len(changed_os), 6)
+            resolved = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = {h: pool.submit(_work, h) for h in changed_os}
+                for h in changed_os:
+                    resolved[h] = futs[h].result()
+
         derivations: dict[str, str] = {}
         drvs: list[str] = []
         built: dict[str, str] = {}
         pending: list[str] = []
         for h in changed_os:
-            # Keep a previously evaluated miss bound to its approved derivation.
-            cached = None if h in evaluated_drvs else self._try_signed_os_cache(h)
+            cached, drv, out_path = resolved[h]
             if cached is not None:
                 built[h] = cached
                 self.closures[h] = cached
                 continue
-            drv = evaluated_drvs.get(h)
-            if not drv:
-                print(f"{h}: evaluating OS closure...", file=sys.stderr, flush=True)
-                path_info_cmd = (
-                    [str(cache_build_path), "path-info"]
-                    if cache_build_path is not None
-                    else ["nix", "path-info"]
-                )
-                drv = self._run_nix_checked(
-                    [
-                        *path_info_cmd,
-                        "--derivation",
-                        "--no-update-lock-file",
-                        *self._nix_args,
-                        f"{self.repo_root}#nixosConfigurations.{h}.config.system.build.toplevel",
-                    ],
-                ).strip()
-                self._run_nix_checked(
-                    ["nix", "build", "--out-link", str(self._build_dir / f"{h}.drv"), drv],
-                )
-            out_path = subprocess.check_output(
-                ["nix-store", "--query", "--outputs", drv],
-                text=True,
-            ).strip()
             if out_path.startswith("/nix/store/") and (
                 Path(out_path) / "etc/keystone/operator-fleet.json"
             ).is_file():
                 built[h] = out_path
                 self.closures[h] = out_path
                 continue
+            assert drv is not None
             derivations[h] = drv
             drvs.append(f"{drv}^out")
             pending.append(h)
@@ -2109,9 +2142,87 @@ class UpdateRunner:
                 for host in local_services:
                     self._apply_local_services(host)
             return rc
+        except operator_plan.EnrollmentMismatchError as exc:
+            print(str(exc), file=sys.stderr, flush=True)
+            fallback_hosts = [c.host for c in exc.changes]
+            return self._maybe_sudo_os_fallback(fallback_hosts)
+        except operator_plan.HostApplyError as exc:
+            print(str(exc), file=sys.stderr, flush=True)
+            if exc.op in ("verify", "apply"):
+                return self._maybe_sudo_os_fallback([exc.host])
+            return 1
         except operator_plan.OperatorPlanError as exc:
             print(str(exc), file=sys.stderr, flush=True)
             return 1
+
+    def _maybe_sudo_os_fallback(self, fallback_hosts: Sequence[str]) -> int:
+        """Offer an explicit interactive per-host --sudo --os-only recovery without retyping flags."""
+        cfg = self.cfg
+        if (
+            not fallback_hosts
+            or cfg.dry_run
+            or cfg.check_auth
+            or cfg.prepare_only
+            or cfg.remote_signature
+            or getattr(self, "_in_sudo_fallback", False)
+            or not hasattr(sys.stdin, "isatty")
+            or not sys.stdin.isatty()
+        ):
+            return 1
+        host_str = " ".join(fallback_hosts)
+        print(
+            f"ks: fall back to --sudo --os-only for {host_str} now, then resume fleet update? [y/N] ",
+            end="",
+            file=sys.stderr,
+            flush=True,
+        )
+        try:
+            answer = input().strip().lower()
+        except EOFError:
+            return 1
+        if answer not in ("y", "yes"):
+            return 1
+        fallback_cfg = dataclasses.replace(
+            cfg,
+            raw_hosts=tuple(fallback_hosts),
+            ordinary_ssh=True,
+            hardware_key_ssh=False,
+            signed_plan=False,
+            os_only=True,
+            services_only=False,
+        )
+        fallback_runner = UpdateRunner(
+            fallback_cfg,
+            integration=self.integration,
+        )
+        fallback_runner.repo_root = self.repo_root
+        fallback_runner.revision = self.revision
+        fallback_runner.state_dir = self.state_dir
+        fallback_runner.local_host = self.local_host
+        fallback_runner.fleet_name = self.fleet_name
+        fallback_runner._in_sudo_fallback = True
+        rc = fallback_runner._run_update()
+        if rc != 0:
+            return rc
+        # Refresh plans after sudo OS bootstrap and resume remaining fleet work.
+        self._in_sudo_fallback = True
+        self._compute_plans()
+        return self._run_signed_plan()
+
+    @staticmethod
+    def _prompt_sudo_retry(host: str) -> bool:
+        if not hasattr(sys.stdin, "isatty") or not sys.stdin.isatty():
+            return False
+        print(
+            f"ks: sudo authentication failed on {host}. Retry? [Y/n] ",
+            end="",
+            file=sys.stderr,
+            flush=True,
+        )
+        try:
+            return input().strip().lower() in ("", "y", "yes")
+        except EOFError:
+            return False
 
     def _acquire_sudo(self) -> None:
         cfg = self.cfg
@@ -2133,12 +2244,16 @@ class UpdateRunner:
                     continue
                 target, ssh_opts = self._ssh_setup(host)
                 assert self._socket_dir is not None
-                rc = self.sudo.open(
-                    host,
-                    target,
-                    ssh_opts,
-                    master=str(self._socket_dir / f"{host}.sock"),
-                )
+                rc = 1
+                for attempt in range(3):
+                    rc = self.sudo.open(
+                        host,
+                        target,
+                        ssh_opts,
+                        master=str(self._socket_dir / f"{host}.sock"),
+                    )
+                    if rc != 1 or attempt >= 2 or not self._prompt_sudo_retry(host):
+                        break
                 if rc == 1 or (
                     rc != 0 and (self.fleet or cfg.check_auth or self.hardware_key_ssh)
                 ):
@@ -2153,7 +2268,11 @@ class UpdateRunner:
             self.sudo.prompt_end()
 
         if need_local:
-            rc = self.sudo.hold_local()
+            rc = 1
+            for attempt in range(3):
+                rc = self.sudo.hold_local()
+                if rc != 1 or attempt >= 2 or not self._prompt_sudo_retry(self.local_host):
+                    break
             if rc == 1 or (rc != 0 and (self.fleet or cfg.check_auth)):
                 print(
                     f"ks: sudo authentication failed on {self.local_host}; nothing was changed",

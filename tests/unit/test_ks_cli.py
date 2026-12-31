@@ -1416,6 +1416,210 @@ class HeartbeatAndQuietTests(unittest.TestCase):
             finally:
                 runner.cleanup()
 
+    def test_parallel_operator_phases_and_timing_footer(self) -> None:
+        import io
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            hosts = ("h1", "h2", "h3", "h4")
+            closures = {}
+            for h in hosts:
+                cdir = repo / f"closure-{h}"
+                (cdir / "etc/keystone").mkdir(parents=True)
+                (cdir / "etc/keystone/operator-fleet.json").write_text(
+                    json.dumps(
+                        {
+                            "revision": "rev1",
+                            "fleet": "test/fleet",
+                            "name": h,
+                            "mode": "switch",
+                            "enrollment": "a" * 64,
+                            "datasets": {},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                closures[h] = str(cdir)
+
+            def fake_req(h: str, req: dict) -> dict:
+                op = req["op"]
+                if op in ("status", "prepare", "verify"):
+                    time.sleep(0.05)
+                if op == "status":
+                    return {
+                        "protocol": operator_plan.PROTOCOL_OS,
+                        "fleet": "test/fleet",
+                        "name": h,
+                        "mode": "switch",
+                        "current": "/nix/store/old",
+                        "staged": "/nix/store/old",
+                        "enrollment": "a" * 64,
+                        "datasets": {},
+                    }
+                if op == "prepare":
+                    return {
+                        "protocol": operator_plan.PROTOCOL_OS,
+                        "fleet": "test/fleet",
+                        "name": h,
+                        "mode": "switch",
+                        "current": "/nix/store/old",
+                        "staged": "/nix/store/old",
+                        "enrollment": "a" * 64,
+                        "datasets": {},
+                        "nonce": f"n-{h}",
+                    }
+                if op == "verify":
+                    return {"verified": h}
+                if op == "apply":
+                    return {
+                        "applied": h,
+                        "mode": "switch",
+                        "current": closures[h],
+                        "staged": closures[h],
+                    }
+                raise AssertionError(f"unexpected op {op}")
+
+            def fake_copy(h: str, path: str, offline: bool) -> None:
+                time.sleep(0.08)
+
+            timings: dict[str, float] = {}
+            stderr = io.StringIO()
+            ctx = operator_plan.OperatorContext(
+                repo_root=repo,
+                fleet="test/fleet",
+                revision="rev1",
+                local_host="local-box",
+                hosts=hosts,
+                targets={h: operator_plan.HostTarget(mode="switch") for h in hosts},
+                operator_request=fake_req,
+                select_operator_key=lambda: "/tmp/key_sk",
+                sign_plan=lambda _id, _plan: {"signature": "sig", "message": "{}"},
+                digest_closure=lambda _p: "b" * 64,
+                build_host=lambda h: closures[h],
+                copy_closure=fake_copy,
+                clean_head=lambda _r, _rev, _off: True,
+                stderr=stderr,
+                phase_timings=timings,
+            )
+            t0 = time.monotonic()
+            rc = operator_plan.operator_update(ctx)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(rc, 0)
+            # Serial would be 4*(0.05*3 + 0.08) = 0.92s; parallel should stay well below 0.65s.
+            self.assertLess(elapsed, 0.65, f"expected parallel execution, took {elapsed:.3f}s")
+            self.assertIn("total", timings)
+            self.assertIn("ks: timing —", stderr.getvalue())
+
+    def test_yubikey_sign_retry_recovers_without_reprepare(self) -> None:
+        import io
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            cdir = repo / "closure-h1"
+            (cdir / "etc/keystone").mkdir(parents=True)
+            (cdir / "etc/keystone/operator-fleet.json").write_text(
+                json.dumps(
+                    {
+                        "revision": "rev1",
+                        "fleet": "test/fleet",
+                        "name": "h1",
+                        "mode": "switch",
+                        "enrollment": "a" * 64,
+                        "datasets": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            prep_calls = 0
+            sign_calls = 0
+
+            def fake_req(h: str, req: dict) -> dict:
+                nonlocal prep_calls
+                op = req["op"]
+                if op == "status":
+                    return {
+                        "protocol": operator_plan.PROTOCOL_OS,
+                        "fleet": "test/fleet",
+                        "name": h,
+                        "mode": "switch",
+                        "current": "/nix/store/old",
+                        "staged": "/nix/store/old",
+                        "enrollment": "a" * 64,
+                        "datasets": {},
+                    }
+                if op == "prepare":
+                    prep_calls += 1
+                    return {
+                        "protocol": operator_plan.PROTOCOL_OS,
+                        "fleet": "test/fleet",
+                        "name": h,
+                        "mode": "switch",
+                        "current": "/nix/store/old",
+                        "staged": "/nix/store/old",
+                        "enrollment": "a" * 64,
+                        "datasets": {},
+                        "nonce": "n-h1",
+                    }
+                if op == "verify":
+                    return {"verified": h}
+                if op == "apply":
+                    return {"applied": h, "mode": "switch", "current": str(cdir), "staged": str(cdir)}
+                raise AssertionError(op)
+
+            def flaky_sign(_id: str, _plan: dict) -> dict:
+                nonlocal sign_calls
+                sign_calls += 1
+                if sign_calls < 3:
+                    raise operator_plan.OperatorPlanError("ks: signing failed or cancelled")
+                return {"signature": "sig", "message": "{}"}
+
+            retries_prompted: list[str] = []
+            ctx = operator_plan.OperatorContext(
+                repo_root=repo,
+                fleet="test/fleet",
+                revision="rev1",
+                local_host="h1",
+                hosts=("h1",),
+                targets={"h1": operator_plan.HostTarget(mode="switch")},
+                operator_request=fake_req,
+                select_operator_key=lambda: "/tmp/key_sk",
+                sign_plan=flaky_sign,
+                digest_closure=lambda _p: "b" * 64,
+                build_host=lambda _h: str(cdir),
+                copy_closure=lambda _h, _p, _o: None,
+                clean_head=lambda _r, _rev, _off: True,
+                stderr=io.StringIO(),
+                confirm_retry=lambda msg: (retries_prompted.append(msg) or True),
+            )
+            self.assertEqual(operator_plan.operator_update(ctx), 0)
+            self.assertEqual(sign_calls, 3)
+            self.assertEqual(prep_calls, 1)
+            self.assertEqual(len(retries_prompted), 2)
+
+            # Declining retry fails closed immediately on first error.
+            sign_calls = 0
+            ctx_decline = operator_plan.OperatorContext(
+                repo_root=repo,
+                fleet="test/fleet",
+                revision="rev1",
+                local_host="h1",
+                hosts=("h1",),
+                targets={"h1": operator_plan.HostTarget(mode="switch")},
+                operator_request=fake_req,
+                select_operator_key=lambda: "/tmp/key_sk",
+                sign_plan=flaky_sign,
+                digest_closure=lambda _p: "b" * 64,
+                build_host=lambda _h: str(cdir),
+                copy_closure=lambda _h, _p, _o: None,
+                clean_head=lambda _r, _rev, _off: True,
+                stderr=io.StringIO(),
+                confirm_retry=lambda _msg: False,
+            )
+            with self.assertRaises(operator_plan.OperatorPlanError):
+                operator_plan.operator_update(ctx_decline)
+            self.assertEqual(sign_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

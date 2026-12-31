@@ -13,6 +13,7 @@ invariants:
 
 from __future__ import annotations
 
+import concurrent.futures
 import fcntl
 import hashlib
 import json
@@ -39,10 +40,21 @@ PLAN_TTL_SECONDS = 600
 DEFERRED_PLAN_TTL_SECONDS = 7200
 MAX_SIGNATURE_BYTES = 8192
 REMOTE_SIG_TIMEOUT_SECONDS = 600
+MAX_SIGN_ATTEMPTS = 3
+MAX_PARALLEL_HOSTS = 8
 
 
 class OperatorPlanError(RuntimeError):
     """Fail-closed error raised during signed operator fleet orchestration."""
+
+
+class HostApplyError(OperatorPlanError):
+    """Raised when a specific host rejects or fails a 2PC operation."""
+
+    def __init__(self, host: str, op: str, message: str) -> None:
+        self.host = host
+        self.op = op
+        super().__init__(message)
 
 
 @dataclass(frozen=True, slots=True)
@@ -375,6 +387,43 @@ class OperatorContext:
     remote_signer_supports_deferred: bool = False
     verbose: bool = False
     local_services_eligible: bool = False
+    confirm_retry: Callable[[str], bool] | None = None
+    phase_timings: dict[str, float] | None = None
+
+
+def _default_confirm_retry(prompt: str, stderr: TextIO) -> bool:
+    """Prompt an interactive operator to retry a failed hardware/auth step."""
+    if not hasattr(sys.stdin, "isatty") or not sys.stdin.isatty():
+        return False
+    print(f"{prompt} [Y/n] ", end="", file=stderr, flush=True)
+    try:
+        return input().strip().lower() in ("", "y", "yes")
+    except EOFError:
+        return False
+
+
+def _run_parallel(
+    items: Sequence[str],
+    fn: Callable[[str], Any],
+) -> dict[str, Any]:
+    """Run fn(item) concurrently when >1 items, preserving deterministic order."""
+    if not items:
+        return {}
+    if len(items) == 1:
+        return {items[0]: fn(items[0])}
+    workers = min(len(items), MAX_PARALLEL_HOSTS)
+    results: dict[str, Any] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = {item: pool.submit(fn, item) for item in items}
+        for item in items:
+            results[item] = futs[item].result()
+    return results
+
+
+def _format_timings(timings: Mapping[str, float], total: float) -> str:
+    parts = [f"{k} {v:.1f}s" for k, v in timings.items() if v >= 0.05]
+    parts.append(f"total {total:.1f}s")
+    return "ks: timing — " + " · ".join(parts)
 
 
 def _compact_json(obj: Any) -> str:
@@ -466,13 +515,19 @@ def _build_and_verify_closures(
     if enrollment_changes:
         raise EnrollmentMismatchError(enrollment_changes)
 
-    for h in changed:
-        path = closures.get(h)
-        if path is None:
-            continue
-        digests[h] = ctx.digest_closure(path)
+    to_prepare = [h for h in changed if closures.get(h) is not None]
+
+    def _digest_and_copy(h: str) -> str:
+        path = closures[h]
+        assert path is not None
+        digest = ctx.digest_closure(path)
         if h != ctx.local_host:
             ctx.copy_closure(h, path, ctx.offline)
+        return digest
+
+    prepared_digests = _run_parallel(to_prepare, _digest_and_copy)
+    for h, digest in prepared_digests.items():
+        digests[h] = digest
 
 
 def operator_update(ctx: OperatorContext) -> int:
@@ -509,15 +564,25 @@ def operator_update(ctx: OperatorContext) -> int:
         prepare_op = "prepare"
         operations: tuple[str, ...] = ("verify", "apply")
 
-        # 1. Collect host status (no key selection or YubiKey prompt yet).
-        for h in ctx.hosts:
-            plan_view = ctx.targets[h]
+        t_run_start = time.monotonic()
+        timings: dict[str, float] = {}
+
+        # 1. Collect host status in parallel (no key selection or YubiKey prompt yet).
+        t0 = time.monotonic()
+
+        def _fetch_status(h: str) -> dict[str, Any]:
             try:
-                raw_status = ctx.operator_request(h, {"op": "status"})
+                return ctx.operator_request(h, {"op": "status"})
             except Exception as exc:
                 raise OperatorPlanError(
                     f"ks: {h} failed to return fleet status. No approval requested."
                 ) from exc
+
+        raw_statuses = _run_parallel(ctx.hosts, _fetch_status)
+        timings["status"] = time.monotonic() - t0
+        for h in ctx.hosts:
+            plan_view = ctx.targets[h]
+            raw_status = raw_statuses[h]
             state = validate_host_status(h, plan_view.mode, ctx.fleet, raw_status)
             states[h] = state
             if ctx.verbose:
@@ -611,7 +676,9 @@ def operator_update(ctx: OperatorContext) -> int:
             expected_closures: dict[str, str] = {}
             if use_deferred:
                 assert ctx.evaluate_closures is not None
+                t_eval = time.monotonic()
                 evaluated = ctx.evaluate_closures(os_hosts)
+                timings["eval"] = time.monotonic() - t_eval
                 for h in changed:
                     if ctx.targets[h].os_needed:
                         ev_path = evaluated.get(h)
@@ -626,9 +693,11 @@ def operator_update(ctx: OperatorContext) -> int:
                         closures[h] = None
                         digests[h] = None
             else:
+                t_build = time.monotonic()
                 _build_and_verify_closures(
                     ctx, changed, service_target, states, closures, digests
                 )
+                timings["build+copy"] = time.monotonic() - t_build
 
             # Prune hosts whose resolved OS closure is already converged (no pending services)
             # so a second run on a converged fleet never re-prompts for operator approval.
@@ -679,19 +748,26 @@ def operator_update(ctx: OperatorContext) -> int:
                 gen_fn = ctx.generate_attestor or generate_attestor_keypair
                 attestor_dir, attestor_key, attestor_pub = gen_fn()
 
-            # 3. Select operator key and prepare challenges.
+            # 3. Select operator key and prepare challenges in parallel.
             fido_identity: str | None = None
             if not ctx.remote_signature:
                 fido_identity = ctx.select_operator_key()
 
-            targets: list[dict[str, Any]] = []
-            for h in changed:
+            t_prep = time.monotonic()
+
+            def _fetch_prepare(h: str) -> dict[str, Any]:
                 try:
-                    prep = ctx.operator_request(h, {"op": prepare_op})
+                    return ctx.operator_request(h, {"op": prepare_op})
                 except Exception as exc:
                     raise OperatorPlanError(
                         f"ks: {h} failed to issue a {prepare_op} challenge. No approval requested."
                     ) from exc
+
+            prep_responses = _run_parallel(changed, _fetch_prepare)
+            timings["prepare"] = time.monotonic() - t_prep
+            targets: list[dict[str, Any]] = []
+            for h in changed:
+                prep = prep_responses[h]
                 if not isinstance(prep, Mapping) or "nonce" not in prep:
                     raise OperatorPlanError(f"ks: {h} returned invalid {prepare_op} response")
                 without_nonce = {k: v for k, v in prep.items() if k != "nonce"}
@@ -744,27 +820,47 @@ def operator_update(ctx: OperatorContext) -> int:
             if attestor_pub is not None:
                 plan["attestor"] = attestor_pub
 
-            # 4. Sign the plan (locally via operator_client or remotely over fd 3/4).
+            # 4. Sign the plan (locally via operator_client with interactive retry, or remotely over fd 3/4).
+            t_sign = time.monotonic()
             if ctx.remote_signature:
                 os.write(ctx.remote_plan_fd, (_compact_json(plan) + "\n").encode("utf-8"))
                 sig = _read_remote_signature(ctx.remote_sig_fd)
                 canonical_message = json.dumps(plan, indent=2) + "\n"
                 envelope: dict[str, Any] = {"signature": sig, "message": canonical_message}
             else:
-                assert fido_identity is not None
-                key_label = Path(fido_identity).name
-                print(
-                    f"ks: using connected key {key_label}. Follow PIN and touch prompts.",
-                    file=ctx.stderr,
-                    flush=True,
+                confirm_fn = ctx.confirm_retry or (
+                    lambda msg: _default_confirm_retry(msg, ctx.stderr)
                 )
-                envelope = ctx.sign_plan(fido_identity, plan)
+                envelope = None  # type: ignore[assignment]
+                for attempt in range(1, MAX_SIGN_ATTEMPTS + 1):
+                    assert fido_identity is not None
+                    key_label = Path(fido_identity).name
+                    print(
+                        f"ks: using connected key {key_label}. Follow PIN and touch prompts.",
+                        file=ctx.stderr,
+                        flush=True,
+                    )
+                    try:
+                        envelope = ctx.sign_plan(fido_identity, plan)
+                        break
+                    except OperatorPlanError as exc:
+                        if attempt >= MAX_SIGN_ATTEMPTS or not confirm_fn(
+                            f"ks: YubiKey signing failed ({exc}). Retry ({attempt}/{MAX_SIGN_ATTEMPTS - 1})?"
+                        ):
+                            raise
+                        try:
+                            fido_identity = ctx.select_operator_key()
+                        except Exception:
+                            pass
+                assert envelope is not None
+            timings["sign"] = time.monotonic() - t_sign
 
             attestations: dict[str, str] = {}
 
             # 5. Execute 2PC operations (check, or verify [-> deferred build] -> apply).
             for op in operations:
                 if op == "apply" and use_deferred:
+                    t_build = time.monotonic()
                     try:
                         # Clear evaluated paths before realizing; verify built paths match approved paths.
                         for h in changed:
@@ -795,62 +891,99 @@ def operator_update(ctx: OperatorContext) -> int:
                     except Exception:
                         _cancel_hosts(ctx, verified_hosts)
                         raise
+                    timings["build+copy"] = time.monotonic() - t_build
 
                 if not clean_head_fn(ctx.repo_root, ctx.revision, ctx.offline):
                     if verified_hosts:
                         _cancel_hosts(ctx, verified_hosts)
                     raise OperatorPlanError(f"ks: stale or dirty checkout before {op}")
 
-                for h in changed:
-                    print(f"{h}: {op} signed plan", file=ctx.stderr, flush=True)
+                t_op = time.monotonic()
+
+                def _exec_op(h: str, _op: str = op) -> dict[str, Any]:
+                    print(f"{h}: {_op} signed plan", file=ctx.stderr, flush=True)
                     req = dict(envelope)
-                    req["op"] = op
+                    req["op"] = _op
                     if h == service_target:
                         req["bundle"] = bundle
-                    if op == "apply" and use_deferred and ctx.targets[h].os_needed:
+                    if _op == "apply" and use_deferred and ctx.targets[h].os_needed:
                         req["attestation"] = attestations[h]
                     try:
-                        result = ctx.operator_request(h, req)
+                        return ctx.operator_request(h, req)
                     except Exception as exc:
-                        if op == "verify" and use_deferred and verified_hosts:
-                            _cancel_hosts(ctx, verified_hosts)
-                        raise OperatorPlanError(
-                            f"{h}: {op} failed. Stop and inspect generations before retrying."
+                        raise HostApplyError(
+                            h,
+                            _op,
+                            f"{h}: {_op} failed. Stop and inspect generations before retrying.",
                         ) from exc
 
-                    if op == "check":
-                        if result.get("authenticated") != h:
-                            raise OperatorPlanError(f"{h}: check response did not authenticate {h}")
-                        print(f"{h}: hardware signature verified", file=ctx.stdout, flush=True)
-                    elif op == "verify":
-                        if result.get("verified") != h:
-                            if use_deferred and verified_hosts:
-                                _cancel_hosts(ctx, verified_hosts)
-                            raise OperatorPlanError(f"{h}: verify response did not verify {h}")
-                        verified_hosts.append(h)
-                    else:
-                        plan_view = ctx.targets[h]
-                        expected_path = (
-                            closures[h] if plan_view.os_needed else states[h].get("current")
-                        )
-                        if (
-                            result.get("applied") != h
-                            or result.get("mode") != plan_view.mode
-                            or result.get("staged") != expected_path
-                            or (plan_view.mode != "boot" and result.get("current") != expected_path)
-                        ):
-                            raise OperatorPlanError(f"{h}: unexpected apply receipt: {result}")
-                        if ctx.verbose:
-                            print(_compact_json(result), file=ctx.stdout, flush=True)
-
-                        if h == service_target:
-                            if result.get("services") != services_spec:
+                def _process_op_batch(batch: Sequence[str], _op: str = op) -> None:
+                    try:
+                        batch_results = _run_parallel(batch, _exec_op)
+                    except HostApplyError:
+                        if _op == "verify" and use_deferred and verified_hosts:
+                            _cancel_hosts(ctx, verified_hosts)
+                        raise
+                    for h in batch:
+                        result = batch_results[h]
+                        if _op == "check":
+                            if result.get("authenticated") != h:
                                 raise OperatorPlanError(
-                                    f"{h}: apply receipt missing expected services confirmation"
+                                    f"{h}: check response did not authenticate {h}"
                                 )
-                        if ctx.on_applied is not None:
-                            ctx.on_applied(h, plan_view, closures[h])
+                            print(f"{h}: hardware signature verified", file=ctx.stdout, flush=True)
+                        elif _op == "verify":
+                            if result.get("verified") != h:
+                                if use_deferred and verified_hosts:
+                                    _cancel_hosts(ctx, verified_hosts)
+                                raise HostApplyError(
+                                    h, _op, f"{h}: verify response did not verify {h}"
+                                )
+                            verified_hosts.append(h)
+                        else:
+                            plan_view = ctx.targets[h]
+                            expected_path = (
+                                closures[h] if plan_view.os_needed else states[h].get("current")
+                            )
+                            if (
+                                result.get("applied") != h
+                                or result.get("mode") != plan_view.mode
+                                or result.get("staged") != expected_path
+                                or (
+                                    plan_view.mode != "boot"
+                                    and result.get("current") != expected_path
+                                )
+                            ):
+                                raise HostApplyError(
+                                    h, _op, f"{h}: unexpected apply receipt: {result}"
+                                )
+                            if ctx.verbose:
+                                print(_compact_json(result), file=ctx.stdout, flush=True)
 
+                            if h == service_target:
+                                if result.get("services") != services_spec:
+                                    raise HostApplyError(
+                                        h,
+                                        _op,
+                                        f"{h}: apply receipt missing expected services confirmation",
+                                    )
+                            if ctx.on_applied is not None:
+                                ctx.on_applied(h, plan_view, closures[h])
+
+                if op == "apply":
+                    # Apply sequentially so a failure on one host halts before mutating later hosts
+                    # and every succeeded host records its receipt immediately.
+                    for h in changed:
+                        _process_op_batch([h])
+                else:
+                    _process_op_batch(changed)
+                timings[op] = time.monotonic() - t_op
+
+            total_s = time.monotonic() - t_run_start
+            if ctx.phase_timings is not None:
+                ctx.phase_timings.update(timings)
+                ctx.phase_timings["total"] = total_s
+            print(_format_timings(timings, total_s), file=ctx.stderr, flush=True)
             return 0
         finally:
             if attestor_dir is not None:
