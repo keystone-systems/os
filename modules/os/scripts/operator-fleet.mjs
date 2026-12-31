@@ -18,6 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { activate, readStatus } from "./fleet-activate.mjs";
 
@@ -778,7 +779,7 @@ if (
       process.stderr.write(message);
     }
     const tty = openSync("/dev/tty", "r");
-    const dir = mkdtempSync("/tmp/ks-operator-sign-");
+    const dir = mkdtempSync(tmpdir() + "/ks-operator-sign-");
     try {
       const file = dir + "/plan";
       writeFileSync(file, message, { mode: 0o600, flag: "wx" });

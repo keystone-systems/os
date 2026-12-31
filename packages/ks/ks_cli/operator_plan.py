@@ -30,6 +30,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
 
+from ks_cli import approval_handoff
+
 PROTOCOL_OS = "keystone-operator-os-v1"
 PROTOCOL_UPDATE = "keystone-operator-update-v2"
 PROTOCOL_CHECK = "keystone-operator-check-v1"
@@ -389,6 +391,11 @@ class OperatorContext:
     local_services_eligible: bool = False
     confirm_retry: Callable[[str], bool] | None = None
     phase_timings: dict[str, float] | None = None
+    initial_statuses: Mapping[str, Mapping[str, Any]] | None = None
+    handoff: approval_handoff.HandoffController | None = None
+    on_approval_ready: Callable[[], None] | None = None
+    on_approval_verified: Callable[[], None] | None = None
+    on_milestone: Callable[[str], None] | None = None
 
 
 def _default_confirm_retry(prompt: str, stderr: TextIO) -> bool:
@@ -402,7 +409,7 @@ def _default_confirm_retry(prompt: str, stderr: TextIO) -> bool:
         return False
 
 
-def _run_parallel(
+def run_parallel(
     items: Sequence[str],
     fn: Callable[[str], Any],
 ) -> dict[str, Any]:
@@ -418,6 +425,9 @@ def _run_parallel(
         for item in items:
             results[item] = futs[item].result()
     return results
+
+
+_run_parallel = run_parallel
 
 
 def _format_timings(timings: Mapping[str, float], total: float) -> str:
@@ -566,11 +576,24 @@ def operator_update(ctx: OperatorContext) -> int:
 
         t_run_start = time.monotonic()
         timings: dict[str, float] = {}
+        handoff = ctx.handoff or approval_handoff.HandoffController(
+            stderr=ctx.stderr,
+            on_milestone=ctx.on_milestone,
+        )
+        handoff.dispatch(
+            approval_handoff.StartPreparing(
+                fleet=ctx.fleet,
+                hosts=tuple(ctx.hosts),
+                deferred=False,
+            )
+        )
 
-        # 1. Collect host status in parallel (no key selection or YubiKey prompt yet).
+        # 1. Collect host status in parallel (reusing pre-fetched statuses when provided).
         t0 = time.monotonic()
 
         def _fetch_status(h: str) -> dict[str, Any]:
+            if ctx.initial_statuses is not None and h in ctx.initial_statuses:
+                return dict(ctx.initial_statuses[h])
             try:
                 return ctx.operator_request(h, {"op": "status"})
             except Exception as exc:
@@ -578,7 +601,7 @@ def operator_update(ctx: OperatorContext) -> int:
                     f"ks: {h} failed to return fleet status. No approval requested."
                 ) from exc
 
-        raw_statuses = _run_parallel(ctx.hosts, _fetch_status)
+        raw_statuses = run_parallel(ctx.hosts, _fetch_status)
         timings["status"] = time.monotonic() - t0
         for h in ctx.hosts:
             plan_view = ctx.targets[h]
@@ -792,22 +815,6 @@ def operator_update(ctx: OperatorContext) -> int:
                 raise OperatorPlanError("ks: stale or dirty checkout before signing")
 
             now = ctx.now_fn()
-            if ctx.check_auth:
-                print(
-                    "Authentication check only. This signature cannot activate any system.",
-                    file=ctx.stderr,
-                    flush=True,
-                )
-            else:
-                if hasattr(ctx.stderr, "isatty") and ctx.stderr.isatty():
-                    ctx.stderr.write("\a")
-                print("Ready for YubiKey approval.", file=ctx.stderr, flush=True)
-                print(
-                    "Review storage, backup coverage and rollback before signing. Unverified effects require manual review.",
-                    file=ctx.stderr,
-                    flush=True,
-                )
-
             ttl = DEFERRED_PLAN_TTL_SECONDS if use_deferred else PLAN_TTL_SECONDS
             plan: dict[str, Any] = {
                 "protocol": protocol,
@@ -820,38 +827,93 @@ def operator_update(ctx: OperatorContext) -> int:
             if attestor_pub is not None:
                 plan["attestor"] = attestor_pub
 
-            # 4. Sign the plan (locally via operator_client with interactive retry, or remotely over fd 3/4).
+            timings["auth_handoff"] = time.monotonic() - t_run_start
+            if ctx.on_approval_ready is not None:
+                ctx.on_approval_ready()
+
+            if ctx.check_auth:
+                print(
+                    "Authentication check only. This signature cannot activate any system.",
+                    file=ctx.stderr,
+                    flush=True,
+                )
+
+            # 4. Sign the plan via the Approval Handoff FSM (locally with retry, or remotely over fd 3/4).
             t_sign = time.monotonic()
             if ctx.remote_signature:
+                if not ctx.check_auth:
+                    handoff.dispatch(
+                        approval_handoff.PlanReady(
+                            key_label="remote-signer",
+                            plan_summary=f"{ctx.fleet} @ {ctx.revision[:12]}",
+                            hosts=tuple(changed),
+                            max_attempts=1,
+                        )
+                    )
                 os.write(ctx.remote_plan_fd, (_compact_json(plan) + "\n").encode("utf-8"))
                 sig = _read_remote_signature(ctx.remote_sig_fd)
                 canonical_message = json.dumps(plan, indent=2) + "\n"
                 envelope: dict[str, Any] = {"signature": sig, "message": canonical_message}
+                if not ctx.check_auth:
+                    handoff.dispatch(approval_handoff.SignerSucceeded())
             else:
                 confirm_fn = ctx.confirm_retry or (
                     lambda msg: _default_confirm_retry(msg, ctx.stderr)
                 )
-                envelope = None  # type: ignore[assignment]
-                for attempt in range(1, MAX_SIGN_ATTEMPTS + 1):
-                    assert fido_identity is not None
-                    key_label = Path(fido_identity).name
+                assert fido_identity is not None
+                key_label = Path(fido_identity).name
+                if not ctx.check_auth:
+                    handoff.dispatch(
+                        approval_handoff.PlanReady(
+                            key_label=key_label,
+                            plan_summary=f"{ctx.fleet} @ {ctx.revision[:12]}",
+                            hosts=tuple(changed),
+                            max_attempts=MAX_SIGN_ATTEMPTS,
+                        )
+                    )
+                else:
                     print(
                         f"ks: using connected key {key_label}. Follow PIN and touch prompts.",
                         file=ctx.stderr,
                         flush=True,
                     )
+                envelope = None  # type: ignore[assignment]
+                for attempt in range(1, MAX_SIGN_ATTEMPTS + 1):
+                    assert fido_identity is not None
                     try:
                         envelope = ctx.sign_plan(fido_identity, plan)
+                        if not ctx.check_auth:
+                            handoff.dispatch(approval_handoff.SignerSucceeded())
                         break
+                    except KeyboardInterrupt:
+                        if not ctx.check_auth and handoff.state not in approval_handoff.TERMINAL_STATES:
+                            handoff.dispatch(approval_handoff.Cancelled("interrupted by operator"))
+                        raise
                     except OperatorPlanError as exc:
-                        if attempt >= MAX_SIGN_ATTEMPTS or not confirm_fn(
+                        can_retry = attempt < MAX_SIGN_ATTEMPTS
+                        if not ctx.check_auth and handoff.state not in approval_handoff.TERMINAL_STATES:
+                            handoff.dispatch(
+                                approval_handoff.SignerFailed(
+                                    reason=str(exc),
+                                    can_retry=can_retry,
+                                )
+                            )
+                        if not can_retry or not confirm_fn(
                             f"ks: YubiKey signing failed ({exc}). Retry ({attempt}/{MAX_SIGN_ATTEMPTS - 1})?"
                         ):
+                            if not ctx.check_auth and handoff.state == approval_handoff.HandoffState.RETRY_PROMPT:
+                                handoff.dispatch(approval_handoff.RetryDeclined())
                             raise
                         try:
                             fido_identity = ctx.select_operator_key()
                         except Exception:
                             pass
+                        if not ctx.check_auth and handoff.state == approval_handoff.HandoffState.RETRY_PROMPT:
+                            handoff.dispatch(
+                                approval_handoff.RetryAccepted(
+                                    key_label=Path(fido_identity).name,
+                                )
+                            )
                 assert envelope is not None
             timings["sign"] = time.monotonic() - t_sign
 
@@ -970,22 +1032,35 @@ def operator_update(ctx: OperatorContext) -> int:
                             if ctx.on_applied is not None:
                                 ctx.on_applied(h, plan_view, closures[h])
 
+                if op == "verify" and not ctx.check_auth and handoff.state == approval_handoff.HandoffState.SIGNED:
+                    handoff.dispatch(approval_handoff.VerifyStarted())
+
                 if op == "apply":
                     # Apply sequentially so a failure on one host halts before mutating later hosts
                     # and every succeeded host records its receipt immediately.
                     for h in changed:
                         _process_op_batch([h])
                 else:
-                    _process_op_batch(changed)
+                    try:
+                        _process_op_batch(changed)
+                    except Exception as exc:
+                        if op == "verify" and not ctx.check_auth and handoff.state == approval_handoff.HandoffState.VERIFYING:
+                            handoff.dispatch(approval_handoff.VerifyFailed(str(exc)))
+                        raise
+                    if op == "verify" and not ctx.check_auth and handoff.state == approval_handoff.HandoffState.VERIFYING:
+                        handoff.dispatch(approval_handoff.VerifySucceeded(tuple(changed)))
+                        if ctx.on_approval_verified is not None:
+                            ctx.on_approval_verified()
                 timings[op] = time.monotonic() - t_op
 
+            total_s = time.monotonic() - t_run_start
+            print(_format_timings(timings, total_s), file=ctx.stderr, flush=True)
+            return 0
+        finally:
             total_s = time.monotonic() - t_run_start
             if ctx.phase_timings is not None:
                 ctx.phase_timings.update(timings)
                 ctx.phase_timings["total"] = total_s
-            print(_format_timings(timings, total_s), file=ctx.stderr, flush=True)
-            return 0
-        finally:
             if attestor_dir is not None:
                 shutil.rmtree(attestor_dir, ignore_errors=True)
     finally:

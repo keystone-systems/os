@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+out="${1:-$repo_root/ks-approval-handoff-preview}"
+mkdir -p "$out"
+out="$(cd "$out" && pwd)"
+tmp_base="${TMPDIR:-/var/tmp}"
+tmp="$(mktemp -d "$tmp_base/ks-approval-preview.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+
+export TMPDIR="$tmp_base"
+export CHROMIUM_PATH="${CHROMIUM_PATH:-$(nix build --inputs-from . nixpkgs#chromium --no-link --print-out-paths)/bin/chromium}"
+# shellcheck disable=SC2016
+export FONTCONFIG_FILE="${FONTCONFIG_FILE:-$(nix build --impure --no-link --print-out-paths --expr '
+  let pkgs = (builtins.getFlake (toString ./.)).inputs.nixpkgs.legacyPackages.${builtins.currentSystem};
+  in pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }')}"
+export PREVIEW_FONT="${PREVIEW_FONT:-$(nix build --inputs-from . nixpkgs#dejavu_fonts --no-link --print-out-paths)/share/fonts/truetype/DejaVuSansMono.ttf}"
+
+mkdir -p "$out"
+python3 -IB tests/cli-preview/approval_handoff_swtpm.py "$out"
+
+cp -r tests/cli-preview/. "$tmp/"
+cd "$tmp"
+npm ci --ignore-scripts --no-audit --no-fund >/dev/null
+node render.cjs "$out/frames" "$out" "$out/expectations.json"
+echo "Approval handoff swtpm + screenshot validation PASSED: $out"
+ls -la "$out"/*.png "$out/swtpm-receipt.json"

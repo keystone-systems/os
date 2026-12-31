@@ -418,6 +418,7 @@ def resolve_os_closure(
     repo_root: Path,
     host: str,
     config_path: Path | None = None,
+    realize: bool = True,
 ) -> str | None:
     """Attempt zero-eval OS closure resolution via the signed OS cache channel.
 
@@ -600,7 +601,7 @@ def resolve_os_closure(
             f"manifest expired: age {int(age)}s exceeds maxAgeSeconds {max_age_seconds}s"
         )
 
-    if not Path(store_path).exists():
+    if realize and not Path(store_path).exists():
         copy_res = subprocess.run(
             [
                 "nix",
@@ -620,9 +621,10 @@ def resolve_os_closure(
                 f"nix copy --option require-sigs true failed for {store_path} from {substituter}"
             )
 
-    print(
-        f"{host}: resolved OS closure from signed cache ({store_path}, zero-eval)",
-        file=sys.stderr,
-        flush=True,
-    )
+    if realize:
+        print(
+            f"{host}: resolved OS closure from signed cache ({store_path}, zero-eval)",
+            file=sys.stderr,
+            flush=True,
+        )
     return store_path

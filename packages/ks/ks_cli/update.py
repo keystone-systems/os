@@ -38,7 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, TextIO
 
-from ks_cli import heartbeat, operator_plan, signed_cache
+from ks_cli import approval_handoff, flow_metrics, heartbeat, operator_plan, preflight, signed_cache
 from ks_cli.sudo_session import SudoSessionManager
 
 UpdateMode = Literal["switch", "boot", "test", "build"]
@@ -133,7 +133,8 @@ Options:
   --wait-ci           Wait for an in-flight CI build before building locally
   --local-build       Skip waiting for an in-flight CI build on HEAD
   --check-auth        Check the selected access path without building or deploying
-  --dry-run           Print the plan per host; mutates nothing and runs no Nix
+  --dry-run           Run read-only preflight checks and print the plan; mutates nothing
+  --json              Emit machine-readable flow timing and preflight diagnostics JSON to stdout
   --diff              Preview closure, unit, and service changes without switching
   --review            With --diff, run non-blocking deterministic security review
   --review-llm        With --diff, also request advisory LLM review over sanitized facts
@@ -204,6 +205,7 @@ class Config:
     raw_hosts: tuple[str, ...]
     extra_args: tuple[str, ...]
     headless_fallback_notice: bool = False
+    json_output: bool = False
 
 
 class DefaultIntegration:
@@ -479,6 +481,7 @@ def parse_args(
     review_mode: ReviewMode = "none"
     force = False
     verbose = False
+    json_output = False
     store_path = ""
     raw_hosts: list[str] = []
     extra_args: list[str] = []
@@ -554,6 +557,8 @@ def parse_args(
             force = True
         elif arg in ("--verbose", "-v"):
             verbose = True
+        elif arg == "--json":
+            json_output = True
         elif arg == "--dirty":
             pass  # Compatibility only. Local edits require --dev.
         elif arg == "--store-path":
@@ -696,6 +701,9 @@ def parse_args(
             raise CliUsageError("ks: use --check-auth alone with optional targets")
         force = True
 
+    if json_output and not dry_run:
+        raise CliUsageError("ks: --json is currently supported with --dry-run")
+
     if review_mode != "none" and not preview:
         raise CliUsageError("ks: --review/--review-llm requires --diff")
 
@@ -752,6 +760,7 @@ def parse_args(
         raw_hosts=tuple(raw_hosts),
         extra_args=tuple(extra_args),
         headless_fallback_notice=headless_fallback_notice,
+        json_output=json_output,
     )
 
 
@@ -873,14 +882,37 @@ class UpdateRunner:
         self._temp_dirs: list[Path] = []
         self._remote_gcroots: list[tuple[str, str]] = []
         self._nix_args: list[str] = []
-        self._phase_s: dict[str, float] = {
+        self._phase_s: dict[str, float | None] = {
             "planMs": 0.0,
             "ciWaitMs": 0.0,
             "buildMs": 0.0,
             "activateMs": 0.0,
+            "approvalReadyMs": None,
+            "authHandoffMs": None,
+            "approvalSignMs": None,
+            "approvalVerifiedMs": None,
         }
+        self._run_started: float = time.monotonic()
+        self.flow = flow_metrics.FlowTracker()
+        self._deferred_eligible: bool = False
+        self._dry_run_hosts: dict[str, dict[str, Any]] = {}
         self._active_phase: list[list[Any]] = []
         self._cache_misses: set[str] = set()
+
+    def _record_milestone(self, name: str) -> None:
+        self.flow.mark_milestone(name)
+        elapsed = max(0.0, time.monotonic() - self._run_started)
+        if name == "approvalReady" and self._phase_s["approvalReadyMs"] is None:
+            self._phase_s["approvalReadyMs"] = elapsed
+        elif name == "authHandoff" and self._phase_s["authHandoffMs"] is None:
+            self._phase_s["authHandoffMs"] = elapsed
+        elif name == "signed":
+            handoff_t = self._phase_s["authHandoffMs"]
+            self._phase_s["approvalSignMs"] = (
+                max(0.0, elapsed - handoff_t) if handoff_t is not None else elapsed
+            )
+        elif name == "approvalVerified":
+            self._phase_s["approvalVerifiedMs"] = elapsed
 
     @contextmanager
     def _time_phase(self, key: str) -> Iterator[None]:
@@ -1295,7 +1327,7 @@ class UpdateRunner:
                 res = ""
             return res or "unknown"
         target, ssh_opts = self._ssh_setup(host)
-        strict = self.hardware_key_ssh or self.signed_plan
+        strict = (self.hardware_key_ssh or self.signed_plan) and not self.cfg.dry_run
         proc = subprocess.run(
             ["ssh", *ssh_opts, target, "readlink", "-f", "/run/current-system"],
             capture_output=True,
@@ -1314,7 +1346,7 @@ class UpdateRunner:
             )
             return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unknown"
         target, ssh_opts = self._ssh_setup(host)
-        strict = self.hardware_key_ssh or self.signed_plan
+        strict = (self.hardware_key_ssh or self.signed_plan) and not self.cfg.dry_run
         proc = subprocess.run(
             ["ssh", *ssh_opts, target, "readlink", "-e", "/nix/var/nix/profiles/system"],
             capture_output=True,
@@ -1327,8 +1359,14 @@ class UpdateRunner:
 
     def _compute_plans(self) -> None:
         cfg = self.cfg
-        targets_info: list[tuple[str, str, str, str]] = []
-        for host in self.hosts:
+        # Pre-initialize shared inventory and SSH control socket directory before
+        # fanning out parallel workers so threads never race on `_socket_dir`.
+        if any(h != self.local_host for h in self.hosts):
+            self._host_inventory()
+            if self._socket_dir is None:
+                self._socket_dir = Path(tempfile.mkdtemp(prefix="ks-ssh."))
+
+        def _read_generations(host: str) -> tuple[str, str]:
             mode = self.modes[host]
             current_sys = ""
             staged_sys = ""
@@ -1336,6 +1374,13 @@ class UpdateRunner:
                 current_sys = self._read_current_system(host)
             if not cfg.services_only and mode == "boot" and not cfg.store_path:
                 staged_sys = self._read_staged_system(host)
+            return current_sys, staged_sys
+
+        generations = operator_plan.run_parallel(self.hosts, _read_generations)
+        targets_info: list[tuple[str, str, str, str]] = []
+        for host in self.hosts:
+            mode = self.modes[host]
+            current_sys, staged_sys = generations[host]
             self.current_systems[host] = current_sys
             targets_info.append((host, mode, current_sys or "unknown", staged_sys or "unknown"))
 
@@ -1439,22 +1484,31 @@ class UpdateRunner:
         if self._has_local_services(host):
             self.integration.apply_local_services(self.repo_root, host, stderr=sys.stderr)
 
-    def _try_signed_os_cache(self, host: str) -> str | None:
+    def _try_signed_os_cache(self, host: str, *, realize: bool = True) -> str | None:
         cfg = self.cfg
         if cfg.dev_mode or cfg.offline or cfg.local_build or cfg.store_path or cfg.extra_args:
             return None
-        if host in self._signed_os_closures:
+        if realize and host in self._signed_os_closures:
             return self._signed_os_closures[host]
         with self._time_phase("buildMs"):
             try:
-                path = signed_cache.resolve_os_closure(repo_root=self.repo_root, host=host)
+                path = (
+                    signed_cache.resolve_os_closure(repo_root=self.repo_root, host=host)
+                    if realize
+                    else signed_cache.resolve_os_closure(
+                        repo_root=self.repo_root, host=host, realize=False
+                    )
+                )
                 if path is not None:
-                    self._signed_os_closures[host] = path
+                    if realize:
+                        self._signed_os_closures[host] = path
                     self._cache_misses.discard(host)
                 else:
                     self._cache_misses.add(host)
                 return path
             except signed_cache.SignedCacheVerificationError as exc:
+                if not realize:
+                    raise
                 print(f"ks: {host}: signed OS cache verification failed (fail closed): {exc}", file=sys.stderr, flush=True)
                 sys.exit(1)
 
@@ -2007,54 +2061,120 @@ class UpdateRunner:
                 warn("advisory preview review failed (non-blocking)")
         return preview_rc
 
-    def _run_signed_plan(self) -> int:
-        def _op_request(host: str, payload: Any) -> dict[str, Any]:
-            raw_in = json.dumps(payload, separators=(",", ":"))
-            if host == self.local_host:
-                res = subprocess.run(
-                    [self.operator_client, "request"],
-                    input=raw_in,
-                    capture_output=True,
-                    text=True,
-                    check=False,
+    def _operator_request(self, host: str, payload: Any) -> dict[str, Any]:
+        raw_in = json.dumps(payload, separators=(",", ":"))
+        if host == self.local_host:
+            res = subprocess.run(
+                [self.operator_client, "request"],
+                input=raw_in,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        else:
+            target, ssh_opts = self._ssh_setup(host)
+            res = subprocess.run(
+                ["ssh", *ssh_opts, target, "/run/current-system/sw/bin/ks-operator-fleet", "request"],
+                input=raw_in,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        if res.returncode != 0:
+            if res.stderr:
+                sys.stderr.write(res.stderr)
+                sys.stderr.flush()
+            raise RuntimeError(f"operator request failed on {host} (rc={res.returncode})")
+        try:
+            return json.loads(res.stdout)
+        except ValueError as exc:
+            raise operator_plan.OperatorPlanError("ks: invalid JSON from fleet operator") from exc
+
+    def _run_dry_run(self) -> int:
+        """Execute read-only preflight checks and emit flow timings + diagnostics."""
+        cfg = self.cfg
+        if self.signed_plan:
+            service_host = getattr(self.integration, "service_host", None)
+            with self.flow.span("preflight"):
+                self._dry_run_hosts, self._deferred_eligible = preflight.run_signed_dry_run_preflight(
+                    repo_root=self.repo_root,
+                    fleet=self.fleet_name,
+                    revision=self.revision or self._git_head(),
+                    hosts=self.hosts,
+                    modes=self.modes,
+                    plans=self.plans,
+                    operator_client=self.operator_client,
+                    offline=cfg.offline,
+                    remote_signature=cfg.remote_signature,
+                    local_build=cfg.local_build,
+                    service_host=service_host,
+                    operator_request=self._operator_request,
+                    select_operator_key=lambda: self.select_operator_key(announce=False),
+                    probe_signed_cache=lambda h: self._try_signed_os_cache(h, realize=False),
+                    tracker=self.flow,
                 )
-            else:
-                target, ssh_opts = self._ssh_setup(host)
-                res = subprocess.run(
-                    ["ssh", *ssh_opts, target, "/run/current-system/sw/bin/ks-operator-fleet", "request"],
-                    input=raw_in,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-            if res.returncode != 0:
-                if res.stderr:
-                    sys.stderr.write(res.stderr)
-                    sys.stderr.flush()
-                raise RuntimeError(f"operator request failed on {host} (rc={res.returncode})")
-            try:
-                return json.loads(res.stdout)
-            except ValueError as exc:
-                raise operator_plan.OperatorPlanError("ks: invalid JSON from fleet operator") from exc
+        else:
+            self._dry_run_hosts = {
+                h: {
+                    "mode": self.modes[h],
+                    "osNeeded": bool(self.plans[h].os_needed),
+                    "osReason": str(self.plans[h].os_reason),
+                    "svcComponents": list(self.plans[h].svc_components),
+                    "current": self.current_systems.get(h, ""),
+                }
+                for h in self.hosts
+            }
+
+        ok = self.flow.error_count == 0
+        if cfg.json_output:
+            phases_ms = {
+                k: (None if v is None else int(round(v * 1000)))
+                for k, v in self._phase_s.items()
+            }
+            report = self.flow.to_report(
+                ok=ok,
+                dry_run=True,
+                fleet=self.fleet_name,
+                revision=self.revision or self._git_head(),
+                signed_plan=bool(self.signed_plan),
+                deferred_eligible=self._deferred_eligible,
+                hosts=self._dry_run_hosts,
+                phases_ms=phases_ms,
+            )
+            sys.stdout.write(json.dumps(report, indent=2) + "\n")
+            sys.stdout.flush()
+        else:
+            summary = flow_metrics.render_flow_summary(self.flow, title="ks: dry-run timing")
+            if summary:
+                print(summary, file=sys.stderr, flush=True)
+        return 0 if ok else 1
+
+    def _run_signed_plan(
+        self,
+        *,
+        on_approval_ready: Callable[[], None] | None = None,
+        on_approval_verified: Callable[[], None] | None = None,
+    ) -> int:
+        _op_request = self._operator_request
+
+        handoff_controller = approval_handoff.HandoffController(
+            stderr=sys.stderr,
+            on_milestone=self._record_milestone,
+        )
 
         def _sign_plan(identity: str, plan_obj: Any) -> dict[str, Any]:
             sign_env = dict(os.environ)
             if not self.cfg.verbose:
                 sign_env["KS_QUIET"] = "1"
-            res = subprocess.run(
-                [self.operator_client, "sign", identity],
-                input=json.dumps(plan_obj, separators=(",", ":")),
-                stdout=subprocess.PIPE,
-                text=True,
-                env=sign_env,
-                check=False,
-            )
-            if res.returncode != 0:
-                raise operator_plan.OperatorPlanError("ks: signing failed or cancelled")
             try:
-                return json.loads(res.stdout)
-            except ValueError as exc:
-                raise operator_plan.OperatorPlanError("ks: invalid JSON from fleet operator") from exc
+                return approval_handoff.sign_plan_with_pty_handoff(
+                    [self.operator_client, "sign", identity],
+                    json.dumps(plan_obj, separators=(",", ":")),
+                    handoff_controller,
+                    env=sign_env,
+                )
+            except RuntimeError as exc:
+                raise operator_plan.OperatorPlanError(f"ks: {exc}") from exc
 
         def _digest_closure(path: str) -> str:
             return subprocess.check_output(
@@ -2107,6 +2227,7 @@ class UpdateRunner:
         if signed_hosts:
             print("Signed fleet plan. Review the selected changes before approval.", file=sys.stderr)
         service_host = getattr(self.integration, "service_host", None)
+        op_timings: dict[str, float] = {}
         ctx = operator_plan.OperatorContext(
             repo_root=self.repo_root,
             fleet=self.fleet_name,
@@ -2135,25 +2256,62 @@ class UpdateRunner:
             on_applied=_on_applied,
             verbose=self.cfg.verbose,
             local_services_eligible=bool(local_services),
+            handoff=handoff_controller,
+            on_approval_ready=on_approval_ready,
+            on_approval_verified=on_approval_verified,
+            on_milestone=self._record_milestone,
+            phase_timings=op_timings,
         )
         try:
-            rc = operator_plan.operator_update(ctx)
+            with self.flow.span("signed_plan"):
+                rc = operator_plan.operator_update(ctx)
             if rc == 0 and not self.cfg.dry_run:
-                for host in local_services:
-                    self._apply_local_services(host)
+                if local_services:
+                    with self.flow.span("local_services"):
+                        for host in local_services:
+                            self._apply_local_services(host)
             return rc
         except operator_plan.EnrollmentMismatchError as exc:
+            self.flow.add_diagnostic(
+                "ENROLLMENT_MISMATCH",
+                "error",
+                str(exc).splitlines()[0],
+            )
             print(str(exc), file=sys.stderr, flush=True)
             fallback_hosts = [c.host for c in exc.changes]
             return self._maybe_sudo_os_fallback(fallback_hosts)
         except operator_plan.HostApplyError as exc:
+            self.flow.add_diagnostic(
+                f"HOST_{exc.op.upper()}_FAILED",
+                "error",
+                str(exc),
+                host=exc.host,
+            )
             print(str(exc), file=sys.stderr, flush=True)
             if exc.op in ("verify", "apply"):
                 return self._maybe_sudo_os_fallback([exc.host])
             return 1
         except operator_plan.OperatorPlanError as exc:
+            self.flow.add_diagnostic("OPERATOR_PLAN_ERROR", "error", str(exc))
             print(str(exc), file=sys.stderr, flush=True)
             return 1
+        finally:
+            total_op_ms = sum(
+                int(round(dur_s * 1000))
+                for name, dur_s in op_timings.items()
+                if name not in ("total", "auth_handoff")
+            )
+            cursor_ms = max(0, self.flow.elapsed_ms() - total_op_ms)
+            for phase_name, dur_s in op_timings.items():
+                if phase_name in ("total", "auth_handoff"):
+                    continue
+                dur_ms = int(round(dur_s * 1000))
+                self.flow.record_span(
+                    f"op.{phase_name}",
+                    start_ms=cursor_ms,
+                    duration_ms=dur_ms,
+                )
+                cursor_ms += dur_ms
 
     def _maybe_sudo_os_fallback(self, fallback_hosts: Sequence[str]) -> int:
         """Offer an explicit interactive per-host --sudo --os-only recovery without retyping flags."""
@@ -2480,9 +2638,15 @@ class UpdateRunner:
                 "cacheHits": sorted(self._signed_os_closures),
                 "cacheMisses": sorted(self._cache_misses),
                 "phasesMs": {
-                    **{k: int(round(v * 1000)) for k, v in self._phase_s.items()},
+                    **{
+                        k: int(round(v * 1000))
+                        for k, v in self._phase_s.items()
+                        if v is not None
+                    },
                     "totalMs": int(round(max(0.0, time.monotonic() - started) * 1000)),
                 },
+                "spans": [s.to_dict() for s in self.flow.spans],
+                "diagnostics": [d.to_dict() for d in self.flow.diagnostics],
             }
             _append_timing_receipt(record, path=target)
         except Exception:
@@ -2490,6 +2654,8 @@ class UpdateRunner:
 
     def _run_update(self) -> int:
         run_started = time.monotonic()
+        self._run_started = run_started
+        self.flow = flow_metrics.FlowTracker()
         exit_code = 1
         try:
             exit_code = self._run_update_inner()
@@ -2512,29 +2678,47 @@ class UpdateRunner:
         nix_cache_args = tuple(getattr(self.integration, "nix_cache_args", ()) or ())
         self._nix_args = list(NIX_OFFLINE_ARGS if cfg.offline else nix_cache_args)
 
-        self._resolve_targets_and_modes()
+        with self.flow.span("resolve"):
+            self._resolve_targets_and_modes()
         if cfg.headless_fallback_notice and not self.signed_plan:
             print(
                 "ks: headless/remote terminal detected (no local USB security key); using --sudo.",
                 file=sys.stderr,
                 flush=True,
             )
-        with self._time_phase("planMs"):
+        with self._time_phase("planMs"), self.flow.span("plan"):
             self._compute_plans()
 
         if cfg.preview:
             return self._run_preview()
 
-        self._wait_for_ci_if_needed()
+        if cfg.dry_run:
+            return self._run_dry_run()
+
+        with self.flow.span("ci_wait"):
+            self._wait_for_ci_if_needed()
 
         before_heartbeats: dict[str, heartbeat.HostHeartbeat] | None = None
         if self.signed_plan:
-            if self._should_capture_heartbeat():
-                before_heartbeats = self._capture_fleet_heartbeats()
+            # Capture pre-activation heartbeats strictly AFTER YubiKey approval &
+            # verification (off the pre-auth critical path, with zero background
+            # thread fork hazard during PTY signing) and strictly BEFORE `apply`.
+            def _capture_before_heartbeats() -> None:
+                nonlocal before_heartbeats
+                if before_heartbeats is None and self._should_capture_heartbeat():
+                    try:
+                        with self.flow.span("heartbeat_before"):
+                            before_heartbeats = self._capture_fleet_heartbeats()
+                    except Exception:
+                        before_heartbeats = None
+
             with (nullcontext() if cfg.prepare_only else self._time_phase("activateMs")):
-                rc = self._run_signed_plan()
+                rc = self._run_signed_plan(
+                    on_approval_verified=_capture_before_heartbeats,
+                )
             if rc == 0 and before_heartbeats is not None:
-                after_heartbeats = self._capture_fleet_heartbeats()
+                with self.flow.span("heartbeat_after"):
+                    after_heartbeats = self._capture_fleet_heartbeats()
                 table = heartbeat.render_heartbeat_delta(
                     before_heartbeats, after_heartbeats, host_order=self.hosts
                 )
@@ -2685,6 +2869,8 @@ def cmd_update(
 
         try:
             return runner.run()
+        except KeyboardInterrupt:
+            return 130
         except subprocess.CalledProcessError as exc:
             return exc.returncode or 1
         except RuntimeError as exc:
