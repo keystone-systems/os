@@ -1116,6 +1116,19 @@ in
       ];
     })
 
+    (mkIf (cfg.enable && config.services.automatic-timezoned.enable) {
+      # The system demo agent must work before login, even when GNOME
+      # disables the session demo agent. Keep the option's default agents.
+      services.geoclue2.whitelistedAgents = options.services.geoclue2.whitelistedAgents.default ++ [
+        "geoclue-demo-agent"
+      ];
+
+      systemd.services.automatic-timezoned.serviceConfig = {
+        Restart = mkDefault "on-failure";
+        RestartSec = mkDefault "30s";
+      };
+    })
+
     (optionalAttrs (options ? home-manager) {
       home-manager.backupFileExtension = mkIf cfg.enable (mkDefault "hm-backup");
     })

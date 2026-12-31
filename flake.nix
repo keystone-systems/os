@@ -239,6 +239,9 @@
           smartEnduranceEvaluation = import ./tests/module/smart-endurance-evaluation.nix {
             inherit pkgs lib self;
           };
+          automaticTimezonedEvaluation = import ./tests/module/automatic-timezoned-evaluation.nix {
+            inherit pkgs lib self;
+          };
           airplayEvaluation = import ./tests/module/airplay-evaluation.nix {
             inherit pkgs lib self;
           };
@@ -326,6 +329,7 @@
           encrypted-pools-evaluation = encryptedPoolsEvaluation;
           trust-collector-evaluation = trustCollectorEvaluation;
           smart-endurance-evaluation = smartEnduranceEvaluation;
+          automatic-timezoned-evaluation = automaticTimezonedEvaluation;
           airplay-evaluation = airplayEvaluation;
           ssh-ca-evaluation = sshCaEvaluation;
           template-evaluation = templateEvaluation;
