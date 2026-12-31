@@ -53,11 +53,13 @@ in
   };
 
   config = lib.mkIf (osCfg.enable && cfg.enable) {
-    warnings = lib.optional (!config.services.prometheus.exporters.node.enable) ''
-      keystone.os.observability.smartMetrics is enabled while services.prometheus.exporters.node
-      is disabled; ensure an external node-exporter (e.g. Kubernetes DaemonSet) mounts
-      ${textfileDirectory} to scrape smartmon.prom.
-    '';
+    warnings =
+      lib.optional (!config.services.prometheus.exporters.node.enable && !config.services.alloy.enable)
+        ''
+          keystone.os.observability.smartMetrics is enabled while node-exporter and Grafana Alloy
+          are disabled. Ensure an external collector (e.g. a Kubernetes DaemonSet) scrapes
+          smartmon.prom from ${textfileDirectory}.
+        '';
 
     environment.systemPackages = [ pkgs.smartmontools ];
 

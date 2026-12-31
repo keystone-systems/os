@@ -1051,13 +1051,13 @@ in
         enable = true;
         nssmdns4 = true;
         nssmdns6 = true;
-        publish = {
-          enable = true;
-          addresses = true;
-          domain = true;
-          hinfo = true;
-          userServices = true;
-          workstation = true;
+        settings.publish = {
+          disable-publishing = mkDefault false;
+          disable-user-service-publishing = mkDefault false;
+          publish-addresses = true;
+          publish-domain = true;
+          publish-hinfo = true;
+          publish-workstation = true;
         };
       };
 

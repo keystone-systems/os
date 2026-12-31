@@ -74,7 +74,14 @@ let
   overriddenBackend =
     builtins.fromJSON
       overridden.config.environment.etc."keystone/virtual-machine-backend.json".text;
-  udevLines = lib.splitString "\n" udev;
+  hasUserRule =
+    dataset: user: rules:
+    let
+      match = ''RESULT=="${dataset}/users/${user}/*"'';
+      action = ''OWNER="root", MODE="0600", RUN+="${pkgs.acl}/bin/setfacl --set u::rw,u:${user}:rw,g::---,o::--- $devnode"'';
+      matchingRules = builtins.filter (lib.hasInfix match) (lib.splitString "\n" rules);
+    in
+    builtins.length matchingRules == 1 && lib.hasSuffix action (builtins.head matchingRules);
 in
 assert defaults.config.keystone.os.hypervisor.zvolStorage.enable;
 assert defaults.config.keystone.os.hypervisor.zvolStorage.quota == "500G";
@@ -90,11 +97,10 @@ assert
   !(
     lib.hasInfix "send" delegation || lib.hasInfix "receive" delegation || lib.hasInfix "key" delegation
   );
-assert lib.hasInfix "rpool/crypt/vms/users/alice/*" udev;
-assert lib.hasInfix ''OWNER="alice", MODE="0600"'' udev;
-assert builtins.length (builtins.filter (line: lib.hasInfix ''OWNER="alice"'' line) udevLines) == 1;
-assert builtins.length (builtins.filter (line: lib.hasInfix ''OWNER="bob"'' line) udevLines) == 1;
-assert !(lib.hasInfix ''OWNER="alice"'' (builtins.elemAt udevLines 1));
+assert hasUserRule "rpool/crypt/vms" "alice" udev;
+assert hasUserRule "rpool/crypt/vms" "bob" udev;
+assert hasUserRule "rpool/crypt/scratch-vms" "alice" overridden.config.services.udev.extraRules;
+assert !(lib.hasInfix ''OWNER="alice"'' udev || lib.hasInfix ''OWNER="bob"'' udev);
 assert !(lib.hasInfix "rpool/credstore" udev);
 assert
   overridden.config.keystone.os.storage.zfs.datasets."rpool/crypt/scratch-vms".properties.quota

@@ -191,8 +191,10 @@ in
         '') zvolUsers;
       };
 
+      # Reset ownership on change events for devices created by the old rule.
+      # Replace the ACL so only the dataset's user gets access without a logind seat.
       services.udev.extraRules = concatMapStringsSep "\n" (user: ''
-        KERNEL=="zd*", SUBSYSTEM=="block", ACTION=="add|change", PROGRAM=="${config.boot.zfs.package}/lib/udev/zvol_id $devnode", RESULT=="${zvolCfg.dataset}/users/${user}/*", OWNER="${user}", MODE="0600"
+        KERNEL=="zd*", SUBSYSTEM=="block", ACTION=="add|change", PROGRAM=="${config.boot.zfs.package}/lib/udev/zvol_id $devnode", RESULT=="${userDataset user}/*", OWNER="root", MODE="0600", RUN+="${pkgs.acl}/bin/setfacl --set u::rw,u:${user}:rw,g::---,o::--- $devnode"
       '') zvolUsers;
 
       # qemu:///session starts per-user virtqemud/QEMU processes; it does not

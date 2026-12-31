@@ -688,7 +688,9 @@ let
           }
         ];
       };
-      actualAvahi = result.config.services.avahi.enable;
+      avahi = result.config.services.avahi;
+      publish = avahi.settings.publish;
+      avahiWarnings = lib.filter (lib.hasInfix "services.avahi.publish.") result.config.warnings;
       actualResolved = result.config.services.resolved.enable;
       actualResolvedMdns = result.config.services.resolved.settings.Resolve.MulticastDNS;
       actualNetworkManagerDns = result.config.networking.networkmanager.dns;
@@ -700,7 +702,14 @@ let
         else
           null;
       ok =
-        actualAvahi == avahiEnable
+        avahi.enable == avahiEnable
+        && publish.publish-addresses == avahiEnable
+        && publish.publish-domain == avahiEnable
+        && publish.publish-hinfo == avahiEnable
+        && publish.publish-workstation == avahiEnable
+        && publish.disable-publishing != avahiEnable
+        && publish.disable-user-service-publishing != avahiEnable
+        && avahiWarnings == [ ]
         && actualResolved == resolvedEnable
         && actualResolvedMdns == false
         && actualNetworkManagerDns == expectedNetworkManagerDns
@@ -709,7 +718,9 @@ let
     pkgs.runCommand "mdns-ownership-${name}" { } ''
       ${lib.optionalString (!ok) ''
         echo "FAIL: mDNS ownership ${name} did not match its expected state" >&2
-        echo 'avahi=${builtins.toJSON actualAvahi}' >&2
+        echo 'avahi=${builtins.toJSON avahi.enable}' >&2
+        echo 'avahiPublish=${builtins.toJSON publish}' >&2
+        printf '%s\n' ${lib.escapeShellArg (builtins.toJSON avahiWarnings)} >&2
         echo 'resolved=${builtins.toJSON actualResolved}' >&2
         echo 'resolvedMdns=${builtins.toJSON actualResolvedMdns}' >&2
         echo 'networkManagerDns=${builtins.toJSON actualNetworkManagerDns}' >&2
@@ -800,6 +811,34 @@ let
       touch $out
     '';
 
+  assertSmartMetricsWarning =
+    name:
+    {
+      alloy,
+      node,
+      warning,
+    }:
+    let
+      result = nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          self.nixosModules.operating-system
+          adminBase
+          {
+            system.stateVersion = "25.05";
+            keystone.os.observability.smartMetrics.enable = true;
+            services.alloy.enable = alloy;
+            services.prometheus.exporters.node.enable = node;
+          }
+        ];
+      };
+      hasWarning = lib.any (lib.hasInfix "keystone.os.observability.smartMetrics is enabled") result.config.warnings;
+    in
+    assert lib.assertMsg (hasWarning == warning) "Unexpected SMART metrics warning state for ${name}";
+    pkgs.runCommand "smart-metrics-warning-${name}" { } ''
+      touch "$out"
+    '';
+
   tests = {
     release-bootstrap-enabled = assertReleaseBootstrap "enabled" true;
     release-bootstrap-disabled = assertReleaseBootstrap "disabled" false;
@@ -820,6 +859,21 @@ let
       avahiEnable = false;
       resolvedEnable = false;
       networkManagerEnable = false;
+    };
+    smart-metrics-warning-alloy = assertSmartMetricsWarning "alloy" {
+      alloy = true;
+      node = false;
+      warning = false;
+    };
+    smart-metrics-warning-node = assertSmartMetricsWarning "node" {
+      alloy = false;
+      node = true;
+      warning = false;
+    };
+    smart-metrics-warning-no-local-collector = assertSmartMetricsWarning "no-local-collector" {
+      alloy = false;
+      node = false;
+      warning = true;
     };
     zfs-power-policy-rejected =
       assertHasFailingAssertion "zfs-power-policy" "Suspend-then-hibernate requires non-ZFS LVM storage."
