@@ -173,6 +173,18 @@ ks switch                   # Fast deploy current local state
 ks hardware-key doctor      # Audit hardware-key state against a host
 ```
 
+### Full rollout, reboot, and post-rollout fleet audit
+
+Before cutting a Release Candidate or publishing release announcements after a major Keystone rollout, contributors and operators MUST complete a full fleet convergence pass:
+
+1. **Bump and lock consumer inputs:** Update the consumer flake lock (`nix flake update keystone` or `ks update --lock`) so every host builds the same `ks` Python CLI and OS/desktop/terminal/services revision.
+2. **Update every host in the fleet:** Run `ks update` across all fleet hosts (workstations, laptops, servers/NAS, and offsite/VPS nodes) — no host may remain on a stale generation.
+3. **Reboot every host in the fleet:** After the update, reboot each host and verify that `/run/current-system` resolves to the same generation as `/nix/var/nix/profiles/system`.
+4. **Post-reboot fleet health audit:** Verify across every host and cluster before sign-off:
+   - Zero failed systemd units (`systemctl --failed`) and zero unexpected failing Kubernetes pods/CronJobs.
+   - Error logs and alert rates are clean/down in Loki and Prometheus.
+   - The default `ks.systems/services` Prometheus/observability stack fits comfortably within a **16 GiB RAM** minimum host target (verify smallest-viable host memory/CPU headroom before tagging an RC).
+
 ### E2E testing
 
 `bin/test-e2e` runs a VM test pipeline from the keystone repo.  It

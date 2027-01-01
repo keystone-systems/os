@@ -49,7 +49,7 @@ host explicitly, or use `ks update --client` for the current user's home.
 
 ## Packages
 
-- `packages/ks/` — Keystone CLI (shell): build, deploy, approve, secrets, hardware-key
+- `packages/ks/` — Keystone CLI (stdlib Python `ks_cli` / `ks.py`): build, deploy, approve, secrets, hardware-key
 - `ks.systems/terminal` input — Terminal packages and editable starter templates
 - `packages/keystone-ha/` — Home-assistant integration
 
