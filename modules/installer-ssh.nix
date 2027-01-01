@@ -217,7 +217,7 @@ in
     '';
     services.avahi = {
       enable = true;
-      publish.enable = true;
+      settings.publish.disable-publishing = false;
       extraServiceFiles.keystone = ''
         <?xml version="1.0" standalone='no'?>
         <!DOCTYPE service-group SYSTEM "avahi-service.dtd">

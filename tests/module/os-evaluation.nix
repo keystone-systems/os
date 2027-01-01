@@ -816,6 +816,7 @@ let
     {
       alloy,
       node,
+      external ? false,
       warning,
     }:
     let
@@ -826,7 +827,10 @@ let
           adminBase
           {
             system.stateVersion = "25.05";
-            keystone.os.observability.smartMetrics.enable = true;
+            keystone.os.observability.smartMetrics = {
+              enable = true;
+              externalCollector = external;
+            };
             services.alloy.enable = alloy;
             services.prometheus.exporters.node.enable = node;
           }
@@ -874,6 +878,12 @@ let
       alloy = false;
       node = false;
       warning = true;
+    };
+    smart-metrics-warning-external-collector = assertSmartMetricsWarning "external-collector" {
+      alloy = false;
+      node = false;
+      external = true;
+      warning = false;
     };
     zfs-power-policy-rejected =
       assertHasFailingAssertion "zfs-power-policy" "Suspend-then-hibernate requires non-ZFS LVM storage."

@@ -28,6 +28,11 @@ in
       (opt-in for physical hosts with SMART-capable NVMe/SATA/SAS storage)
     '';
 
+    externalCollector = lib.mkEnableOption ''
+      scraping of the SMART textfile by a collector managed outside NixOS
+      (for example, a Kubernetes node-exporter DaemonSet)
+    '';
+
     textfileDirectory = lib.mkOption {
       type = lib.types.path;
       default = osCfg.metrics.textfileDirectory;
@@ -54,11 +59,16 @@ in
 
   config = lib.mkIf (osCfg.enable && cfg.enable) {
     warnings =
-      lib.optional (!config.services.prometheus.exporters.node.enable && !config.services.alloy.enable)
+      lib.optional
+        (
+          !cfg.externalCollector
+          && !config.services.prometheus.exporters.node.enable
+          && !config.services.alloy.enable
+        )
         ''
           keystone.os.observability.smartMetrics is enabled while node-exporter and Grafana Alloy
-          are disabled. Ensure an external collector (e.g. a Kubernetes DaemonSet) scrapes
-          smartmon.prom from ${textfileDirectory}.
+          are disabled. If an external collector reads smartmon.prom from ${textfileDirectory},
+          set keystone.os.observability.smartMetrics.externalCollector = true.
         '';
 
     environment.systemPackages = [ pkgs.smartmontools ];
