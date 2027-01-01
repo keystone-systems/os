@@ -493,6 +493,18 @@ class SudoSessionManager:
         self._keepalive_thread = t
         return 0
 
+    def require_local(self, host: str) -> None:
+        """Check the held ticket without triggering another password prompt."""
+        probe = subprocess.run(
+            ["sudo", "-n", "-v"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if probe.returncode != 0:
+            raise RuntimeError(f"ks: lost the held sudo session on {host}")
+
     def _close_one(self, host: str) -> None:
         ch = self._owned.pop(host, None)
         if ch is None:

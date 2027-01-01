@@ -424,8 +424,24 @@ let
               system = "x86_64-linux";
               modules = [
                 self.nixosModules.operating-system
-                {
+                ({ config, ... }: {
                   system.stateVersion = "25.05";
+                  nixpkgs.overlays = [ self.overlays.default ];
+                  boot.initrd.luks.devices.${luksName}.bypassWorkqueues = true;
+                  # Use makeInitrdNG's normal symlink layout without building
+                  # a kernel and full initrd in this module evaluation check.
+                  system.build.initialRamdisk = lib.mkForce (
+                    pkgs.makeInitrdNG {
+                      name = "passphrase-recovery-test-${type}";
+                      compressor = "gzip";
+                      contents = [
+                        {
+                          source = config.boot.initrd.systemd.contents."/etc/crypttab".source;
+                          target = "/etc/crypttab";
+                        }
+                      ];
+                    }
+                  );
                   keystone = {
                     os = {
                       enable = true;
@@ -445,27 +461,59 @@ let
                       enrollments.yubi-test.token = 1;
                     };
                   };
-                }
+                })
               ];
             }).config;
-          luksOptions = cfg: cfg.boot.initrd.luks.devices.${luksName}.crypttabExtraOpts;
-          normalOptions = luksOptions config';
-          recoveryOptions = luksOptions config'.specialisation.passphrase-recovery.configuration;
+          device = config'.boot.initrd.luks.devices.${luksName};
+          normalOptions = device.crypttabExtraOpts;
+          normalInitrd = "${config'.system.build.initialRamdisk}/initrd";
+          recoveryInitrd = "${config'.system.build.passphraseRecoveryInitrd}/initrd";
+          recoveryCrypttab = config'.system.build.passphraseRecoveryCrypttab;
+          builderCommands = config'.system.systemBuilderCommands or config'.system.extraSystemBuilderCmds;
+          expectedCrypttab = "${luksName} ${device.device} - ${lib.optionalString device.allowDiscards "discard,"}no-read-workqueue,no-write-workqueue";
         in
-        # Checking fido2-device=auto specifically: it comes from
-        # modules/hardware-keys.nix via mkAfter, so it proves the recovery
-        # entry clears hints contributed by other modules. The exact tpm2
-        # options and their merge order are implementation detail.
-        lib.optionalString (!lib.elem "fido2-device=auto" normalOptions) ''
-          echo 'FAIL: ${type} normal boot lost its automatic unlock options: ${builtins.toJSON normalOptions}' >&2
-          exit 1
-        ''
-        + lib.optionalString (recoveryOptions != [ ]) ''
-          echo 'FAIL: ${type} recovery boot has automatic unlock options: ${builtins.toJSON recoveryOptions}' >&2
-          exit 1
+        # FIDO2 and TPM hints come from different modules, so check both
+        # are enabled for normal boot before asserting recovery clears them.
+        lib.optionalString
+          (
+            !lib.all (hint: lib.elem hint normalOptions) [
+              "fido2-device=auto"
+              "tpm2-device=auto"
+            ]
+          )
+          ''
+            echo 'FAIL: ${type} normal boot lost its automatic unlock options: ${builtins.toJSON normalOptions}' >&2
+            exit 1
+          ''
+        +
+          lib.optionalString
+            (
+              (config'.specialisation ? passphrase-recovery)
+              || !lib.hasInfix "$out/specialisation/passphrase-recovery/initrd" builderCommands
+              || !lib.hasInfix (builtins.unsafeDiscardStringContext recoveryInitrd) builderCommands
+            )
+            ''
+              echo 'FAIL: ${type} recovery entry is not wired to its initrd by the system builder' >&2
+              exit 1
+            ''
+        + ''
+          mkdir base overlay
+          gzip -dc ${normalInitrd} | (cd base && cpio --quiet -id)
+          test -L base/etc/crypttab
+          grep -F 'fido2-device=auto' ${config'.boot.initrd.systemd.contents."/etc/crypttab".source}
+          grep -F 'tpm2-device=auto' ${config'.boot.initrd.systemd.contents."/etc/crypttab".source}
+          printf '%s\n' ${lib.escapeShellArg expectedCrypttab} | diff -u - ${recoveryCrypttab}
+          size=$(stat -c %s ${normalInitrd})
+          cmp -n "$size" ${normalInitrd} ${recoveryInitrd}
+          dd if=${recoveryInitrd} iflag=skip_bytes skip="$(( (size + 3) / 4 * 4 ))" status=none |
+            (cd overlay && cpio --quiet -id)
+          test -f overlay/etc/crypttab
+          test ! -L overlay/etc/crypttab
+          cmp ${recoveryCrypttab} overlay/etc/crypttab
+          rm -r base overlay
         '';
     in
-    pkgs.runCommand "passphrase-recovery-specialisation" { } ''
+    pkgs.runCommand "passphrase-recovery-specialisation" { nativeBuildInputs = [ pkgs.cpio ]; } ''
       ${mkCase {
         type = "lvm";
         luksName = "cryptroot";
@@ -843,7 +891,49 @@ let
       touch "$out"
     '';
 
+  assertInstallerWrapper =
+    let
+      result = nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          self.nixosModules.operating-system
+          adminBase
+          {
+            networking.hostName = "installer-test";
+            nixpkgs.overlays = [ self.overlays.default ];
+            system.stateVersion = "25.05";
+            # This fixture cannot evaluate the ISO. The host package must
+            # still evaluate and build without accessing the installer inputs.
+            keystone.os.installer._keystoneInputs = lib.mkForce { };
+          }
+        ];
+      };
+      wrapper = lib.findFirst (
+        pkg: (pkg.name or "") == "build-iso"
+      ) (throw "Expected the installed build-iso wrapper") result.config.environment.systemPackages;
+      fakeNix = pkgs.writeShellScriptBin "nix" ''
+        printf '%s\n' "$@" > invocation
+      '';
+    in
+    pkgs.runCommand "installer-wrapper" { nativeBuildInputs = [ fakeNix ]; } ''
+      unset KS_FLAKE
+      iso_attr=nixosConfigurations.installer-test.config.keystone.os.installer.isoImage
+      ${wrapper}/bin/build-iso --dry-run
+      printf '%s\n' build "${result.config.keystone.systemFlake.path}#$iso_attr" -o installer-iso --dry-run > expected
+      diff -u expected invocation
+
+      KS_FLAKE=path:/fleet ${wrapper}/bin/build-iso
+      printf '%s\n' build "path:/fleet#$iso_attr" -o installer-iso > expected
+      diff -u expected invocation
+
+      KS_FLAKE=path:/fleet ${wrapper}/bin/build-iso --verbose --flake "path:/another fleet" --host custom-key
+      printf '%s\n' build "path:/another fleet#nixosConfigurations.custom-key.config.keystone.os.installer.isoImage" -o installer-iso --verbose > expected
+      diff -u expected invocation
+      touch "$out"
+    '';
+
   tests = {
+    installer-wrapper = assertInstallerWrapper;
     release-bootstrap-enabled = assertReleaseBootstrap "enabled" true;
     release-bootstrap-disabled = assertReleaseBootstrap "disabled" false;
     systemd-boot-console-mode-default = assertConsoleMode "default" "max" [ adminBase ];

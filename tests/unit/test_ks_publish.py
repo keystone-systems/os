@@ -95,6 +95,40 @@ STORE_PATH = "/nix/store/00000000000000000000000000000000-nixos-system-host-a"
 
 
 class KsPublishTests(unittest.TestCase):
+    def test_update_publisher_only_uses_ambient_credentials_and_prebuilt_os_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "fleet-trust.json").write_text(json.dumps({
+                "cache": "https://s3.example.com/keystone-cache",
+                "publish": {"osChannelSubject": "os-channel.example.com"},
+            }))
+            stderr = io.StringIO()
+            revision = "a" * 40
+            closures = {"host-a": STORE_PATH}
+            with (
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(publish, "cmd_publish") as command,
+            ):
+                publish.publish_prebuilt_os(repo, closures, revision, stderr=stderr)
+                command.assert_not_called()
+                self.assertIn("no noninteractive OpenBao credentials", stderr.getvalue())
+
+                for credentials in (
+                    {"BAO_TOKEN": "test"},
+                    {"ACTIONS_ID_TOKEN_REQUEST_URL": "https://oidc.example.com",
+                     "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "test"},
+                ):
+                    with self.subTest(credentials=tuple(credentials)), patch.dict(os.environ, credentials):
+                        publish.publish_prebuilt_os(repo, closures, revision, stderr=stderr)
+                self.assertEqual(command.call_count, 2)
+                for call in command.call_args_list:
+                    args, resolve = call.args
+                    self.assertEqual(resolve(), repo)
+                    self.assertEqual(args, [
+                        "--no-home", "--rev", revision, "--host", "host-a",
+                        "--prebuilt-closure", f"nixosConfigurations.host-a.config.system.build.toplevel={STORE_PATH}",
+                    ])
+
     def test_load_publish_config_reads_fleet_trust_json(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             flake = Path(td)

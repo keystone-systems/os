@@ -9,7 +9,8 @@ Consumer flakes may optionally provide a narrow integration module at
 `<flake>/lib/ks_update/integration.py` exporting `get_integration()` to plug in
 consumer-specific fingerprinting, signed service bundles, receipt recording,
 preview diffing, CI waiting, and post-activation hooks without duplicating the
-updater or signed workflow.
+updater or signed workflow. Hooks called after approval receive
+KS_UPDATE_WALK_AWAY=1 and must not open interactive authentication prompts.
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, TextIO
 
-from ks_cli import approval_handoff, flow_metrics, heartbeat, operator_plan, preflight, signed_cache
+from ks_cli import approval_handoff, flow_metrics, heartbeat, operator_plan, preflight, publish, signed_cache
 from ks_cli.sudo_session import SudoSessionManager
 
 UpdateMode = Literal["switch", "boot", "test", "build"]
@@ -124,6 +125,7 @@ Options:
   --build             Build the OS closure only (no activation, no services)
   --hardware-key-ssh  Require direct FIDO2 SSH for an unenrolled fleet
   --offline           Sign local main with cached inputs and reachable targets only
+  --no-publish-cache  Skip automatic cache publication of new OS closures
   --prepare           Warm enrolled fleet builds and copies without approval or activation
   --signed-plan       One signed OS and service approval (default on enrolled fleets)
   --remote-signature  Read a signed fleet plan signature over fd 3/4 (headless signer)
@@ -206,6 +208,7 @@ class Config:
     extra_args: tuple[str, ...]
     headless_fallback_notice: bool = False
     json_output: bool = False
+    no_publish_cache: bool = False
 
 
 class DefaultIntegration:
@@ -317,6 +320,17 @@ class DefaultIntegration:
     ) -> int:
         del repo_root, capture_path, exit_code, review_mode
         return 0
+
+    def publish_closures(
+        self,
+        repo_root: Path,
+        closures: Mapping[str, str],
+        revision: str,
+        *,
+        stderr: TextIO,
+    ) -> None:
+        """Publish clean, newly built OS closures when noninteractive credentials exist."""
+        publish.publish_prebuilt_os(repo_root, closures, revision, stderr=stderr)
 
     def wait_for_ci(self, repo_root: Path, revision: str) -> int:
         del repo_root, revision
@@ -475,6 +489,7 @@ def parse_args(
     signed_plan = False
     remote_signature = False
     offline = False
+    no_publish_cache = False
     local_build = False
     wait_ci = False
     preview = False
@@ -547,6 +562,8 @@ def parse_args(
         elif arg == "--offline":
             offline = True
             signed_plan = True
+        elif arg == "--no-publish-cache":
+            no_publish_cache = True
         elif arg == "--diff":
             preview = True
         elif arg == "--review":
@@ -761,6 +778,7 @@ def parse_args(
         extra_args=tuple(extra_args),
         headless_fallback_notice=headless_fallback_notice,
         json_output=json_output,
+        no_publish_cache=no_publish_cache,
     )
 
 
@@ -842,6 +860,9 @@ def _append_timing_receipt(
         pass
 
 
+_CONSUMER_HOOK_LOCK = threading.RLock()
+
+
 class UpdateRunner:
     """Stateful execution engine for a single `ks update` invocation."""
 
@@ -871,11 +892,19 @@ class UpdateRunner:
         self.closures: dict[str, str] = {}
         # Only authenticated channel hits for this invocation, never local build outputs.
         self._signed_os_closures: dict[str, str] = {}
+        self._realized_signed_os_closures: set[str] = set()
+        self._new_closures: dict[str, str] = {}
+        self._walk_away = False
+        self._relock_pending = False
+        self._run_started = time.monotonic()
         self.revision = ""
         self.fleet_name = ""
 
         self.sudo = SudoSessionManager()
+        self._acquired_sudo_hosts: set[str] = set()
+        self._acquired_local_sudo = False
         self._socket_dir: Path | None = None
+        self._ssh_setup_lock = threading.Lock()
         self._socket_targets: dict[str, str] = {}
         self._build_dir: Path | None = None
         self._journal_proc: subprocess.Popen[bytes] | None = None
@@ -891,8 +920,9 @@ class UpdateRunner:
             "authHandoffMs": None,
             "approvalSignMs": None,
             "approvalVerifiedMs": None,
+            "approvalAcceptedMs": None,
+            "publishCacheMs": 0.0,
         }
-        self._run_started: float = time.monotonic()
         self.flow = flow_metrics.FlowTracker()
         self._deferred_eligible: bool = False
         self._dry_run_hosts: dict[str, dict[str, Any]] = {}
@@ -923,17 +953,25 @@ class UpdateRunner:
         now = time.monotonic()
         if self._active_phase:
             outer = self._active_phase[-1]
-            self._phase_s[outer[0]] += max(0.0, now - outer[1])
+            self._phase_s[outer[0]] = (self._phase_s[outer[0]] or 0.0) + max(0.0, now - outer[1])
         frame = [key, now]
         self._active_phase.append(frame)
         try:
             yield
         finally:
             end = time.monotonic()
-            self._phase_s[key] += max(0.0, end - frame[1])
+            self._phase_s[key] = (self._phase_s[key] or 0.0) + max(0.0, end - frame[1])
             self._active_phase.pop()
             if self._active_phase:
                 self._active_phase[-1][1] = end
+
+    def _approval_ready(self) -> None:
+        if self._phase_s["approvalReadyMs"] is None:
+            self._phase_s["approvalReadyMs"] = time.monotonic() - self._run_started
+
+    def _approval_accepted(self) -> None:
+        self._phase_s["approvalAcceptedMs"] = time.monotonic() - self._run_started
+        self._walk_away = not self.cfg.check_auth
 
     def _git_head(self) -> str:
         try:
@@ -1089,6 +1127,7 @@ class UpdateRunner:
                 file=sys.stderr,
             )
             sys.exit(1)
+        self.revision = head
 
     def _resolve_targets_and_modes(self) -> None:
         cfg = self.cfg
@@ -1244,6 +1283,10 @@ class UpdateRunner:
         return self.fido_identity
 
     def _ssh_setup(self, host: str) -> tuple[str, list[str]]:
+        with self._ssh_setup_lock:
+            return self._ssh_setup_locked(host)
+
+    def _ssh_setup_locked(self, host: str) -> tuple[str, list[str]]:
         parsed = self._host_inventory().get(host, {})
         target = str(parsed.get("sshTarget") or parsed.get("hostname") or host)
         host_key = str(parsed.get("hostPublicKey") or "")
@@ -1278,6 +1321,8 @@ class UpdateRunner:
                     "PubkeyAcceptedAlgorithms=ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ssh-ed25519,ecdsa-sha2-nistp256",
                 ]
             )
+        if self._walk_away and not self.signed_plan:
+            ssh_opts.extend(["-o", "BatchMode=yes"])
         if self.hardware_key_ssh:
             if not host_key:
                 raise RuntimeError(f"ks: missing pinned SSH host key for {host}")
@@ -1357,6 +1402,15 @@ class UpdateRunner:
             sys.exit(1)
         return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unknown"
 
+    def _read_generations(self, host: str) -> tuple[str, str]:
+        cfg = self.cfg
+        mode = self.modes[host]
+        if cfg.services_only or cfg.store_path:
+            return "", ""
+        current = self._read_current_system(host) if mode == "switch" or cfg.preview else ""
+        staged = self._read_staged_system(host) if mode == "boot" else ""
+        return current, staged
+
     def _compute_plans(self) -> None:
         cfg = self.cfg
         # Pre-initialize shared inventory and SSH control socket directory before
@@ -1366,23 +1420,11 @@ class UpdateRunner:
             if self._socket_dir is None:
                 self._socket_dir = Path(tempfile.mkdtemp(prefix="ks-ssh."))
 
-        def _read_generations(host: str) -> tuple[str, str]:
-            mode = self.modes[host]
-            current_sys = ""
-            staged_sys = ""
-            if not cfg.services_only and (mode == "switch" or cfg.preview) and not cfg.store_path:
-                current_sys = self._read_current_system(host)
-            if not cfg.services_only and mode == "boot" and not cfg.store_path:
-                staged_sys = self._read_staged_system(host)
-            return current_sys, staged_sys
-
-        generations = operator_plan.run_parallel(self.hosts, _read_generations)
+        generations = operator_plan.run_parallel(self.hosts, self._read_generations)
         targets_info: list[tuple[str, str, str, str]] = []
-        for host in self.hosts:
-            mode = self.modes[host]
-            current_sys, staged_sys = generations[host]
-            self.current_systems[host] = current_sys
-            targets_info.append((host, mode, current_sys or "unknown", staged_sys or "unknown"))
+        for host, (current, staged) in generations.items():
+            self.current_systems[host] = current
+            targets_info.append((host, self.modes[host], current or "unknown", staged or "unknown"))
 
         raw_plans = self.integration.plan_hosts(
             self.repo_root,
@@ -1480,41 +1522,97 @@ class UpdateRunner:
         # pending inside that hook. It must be safe to call after another hook.
         return self.plans[host].svc_supported
 
+    def _consumer_hook(self, hook: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        if not self._walk_away:
+            return hook(*args, **kwargs)
+
+        # Preserve the original hook API while giving Python and child processes EOF.
+        # Serialize process-global stdin/fd0/environ mutation across worker threads
+        # (RLock allows nested hooks on the same thread without deadlocking).
+        settings = {"KS_UPDATE_WALK_AWAY": "1", "GIT_TERMINAL_PROMPT": "0"}
+        with _CONSUMER_HOOK_LOCK:
+            previous = {key: os.environ.get(key) for key in settings}
+            stdin = sys.stdin
+            with open(os.devnull, encoding="utf-8") as unattended:
+                saved_fd = os.dup(0)
+                try:
+                    os.dup2(unattended.fileno(), 0)
+                    os.environ.update(settings)
+                    sys.stdin = unattended
+                    return hook(*args, **kwargs)
+                finally:
+                    sys.stdin = stdin
+                    os.dup2(saved_fd, 0)
+                    os.close(saved_fd)
+                    for key, value in previous.items():
+                        if value is None:
+                            os.environ.pop(key, None)
+                        else:
+                            os.environ[key] = value
+
     def _apply_local_services(self, host: str) -> None:
         if self._has_local_services(host):
-            self.integration.apply_local_services(self.repo_root, host, stderr=sys.stderr)
+            if self._walk_away and not self.signed_plan:
+                self.sudo.require_local(self.local_host)
+            self._consumer_hook(
+                self.integration.apply_local_services, self.repo_root, host, stderr=sys.stderr
+            )
+
+    def _publish_built_closures(self) -> None:
+        cfg = self.cfg
+        hook = getattr(self.integration, "publish_closures", None)
+        if (
+            not self._new_closures or hook is None or cfg.no_publish_cache
+            or cfg.offline or cfg.dev_mode or cfg.extra_args or cfg.store_path
+        ):
+            return
+        closures, self._new_closures = self._new_closures, {}
+        with self._time_phase("publishCacheMs"):
+            revision = signed_cache._resolve_clean_git_rev(self.repo_root)
+            if revision is None or revision != self.revision:
+                warn("skipping cache publication because the build revision is no longer clean")
+                return
+            try:
+                self._consumer_hook(hook, self.repo_root, closures, revision, stderr=sys.stderr)
+            except SystemExit as exc:
+                if exc.code not in (1, 2):
+                    raise
+                warn("cache publication failed; continuing update")
+            except Exception:
+                warn("cache publication failed; continuing update")
 
     def _try_signed_os_cache(self, host: str, *, realize: bool = True) -> str | None:
         cfg = self.cfg
         if cfg.dev_mode or cfg.offline or cfg.local_build or cfg.store_path or cfg.extra_args:
             return None
-        if realize and host in self._signed_os_closures:
-            return self._signed_os_closures[host]
-        with self._time_phase("buildMs"):
-            try:
-                path = (
-                    signed_cache.resolve_os_closure(repo_root=self.repo_root, host=host)
-                    if realize
-                    else signed_cache.resolve_os_closure(
-                        repo_root=self.repo_root, host=host, realize=False
-                    )
+        try:
+            path = self._signed_os_closures.get(host)
+            if path is None:
+                path = signed_cache.resolve_os_closure(
+                    repo_root=self.repo_root, host=host, realize=realize
                 )
-                if path is not None:
-                    if realize:
-                        self._signed_os_closures[host] = path
-                    self._cache_misses.discard(host)
-                else:
+                if path is None:
                     self._cache_misses.add(host)
-                return path
-            except signed_cache.SignedCacheVerificationError as exc:
-                if not realize:
-                    raise
-                print(f"ks: {host}: signed OS cache verification failed (fail closed): {exc}", file=sys.stderr, flush=True)
-                sys.exit(1)
+                    return None
+                self._signed_os_closures[host] = path
+                self._cache_misses.discard(host)
+            elif realize and host not in self._realized_signed_os_closures:
+                signed_cache.realize_os_closure(path)
+            if realize:
+                self._realized_signed_os_closures.add(host)
+            return path
+        except signed_cache.SignedCacheVerificationError as exc:
+            if cfg.dry_run:
+                raise  # Preflight records the failure in its structured diagnostics.
+            warn(f"{host}: signed OS cache verification failed (fail closed): {exc}")
+            sys.exit(1)
 
     def _build_host(self, host: str) -> str:
         with self._time_phase("buildMs"):
-            return self._build_host_inner(host)
+            path = self._build_host_inner(host)
+            if path and self._signed_os_closures.get(host) != path:
+                self._new_closures[host] = path
+            return path
 
     def _build_host_inner(self, host: str) -> str:
         cached = self._try_signed_os_cache(host)
@@ -1531,8 +1629,9 @@ class UpdateRunner:
             *self.cfg.extra_args,
         ]
         print(f"{host}: building OS closure...", file=sys.stderr, flush=True)
+        io_options = {"stdin": subprocess.DEVNULL} if self._walk_away else {}
         if self.cfg.verbose:
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, check=False)
+            res = subprocess.run(cmd, **io_options, stdout=subprocess.PIPE, text=True, check=False)
             if res.returncode != 0:
                 sys.exit(res.returncode)
             return res.stdout.strip().splitlines()[-1]
@@ -1542,6 +1641,7 @@ class UpdateRunner:
         if is_tty and progress_helper is not None and progress_helper.is_file():
             proc = subprocess.Popen(
                 [*cmd, "--log-format", "internal-json"],
+                **io_options,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -1560,7 +1660,9 @@ class UpdateRunner:
             return out_bytes.decode("utf-8").strip().splitlines()[-1]
 
         # Non-TTY quiet mode: buffer stderr and surface it only on failure.
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+        res = subprocess.run(
+            cmd, **io_options, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False
+        )
         if res.returncode != 0:
             if res.stderr:
                 sys.stderr.write(res.stderr)
@@ -1571,10 +1673,12 @@ class UpdateRunner:
 
     def _run_nix_checked(self, cmd: Sequence[str], *, env: dict[str, str] | None = None) -> str:
         """Run a Nix command quietly by default, surfacing full stderr on failure."""
+        io_options = {"stdin": subprocess.DEVNULL} if self._walk_away else {}
         if self.cfg.verbose:
-            return subprocess.check_output(cmd, text=True, env=env)
+            return subprocess.check_output(cmd, text=True, env=env, **io_options)
         res = subprocess.run(
             cmd,
+            **io_options,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1664,10 +1768,11 @@ class UpdateRunner:
         existing_drv: str | None,
         *,
         allow_cache: bool,
+        realize_cache: bool = True,
     ) -> tuple[str | None, str | None, str]:
         """Resolve signed OS cache or evaluate derivation for a single host (thread-safe)."""
         if allow_cache:
-            cached = self._try_signed_os_cache(h)
+            cached = self._try_signed_os_cache(h, realize=realize_cache)
             if cached is not None:
                 return cached, None, cached
         drv = existing_drv
@@ -1684,7 +1789,7 @@ class UpdateRunner:
             ).strip()
             assert self._build_dir is not None
             self._run_nix_checked(
-                ["nix", "build", "--out-link", str(self._build_dir / f"{h}.drv"), drv],
+                ["nix", "build", "--out-link", str(self._build_dir / f"{h}.drv"), *self._nix_args, drv],
             )
         out_path = subprocess.check_output(
             ["nix-store", "--query", "--outputs", drv],
@@ -1715,25 +1820,17 @@ class UpdateRunner:
 
         def _work(h: str) -> tuple[str | None, str | None, str]:
             return self._evaluate_one_host(
-                h, path_info_cmd, self._evaluated_drvs.get(h), allow_cache=True
+                h, path_info_cmd, self._evaluated_drvs.get(h),
+                allow_cache=True, realize_cache=False
             )
 
-        if len(changed_os) == 1:
-            resolved = {changed_os[0]: _work(changed_os[0])}
-        else:
-            workers = min(len(changed_os), 6)
-            resolved = {}
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-                futs = {h: pool.submit(_work, h) for h in changed_os}
-                for h in changed_os:
-                    resolved[h] = futs[h].result()
+        resolved = operator_plan.run_parallel(changed_os, _work)
 
         outputs: dict[str, str] = {}
         for h in changed_os:
             cached, drv, out_path = resolved[h]
             if cached is not None:
                 outputs[h] = cached
-                self.closures[h] = cached
             else:
                 if drv is not None:
                     self._evaluated_drvs[h] = drv
@@ -1766,15 +1863,7 @@ class UpdateRunner:
                 h, path_info_cmd, evaluated_drvs.get(h), allow_cache=(h not in evaluated_drvs)
             )
 
-        if len(changed_os) == 1:
-            resolved = {changed_os[0]: _work(changed_os[0])}
-        else:
-            workers = min(len(changed_os), 6)
-            resolved = {}
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-                futs = {h: pool.submit(_work, h) for h in changed_os}
-                for h in changed_os:
-                    resolved[h] = futs[h].result()
+        resolved = operator_plan.run_parallel(changed_os, _work)
 
         derivations: dict[str, str] = {}
         drvs: list[str] = []
@@ -1828,6 +1917,7 @@ class UpdateRunner:
                 raise RuntimeError(f"ks: incomplete build result for {h}")
             built[h] = matches[0]
             self.closures[h] = matches[0]
+            self._new_closures[h] = matches[0]
         return built
 
     def _wait_for_ci_if_needed(self) -> None:
@@ -1850,11 +1940,10 @@ class UpdateRunner:
         head_sha = self._git_head()
         # Check signed OS cache BEFORE waiting on CI: if every needed host is
         # already verified and cached for HEAD, skip the CI wait completely.
-        all_cached = True
-        for h in needed_os:
-            if self._try_signed_os_cache(h) is None:
-                all_cached = False
-        if all_cached:
+        hits = operator_plan.run_parallel(
+            needed_os, lambda h: self._try_signed_os_cache(h, realize=False)
+        )
+        if all(hits.values()):
             return
         if head_sha:
             with self._time_phase("ciWaitMs"):
@@ -2003,7 +2092,8 @@ class UpdateRunner:
             target, ssh_opts = self._ssh_setup(host)
             copy_env = {**os.environ, "NIX_SSHOPTS": shlex.join(ssh_opts)}
             rc = _spawn_tee(
-                ["nix", "copy", "--to", f"ssh-ng://{target}", closure], out_cap, err_cap, env=copy_env
+                ["nix", "copy", "--substitute-on-destination", *self._nix_args, "--to", f"ssh-ng://{target}", closure],
+                out_cap, err_cap, env=copy_env
             )
             if rc != 0:
                 return rc
@@ -2182,23 +2272,11 @@ class UpdateRunner:
             ).strip()
 
         def _copy_closure(host: str, path: str, offline: bool) -> None:
-            target, ssh_opts = self._ssh_setup(host)
-            if not offline and self._signed_os_closures.get(host) == path:
-                copy_opts = ["--substitute-on-destination", "--option", "require-sigs", "true"]
-            else:
-                # Local builds rely on the operator plan and may be unsigned.
-                copy_opts = ["--no-check-sigs"]
-                if offline:
-                    copy_opts.extend(["--offline", "--option", "substitute", "false"])
-            env = {**os.environ, "NIX_SSHOPTS": shlex.join(ssh_opts)}
-            self._run_nix_checked(
-                ["nix", "copy", *copy_opts, "--to", f"ssh-ng://{target}", path],
-                env=env,
-            )
-            self._pin_remote_gcroot(host, target, ssh_opts, path)
+            self._copy_remote_closure(host, path, offline=offline)
 
         def _on_applied(host: str, target: operator_plan.HostTarget, closure: str | None) -> None:
-            self.integration.on_signed_applied(
+            self._consumer_hook(
+                self.integration.on_signed_applied,
                 self.repo_root,
                 host,
                 target,
@@ -2244,6 +2322,9 @@ class UpdateRunner:
                 os.environ.get("KS_REMOTE_SIGNER_DEFERRED") == "1"
             ),
             operator_request=_op_request,
+            clean_head=lambda repo, rev, offline: self._consumer_hook(
+                operator_plan.check_clean_head, repo, rev, offline=offline
+            ),
             select_operator_key=lambda: self.select_operator_key(announce=False),
             sign_plan=_sign_plan,
             digest_closure=_digest_closure,
@@ -2257,10 +2338,12 @@ class UpdateRunner:
             verbose=self.cfg.verbose,
             local_services_eligible=bool(local_services),
             handoff=handoff_controller,
-            on_approval_ready=on_approval_ready,
+            on_approval_ready=on_approval_ready or self._approval_ready,
             on_approval_verified=on_approval_verified,
             on_milestone=self._record_milestone,
             phase_timings=op_timings,
+            on_approval_accepted=self._approval_accepted,
+            publish_closures=self._publish_built_closures,
         )
         try:
             with self.flow.span("signed_plan"):
@@ -2279,6 +2362,8 @@ class UpdateRunner:
             )
             print(str(exc), file=sys.stderr, flush=True)
             fallback_hosts = [c.host for c in exc.changes]
+            if self._walk_away:
+                return 1  # The enrollment error includes exact host-specific recovery commands.
             return self._maybe_sudo_os_fallback(fallback_hosts)
         except operator_plan.HostApplyError as exc:
             self.flow.add_diagnostic(
@@ -2288,7 +2373,7 @@ class UpdateRunner:
                 host=exc.host,
             )
             print(str(exc), file=sys.stderr, flush=True)
-            if exc.op in ("verify", "apply"):
+            if exc.op in ("verify", "apply") and not self._walk_away:
                 return self._maybe_sudo_os_fallback([exc.host])
             return 1
         except operator_plan.OperatorPlanError as exc:
@@ -2322,6 +2407,7 @@ class UpdateRunner:
             or cfg.check_auth
             or cfg.prepare_only
             or cfg.remote_signature
+            or self._walk_away
             or getattr(self, "_in_sudo_fallback", False)
             or not hasattr(sys.stdin, "isatty")
             or not sys.stdin.isatty()
@@ -2390,16 +2476,19 @@ class UpdateRunner:
         self.sudo.prompt_begin()
         try:
             for host in self.hosts:
-                plan = self.plans[host]
-                if not plan.os_needed and not plan.svc_components:
+                if self.modes.get(host, cfg.mode) == "build":
                     continue
-                if plan.svc_components:
+                plan = self.plans[host]
+                if plan.svc_components or self._has_local_services(host):
                     need_local = True
+                if not plan.os_needed:
+                    continue
                 if host == self.local_host:
                     need_local = True
                     continue
-                if not plan.os_needed:
+                if host in self._acquired_sudo_hosts:
                     continue
+                self._approval_ready()
                 target, ssh_opts = self._ssh_setup(host)
                 assert self._socket_dir is not None
                 rc = 1
@@ -2412,38 +2501,32 @@ class UpdateRunner:
                     )
                     if rc != 1 or attempt >= 2 or not self._prompt_sudo_retry(host):
                         break
-                if rc == 1 or (
-                    rc != 0 and (self.fleet or cfg.check_auth or self.hardware_key_ssh)
-                ):
-                    print(
-                        f"ks: sudo authentication failed on {host}; nothing was changed",
-                        file=sys.stderr,
-                    )
-                    sys.exit(1)
                 if rc != 0:
-                    warn(f"no upfront sudo session on {host}; it will prompt at activation")
+                    raise RuntimeError(
+                        f"ks: sudo authentication failed on {host}; nothing was changed"
+                    )
+                self._acquired_sudo_hosts.add(host)
         finally:
             self.sudo.prompt_end()
 
-        if need_local:
+        if need_local and not self._acquired_local_sudo:
+            self._approval_ready()
             rc = 1
             for attempt in range(3):
                 rc = self.sudo.hold_local()
                 if rc != 1 or attempt >= 2 or not self._prompt_sudo_retry(self.local_host):
                     break
-            if rc == 1 or (rc != 0 and (self.fleet or cfg.check_auth)):
-                print(
-                    f"ks: sudo authentication failed on {self.local_host}; nothing was changed",
-                    file=sys.stderr,
-                )
-                sys.exit(1)
             if rc != 0:
-                warn(
-                    f"no terminal for upfront sudo on {self.local_host}; it will prompt when needed"
+                raise RuntimeError(
+                    f"ks: sudo authentication failed on {self.local_host}; nothing was changed"
                 )
+            self._acquired_local_sudo = True
+        if self._phase_s["approvalReadyMs"] is not None:
+            self._approval_accepted()
 
     def _activate_local(self, closure: str, mode: str) -> None:
-        sudo_cmd = ["sudo"]
+        self.sudo.require_local(self.local_host)
+        sudo_cmd = ["sudo", "-n"]
         if os.environ.get("SSH_AUTH_SOCK"):
             sudo_cmd.append("--preserve-env=SSH_AUTH_SOCK")
         print(f"{self.local_host}: activating OS ({mode})...", file=sys.stderr, flush=True)
@@ -2540,40 +2623,77 @@ class UpdateRunner:
                 subprocess.run([*sudo_cmd, str(guard), "restore"], check=False)
             sys.exit(res.returncode)
 
+    def _copy_remote_closure(
+        self, host: str, path: str, *, offline: bool
+    ) -> tuple[str, list[str]]:
+        target, ssh_opts = self._ssh_setup(host)
+        inherited = "" if self.hardware_key_ssh or self.signed_plan else os.environ.get("NIX_SSHOPTS", "")
+        env = {**os.environ, "NIX_SSHOPTS": f"{shlex.join(ssh_opts)} {inherited}".strip()}
+        if not offline and self._signed_os_closures.get(host) == path:
+            sig_opts = ["--option", "require-sigs", "true"]
+        else:
+            # Locally built closures may be unsigned. The signed-plan path is
+            # authenticated by the plan and verified against its closure digest.
+            sig_opts = ["--no-check-sigs"]
+        copy_opts = (
+            ["--offline", "--option", "substitute", "false"]
+            if offline else ["--substitute-on-destination", *self._nix_args]
+        )
+        self._run_nix_checked(
+            ["nix", "copy", *copy_opts, *sig_opts, "--to", f"ssh-ng://{target}", path],
+            env=env,
+        )
+        self._pin_remote_gcroot(host, target, ssh_opts, path)
+        return target, ssh_opts
+
     def _activate_remote(self, host: str, closure: str, mode: str) -> None:
         stream_logs = "1" if (self.cfg.verbose and sys.stderr.isatty()) else "0"
-        target, ssh_opts = self._ssh_setup(host)
-        inherited = "" if self.hardware_key_ssh else os.environ.get("NIX_SSHOPTS", "")
-        copy_env = {**os.environ, "NIX_SSHOPTS": f"{shlex.join(ssh_opts)} {inherited}".strip()}
-        print(f"{host}: copying closure to {target}...", file=sys.stderr, flush=True)
-        self._run_nix_checked(
-            ["nix", "copy", "--no-check-sigs", "--to", f"ssh-ng://{target}", closure],
-            env=copy_env,
+        if not self.sudo.has(host):
+            raise RuntimeError(f"ks: lost the held sudo session on {host}")
+        print(f"{host}: copying closure...", file=sys.stderr, flush=True)
+        target, ssh_opts = self._copy_remote_closure(host, closure, offline=self.cfg.offline)
+        self._consumer_hook(
+            self.integration.pre_remote_activate, self.repo_root, host, target, ssh_opts
         )
-        self._pin_remote_gcroot(host, target, ssh_opts, closure)
-
-        self.integration.pre_remote_activate(self.repo_root, host, target, ssh_opts)
 
         print(f"{host}: activating OS ({mode})...", file=sys.stderr, flush=True)
-        if self.fleet or self.sudo.has(host):
-            rc, out = self.sudo.run(
-                host, f"exec 1>&2\n{REMOTE_ACTIVATE_SCRIPT}", closure, mode, stream_logs
-            )
-            if out:
-                sys.stderr.write(out)
-                sys.stderr.flush()
-            if rc != 0:
-                sys.exit(rc)
-        else:
-            remote_cmd = " ".join(
-                shlex.quote(a)
-                for a in ("sudo", "bash", "-c", REMOTE_ACTIVATE_SCRIPT, "--", closure, mode, stream_logs)
-            )
-            res = subprocess.run(["ssh", "-tt", *ssh_opts, target, remote_cmd], check=False)
-            if res.returncode != 0:
-                sys.exit(res.returncode)
+        rc, out = self.sudo.run(
+            host, f"exec 1>&2\n{REMOTE_ACTIVATE_SCRIPT}", closure, mode, stream_logs
+        )
+        if out:
+            sys.stderr.write(out)
+            sys.stderr.flush()
+        if rc != 0:
+            sys.exit(rc)
+
+    def _recovery_command(self) -> str:
+        cfg = self.cfg
+        args = ["ks", "update", "--flake", str(self.repo_root)]
+        args.append("--signed-plan" if self.signed_plan else "--sudo")
+        for enabled, flag in (
+            (cfg.offline, "--offline"),
+            (cfg.os_only, "--os-only"),
+            (cfg.services_only, "--services-only"),
+            (cfg.no_publish_cache, "--no-publish-cache"),
+            (cfg.force, "--force"),
+            (cfg.local_build, "--local-build"),
+            (cfg.dev_mode, "--dev"),
+        ):
+            if enabled:
+                args.append(flag)
+        if cfg.relock:
+            args.append("--lock")
+        if cfg.mode != "switch" or cfg.explicit_switch:
+            args.append(f"--{cfg.mode}")
+        if cfg.store_path:
+            args.extend(["--store-path", cfg.store_path])
+        args.extend(self.hosts)
+        if cfg.extra_args:
+            args.extend(("--", *cfg.extra_args))
+        return shlex.join(args)
 
     def run(self) -> int:
+        self._run_started = time.monotonic()
         cfg = self.cfg
         if cfg.offline:
             print(
@@ -2597,25 +2717,36 @@ class UpdateRunner:
         git = ["git", "-C", str(self.repo_root)]
         lock = self.repo_root / "flake.lock"
         original = lock.read_bytes() if lock.exists() else None
+        self._relock_pending = True
         try:
-            subprocess.run(["nix", "flake", "update", "--flake", str(self.repo_root)], check=True)
             result = self._run_update()
         except BaseException:
             self._restore_lock(lock, original)
             raise
+        finally:
+            self._relock_pending = False
         if result:
             self._restore_lock(lock, original)
         elif lock.read_bytes() != original:
-            subprocess.run([*git, "add", "--", "flake.lock"], check=True)
-            subprocess.run([*git, "commit", "-m", "chore(flake): relock inputs", "--", "flake.lock"], check=True)
-            subprocess.run([*git, "push"], check=True)
+            push_env = {
+                **os.environ,
+                "GIT_TERMINAL_PROMPT": "0",
+                "GIT_SSH_COMMAND": os.environ.get("GIT_SSH_COMMAND") or "ssh -o BatchMode=yes",
+            }
+            subprocess.run([*git, "add", "--", "flake.lock"], stdin=subprocess.DEVNULL, check=True)
+            subprocess.run(
+                [*git, "commit", "-m", "chore(flake): relock inputs", "--", "flake.lock"],
+                stdin=subprocess.DEVNULL,
+                check=True,
+            )
+            subprocess.run([*git, "push"], stdin=subprocess.DEVNULL, env=push_env, check=True)
         return result
 
     @staticmethod
     def _restore_lock(lock: Path, original: bytes | None) -> None:
         if original is None:
             lock.unlink(missing_ok=True)
-        else:
+        elif not lock.is_file() or lock.read_bytes() != original:
             lock.write_bytes(original)
 
     def _record_timing_receipt(self, *, started: float, exit_code: int) -> None:
@@ -2653,8 +2784,6 @@ class UpdateRunner:
             pass
 
     def _run_update(self) -> int:
-        run_started = time.monotonic()
-        self._run_started = run_started
         self.flow = flow_metrics.FlowTracker()
         exit_code = 1
         try:
@@ -2667,7 +2796,9 @@ class UpdateRunner:
             exit_code = 0 if exc.code is None else (exc.code if isinstance(exc.code, int) else 1)
             raise
         finally:
-            self._record_timing_receipt(started=run_started, exit_code=exit_code)
+            self._record_timing_receipt(started=self._run_started, exit_code=exit_code)
+            if exit_code and self._walk_away and exit_code not in (130, 143):
+                warn(f"inspect completed hosts, then resume with `{self._recovery_command()}`")
 
     def _run_update_inner(self) -> int:
         cfg = self.cfg
@@ -2695,6 +2826,42 @@ class UpdateRunner:
         if cfg.dry_run:
             return self._run_dry_run()
 
+        if not self.signed_plan and cfg.mode != "build":
+            self._acquire_sudo()
+        if self._relock_pending:
+            prev_sudo_hosts = {
+                h
+                for h in self.hosts
+                if self.modes.get(h, cfg.mode) != "build"
+                and (
+                    self.plans[h].os_needed
+                    or self.plans[h].svc_components
+                    or self._has_local_services(h)
+                )
+            }
+            subprocess.run(
+                ["nix", "flake", "update", "--flake", str(self.repo_root)],
+                stdin=subprocess.DEVNULL,
+                check=True,
+            )
+            with self._time_phase("planMs"), self.flow.span("plan"):
+                self._compute_plans()
+            next_sudo_hosts = {
+                h
+                for h in self.hosts
+                if self.modes.get(h, cfg.mode) != "build"
+                and (
+                    self.plans[h].os_needed
+                    or self.plans[h].svc_components
+                    or self._has_local_services(h)
+                )
+            }
+            if (
+                not self.signed_plan
+                and cfg.mode != "build"
+                and (next_sudo_hosts - prev_sudo_hosts)
+            ):
+                self._acquire_sudo()
         with self.flow.span("ci_wait"):
             self._wait_for_ci_if_needed()
 
@@ -2728,7 +2895,6 @@ class UpdateRunner:
             return rc
 
         if not cfg.dry_run:
-            self._acquire_sudo()
             if cfg.check_auth:
                 for host in self.hosts:
                     if host != self.local_host:
@@ -2741,6 +2907,7 @@ class UpdateRunner:
                 before_heartbeats = self._capture_fleet_heartbeats()
             if self.fleet and not cfg.extra_args:
                 self._build_changed_fleet()
+                self._publish_built_closures()
 
         switched_local = False
         ran_local = False
@@ -2764,6 +2931,7 @@ class UpdateRunner:
                     closure = self.closures[host]
                 else:
                     closure = self._build_host(host)
+                    self._publish_built_closures()
                 if mode == "build":
                     print(closure, flush=True)
                     continue
@@ -2802,7 +2970,9 @@ class UpdateRunner:
 
             # Layer 2: Consumer service components
             for comp in plan.svc_components:
-                self.integration.apply_service_component(
+                self.sudo.require_local(self.local_host)
+                self._consumer_hook(
+                    self.integration.apply_service_component,
                     self.repo_root,
                     host,
                     comp,
@@ -2813,7 +2983,8 @@ class UpdateRunner:
 
             self._apply_local_services(host)
 
-        self.integration.post_update(
+        self._consumer_hook(
+            self.integration.post_update,
             self.repo_root,
             local_host=self.local_host,
             local_mode=self.modes.get(self.local_host, cfg.mode),

@@ -4,11 +4,10 @@ Stdlib-only Python (zero jq dependency). Enforces all host-side security
 invariants:
 - Non-blocking checkout lock (flock) so concurrent sessions cannot collide.
 - Clean main HEAD check before status, prepare, sign, verify, and apply.
-- Fail-closed enrollment verification across every changed OS host before any
-  challenge or YubiKey signature is requested, with actionable in-place
-  migration guidance (`ks update --sudo --os-only <hosts>`).
-- Deferred YubiKey selection: key lookup and PIN/touch prompts run only after
-  builds, closure copies, and enrollment verification succeed.
+- Fail-closed enrollment verification across every changed OS host before
+  activation, with migration guidance (`ks update --sudo --os-only <hosts>`).
+- Deferred plans authorize expected store paths before realization. The builder
+  attests the realized closures after confirming they match the approved paths.
 """
 
 from __future__ import annotations
@@ -122,8 +121,15 @@ def check_clean_head(repo_root: Path, revision: str, *, offline: bool) -> bool:
     """Verify repo_root is a clean main checkout matching revision and origin/main."""
 
     def _git(*args: str) -> subprocess.CompletedProcess[str]:
+        env = {
+            **os.environ,
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_SSH_COMMAND": os.environ.get("GIT_SSH_COMMAND") or "ssh -o BatchMode=yes",
+        }
         return subprocess.run(
             ["git", "-C", str(repo_root), *args],
+            stdin=subprocess.DEVNULL,
+            env=env,
             capture_output=True,
             text=True,
             check=False,
@@ -396,6 +402,8 @@ class OperatorContext:
     on_approval_ready: Callable[[], None] | None = None
     on_approval_verified: Callable[[], None] | None = None
     on_milestone: Callable[[str], None] | None = None
+    on_approval_accepted: Callable[[], None] | None = None
+    publish_closures: Callable[[], None] | None = None
 
 
 def _default_confirm_retry(prompt: str, stderr: TextIO) -> bool:
@@ -459,6 +467,8 @@ def _build_and_verify_closures(
     states: Mapping[str, dict[str, Any]],
     closures: dict[str, str | None],
     digests: dict[str, str | None],
+    *,
+    expected_closures: Mapping[str, str] | None = None,
 ) -> None:
     os_hosts = [h for h in changed if ctx.targets[h].os_needed]
     if os_hosts and not ctx.offline and ctx.build_changed_fleet is not None:
@@ -479,6 +489,11 @@ def _build_and_verify_closures(
         if not path:
             path = ctx.build_host(h)
             closures[h] = path
+
+        if expected_closures is not None and path != expected_closures[h]:
+            raise OperatorPlanError(
+                f"ks: {h} built closure {path} does not match approved closure {expected_closures[h]}"
+            )
 
         policy_file = Path(path) / "etc/keystone/operator-fleet.json"
         try:
@@ -525,6 +540,9 @@ def _build_and_verify_closures(
     if enrollment_changes:
         raise EnrollmentMismatchError(enrollment_changes)
 
+    if expected_closures is not None and ctx.publish_closures is not None:
+        ctx.publish_closures()
+
     to_prepare = [h for h in changed if closures.get(h) is not None]
 
     def _digest_and_copy(h: str) -> str:
@@ -535,7 +553,7 @@ def _build_and_verify_closures(
             ctx.copy_closure(h, path, ctx.offline)
         return digest
 
-    prepared_digests = _run_parallel(to_prepare, _digest_and_copy)
+    prepared_digests = run_parallel(to_prepare, _digest_and_copy)
     for h, digest in prepared_digests.items():
         digests[h] = digest
 
@@ -755,6 +773,8 @@ def operator_update(ctx: OperatorContext) -> int:
         if ctx.prepare_only:
             if not clean_head_fn(ctx.repo_root, ctx.revision, ctx.offline):
                 raise OperatorPlanError("ks: main changed during preparation")
+            if ctx.publish_closures is not None:
+                ctx.publish_closures()
             print(
                 f"Prepared {ctx.revision}. No approval or activation. Run ks update to review.",
                 file=ctx.stderr,
@@ -786,7 +806,7 @@ def operator_update(ctx: OperatorContext) -> int:
                         f"ks: {h} failed to issue a {prepare_op} challenge. No approval requested."
                     ) from exc
 
-            prep_responses = _run_parallel(changed, _fetch_prepare)
+            prep_responses = run_parallel(changed, _fetch_prepare)
             timings["prepare"] = time.monotonic() - t_prep
             targets: list[dict[str, Any]] = []
             for h in changed:
@@ -916,6 +936,8 @@ def operator_update(ctx: OperatorContext) -> int:
                             )
                 assert envelope is not None
             timings["sign"] = time.monotonic() - t_sign
+            if ctx.on_approval_accepted is not None:
+                ctx.on_approval_accepted()
 
             attestations: dict[str, str] = {}
 
@@ -929,15 +951,9 @@ def operator_update(ctx: OperatorContext) -> int:
                             if ctx.targets[h].os_needed:
                                 closures[h] = None
                         _build_and_verify_closures(
-                            ctx, changed, service_target, states, closures, digests
+                            ctx, changed, service_target, states, closures, digests,
+                            expected_closures=expected_closures,
                         )
-                        for h in changed:
-                            if not ctx.targets[h].os_needed:
-                                continue
-                            if closures[h] != expected_closures[h]:
-                                raise OperatorPlanError(
-                                    f"ks: {h} built closure {closures[h]} does not match approved closure {expected_closures[h]}"
-                                )
                         plan_hash = hashlib.sha256(
                             envelope["message"].encode("utf-8")
                         ).hexdigest()
@@ -950,7 +966,7 @@ def operator_update(ctx: OperatorContext) -> int:
                             dig = digests[h]
                             assert path is not None and dig is not None
                             attestations[h] = attest_fn(attestor_key, plan_hash, h, path, dig)
-                    except Exception:
+                    except (Exception, SystemExit):
                         _cancel_hosts(ctx, verified_hosts)
                         raise
                     timings["build+copy"] = time.monotonic() - t_build
@@ -981,7 +997,7 @@ def operator_update(ctx: OperatorContext) -> int:
 
                 def _process_op_batch(batch: Sequence[str], _op: str = op) -> None:
                     try:
-                        batch_results = _run_parallel(batch, _exec_op)
+                        batch_results = run_parallel(batch, _exec_op)
                     except HostApplyError:
                         if _op == "verify" and use_deferred and verified_hosts:
                             _cancel_hosts(ctx, verified_hosts)
@@ -1052,6 +1068,9 @@ def operator_update(ctx: OperatorContext) -> int:
                         if ctx.on_approval_verified is not None:
                             ctx.on_approval_verified()
                 timings[op] = time.monotonic() - t_op
+
+            if not ctx.check_auth and ctx.publish_closures is not None:
+                ctx.publish_closures()
 
             total_s = time.monotonic() - t_run_start
             print(_format_timings(timings, total_s), file=ctx.stderr, flush=True)

@@ -34,7 +34,7 @@ import webbrowser
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence, TextIO
 
 from ks_cli import signed_cache
 
@@ -1085,3 +1085,35 @@ def cmd_publish(args: Sequence[str], resolve_flake: Any) -> int:
     noun = "manifest" if manifest_total == 1 else "manifests"
     note(f"verified and {result} {manifest_total} {noun} · {rev[:8]}")
     return 0
+
+
+def publish_prebuilt_os(
+    repo_root: Path, closures: Mapping[str, str], revision: str, *, stderr: TextIO
+) -> None:
+    """Reuse the signed publisher with ambient credentials, without browser login."""
+    trust_path = repo_root / "fleet-trust.json"
+    if not trust_path.is_file():
+        return
+    trust = json.loads(trust_path.read_text(encoding="utf-8"))
+    if not trust.get("cache") or not (trust.get("publish") or {}).get("osChannelSubject"):
+        return
+    token = os.environ.get("VAULT_TOKEN") or os.environ.get("BAO_TOKEN")
+    runner_oidc = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL") and os.environ.get(
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+    )
+    if not (token or runner_oidc):
+        print("ks: cache publication skipped (no noninteractive OpenBao credentials)", file=stderr, flush=True)
+        return
+
+    args = ["--no-home", "--rev", revision]
+    for host, path in closures.items():
+        args.extend((
+            "--host", host,
+            "--prebuilt-closure", f"nixosConfigurations.{host}.config.system.build.toplevel={path}",
+        ))
+    # cmd_publish sets a private umask for its files. Restore it for update and hooks.
+    previous_umask = os.umask(0o077)
+    try:
+        cmd_publish(args, lambda: repo_root)
+    finally:
+        os.umask(previous_umask)

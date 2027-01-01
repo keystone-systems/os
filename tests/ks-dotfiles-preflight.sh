@@ -17,6 +17,8 @@ printf '%s/closure\n' "$TEST_ROOT"
 NIX
 cat > "$root/bin/sudo" <<'SUDO'
 #!/bin/sh
+if [ "$1" = -n ]; then shift; fi
+if [ "$1" = -v ]; then exit 0; fi
 exec "$@"
 SUDO
 cat > "$root/bin/nixos-rebuild" <<'REBUILD'
@@ -30,6 +32,7 @@ for command in 'switch' 'switch --boot' 'update --dev'; do
   if CHECK_STATUS=1 python3 "$ks_script" --flake /fixture $command "$HOSTNAME"; then
     echo 'failed preflight permitted activation' >&2; exit 1
   fi
+  grep -qx 'check' "$root/log"
   ! grep -q '^activate' "$root/log"
   : > "$root/log"
   python3 "$ks_script" --flake /fixture $command "$HOSTNAME"

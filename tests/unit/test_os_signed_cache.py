@@ -158,6 +158,17 @@ class OsSignedCacheTests(unittest.TestCase):
             )
         self.assertEqual(resolved, FAKE_TOPLEVEL)
 
+    def test_verify_without_realization_still_rejects_tampering(self) -> None:
+        self._write_cfg()
+        self._publish(cert=self.leaf_cert)
+        with patch.object(signed_cache, "_realize") as realize:
+            options = dict(repo_root=self.repo, host="ocean", config_path=self.cfg_path, realize=False)
+            self.assertEqual(signed_cache.resolve_os_closure(**options), FAKE_TOPLEVEL)
+            self._publish(cert=self.leaf_cert, tamper=True)
+            with self.assertRaises(signed_cache.SignedCacheVerificationError):
+                signed_cache.resolve_os_closure(**options)
+            realize.assert_not_called()
+
     def test_valid_ed25519_cosign_pub_hit(self) -> None:
         self._write_cfg(use_root_ca=False, use_ed_pub=True)
         self._publish(ed25519=True)
@@ -275,47 +286,95 @@ class OsSignedCacheTests(unittest.TestCase):
         runner.revision = self.rev
         return runner
 
-    def test_signed_plan_reuses_verified_path_for_remote_substitution(self):
+    def test_deferred_signed_plan_imports_cold_cache_hit_after_approval(self):
         self._write_cfg()
         self._publish(cert=self.leaf_cert)
         runner = self._plan_runner()
-        resolve = signed_cache.resolve_os_closure
+        runner.fleet_name = "example/fleet"
+        real_update = update.operator_plan.operator_update
+        real_read = Path.read_text
         real_run = subprocess.run
-        imports = []
+        events = []
+        policy = {
+            "revision": self.rev, "name": "ocean", "mode": "switch",
+            "fleet": runner.fleet_name, "enrollment": "a" * 64, "datasets": {},
+        }
+        status = {
+            **policy, "protocol": update.operator_plan.PROTOCOL_OS, "deferred": True,
+            "current": "old", "staged": "old", "booted": "old",
+        }
 
-        def fake_run(cmd, *args, **kwargs):
+        def read(path, *args, **kwargs):
+            if path == Path(FAKE_TOPLEVEL) / "etc/keystone/operator-fleet.json":
+                return json.dumps(policy)
+            return real_read(path, *args, **kwargs)
+
+        def run(cmd, *args, **kwargs):
             if cmd[:2] == ["nix", "copy"]:
-                imports.append(cmd)
+                self.assertTrue(runner._walk_away)
+                self.assertIn("require-sigs", cmd)
+                self.assertEqual(cmd[-1], FAKE_TOPLEVEL)
+                events.append("import")
                 return subprocess.CompletedProcess(cmd, 0)
             return real_run(cmd, *args, **kwargs)
 
+        def request(host, request):
+            op = request["op"]
+            events.append(op)
+            if op == "status":
+                return status
+            if op == "prepare":
+                return {**status, "nonce": "nonce"}
+            if op == "verify":
+                return {"verified": host}
+            if op == "apply":
+                self.assertIn("attestation", request)
+                return {
+                    "applied": host, "mode": "switch",
+                    "current": FAKE_TOPLEVEL, "staged": FAKE_TOPLEVEL,
+                }
+            self.fail(f"unexpected operator request {op}")
+
+        def approve(key, plan):
+            self.assertNotIn("import", events)
+            self.assertEqual(plan["targets"][0]["closure"], FAKE_TOPLEVEL)
+            self.assertIsNone(plan["targets"][0]["digest"])
+            events.append("approve")
+            return {"message": json.dumps(plan), "signature": "signature"}
+
+        def digest(path):
+            self.assertEqual(events[-1], "import")
+            return "b" * 64
+
         def exercise(ctx):
-            expected = ctx.evaluate_closures(["ocean"])["ocean"]
-            self.assertEqual(expected, FAKE_TOPLEVEL)
-            nix.assert_not_called()
-            built = ctx.build_changed_fleet(["ocean"])
-            path = built.get("ocean") or ctx.build_host("ocean")
-            self.assertEqual(path, expected)
-            ctx.copy_closure("ocean", path, False)
-            return 0
+            ctx.operator_request = request
+            ctx.clean_head = lambda *_: True
+            ctx.select_operator_key = lambda: "/tmp/key"
+            ctx.sign_plan = approve
+            ctx.local_signer_supports_deferred = lambda: True
+            ctx.generate_attestor = lambda: (None, self.tmp / "key", "ssh-ed25519 key")
+            ctx.sign_attestation = lambda *_: "attestation"
+            ctx.digest_closure = digest
+            return real_update(ctx)
 
         with (
+            patch.dict(os.environ, {"KS_OS_SIGNED_CACHE_CONFIG": str(self.cfg_path)}),
             patch.object(update.operator_plan, "operator_update", side_effect=exercise),
             patch.object(runner, "_ssh_setup", return_value=("operator@ocean", [])),
             patch.object(runner, "_pin_remote_gcroot"),
             patch.object(runner, "_run_nix_checked") as nix,
-            patch.object(signed_cache.subprocess, "run", side_effect=fake_run),
-            patch.object(signed_cache, "resolve_os_closure",
-                         side_effect=lambda **kw: resolve(config_path=self.cfg_path, **kw)) as lookup,
+            patch.object(Path, "read_text", read),
+            patch.object(subprocess, "run", side_effect=run),
+            patch.object(signed_cache, "resolve_os_closure", wraps=signed_cache.resolve_os_closure) as lookup,
         ):
             self.assertEqual(runner._run_signed_plan(), 0)
-        lookup.assert_called_once_with(repo_root=self.repo, host="ocean")
-        self.assertEqual(len(imports), 1)
-        nix.assert_called_once()
+        lookup.assert_called_once_with(repo_root=self.repo, host="ocean", realize=False)
+        self.assertEqual(events, ["status", "prepare", "approve", "verify", "import", "apply"])
         cmd = nix.call_args.args[0]
         self.assertIn("--substitute-on-destination", cmd)
         self.assertNotIn("--no-check-sigs", cmd)
         self.assertEqual(cmd[-2:], ["ssh-ng://operator@ocean", FAKE_TOPLEVEL])
+        nix.assert_called_once()
 
     def test_mixed_fleet_keeps_evaluated_miss_and_verified_hit(self):
         runner = self._plan_runner()
@@ -324,25 +383,32 @@ class OsSignedCacheTests(unittest.TestCase):
         out = "/nix/store/laptop"
         results = json.dumps([{"drvPath": drv, "outputs": {"out": out}}])
         with (
-            patch.object(signed_cache, "resolve_os_closure", side_effect=[FAKE_TOPLEVEL, None]),
+            patch.object(signed_cache, "resolve_os_closure",
+                         side_effect=lambda *, host, **_: FAKE_TOPLEVEL if host == "ocean" else None),
+            patch.object(signed_cache, "realize_os_closure") as realize,
             patch.object(runner, "_run_nix_checked", side_effect=[drv, "", results]) as nix,
             patch.object(subprocess, "check_output", return_value=out),
         ):
             expected = runner._evaluate_changed_fleet(hosts)
             self.assertEqual(expected, {"ocean": FAKE_TOPLEVEL, "laptop": out})
+            realize.assert_not_called()
             self.assertEqual(runner._build_changed_fleet(hosts), expected)
+            realize.assert_called_once_with(FAKE_TOPLEVEL)
         self.assertIn(drv + "^out", nix.call_args.args[0])
         self.assertNotIn(FAKE_TOPLEVEL, nix.call_args.args[0])
 
-    def test_offline_and_local_copies_do_not_request_remote_substitution(self):
+    def test_signed_local_build_copy_substitutes_on_destination_only_online(self):
         runner = self._plan_runner()
+        runner._nix_args = ["--option", "substituters", "https://cache.example.com"]
 
         def exercise(ctx):
             for offline in (True, False):
                 ctx.copy_closure("ocean", FAKE_TOPLEVEL, offline)
                 cmd = nix.call_args.args[0]
                 self.assertEqual("--offline" in cmd, offline)
-                self.assertNotIn("--substitute-on-destination", cmd)
+                self.assertEqual("--substitute-on-destination" in cmd, not offline)
+                self.assertEqual("https://cache.example.com" in cmd, not offline)
+                self.assertIn("--no-check-sigs", cmd)
             return 0
 
         with (
@@ -386,7 +452,7 @@ class OsSignedCacheTests(unittest.TestCase):
         runner.plans["host-a"] = update.HostPlan(os_needed=True, os_reason="changed")
         with patch.object(signed_cache, "resolve_os_closure", return_value=FAKE_TOPLEVEL) as res_mock:
             runner._wait_for_ci_if_needed()
-        res_mock.assert_called_once_with(repo_root=self.repo.resolve(), host="host-a")
+        res_mock.assert_called_once_with(repo_root=self.repo.resolve(), host="host-a", realize=False)
         self.assertEqual(wait_calls, [])
         self.assertEqual(runner._signed_os_closures["host-a"], FAKE_TOPLEVEL)
 

@@ -413,6 +413,51 @@ def _resolve_clean_git_rev(repo_root: Path) -> str | None:
         return None
 
 
+def _config_path(config_path: Path | None) -> Path:
+    return config_path or Path(
+        os.environ.get("KS_OS_SIGNED_CACHE_CONFIG", str(DEFAULT_CONFIG_PATH))
+    )
+
+
+def _read_config(cfg_file: Path) -> dict | None:
+    if not cfg_file.is_file():
+        return None
+    try:
+        cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SignedCacheVerificationError(f"invalid signed OS cache config {cfg_file}: {exc}") from exc
+    return cfg if isinstance(cfg, dict) and cfg.get("enable") else None
+
+
+def _substituter(cfg: dict) -> str:
+    substituter = cfg.get("substituter")
+    if not isinstance(substituter, str) or not substituter:
+        raise SignedCacheVerificationError("signedCache.substituter is missing")
+    return substituter
+
+
+def _realize(store_path: str, substituter: str) -> None:
+    if Path(store_path).exists():
+        return
+    copy_res = subprocess.run(
+        ["nix", "copy", "--option", "require-sigs", "true", "--from", substituter, "--", store_path],
+        stdin=subprocess.DEVNULL,
+        check=False,
+    )
+    if copy_res.returncode != 0:
+        raise SignedCacheVerificationError(
+            f"nix copy --option require-sigs true failed for {store_path} from {substituter}"
+        )
+
+
+def realize_os_closure(store_path: str, *, config_path: Path | None = None) -> None:
+    """Import an exact path previously returned by resolve_os_closure."""
+    cfg = _read_config(_config_path(config_path))
+    if cfg is None:
+        raise SignedCacheVerificationError("signed OS cache was disabled after verification")
+    _realize(store_path, _substituter(cfg))
+
+
 def resolve_os_closure(
     *,
     repo_root: Path,
@@ -423,8 +468,8 @@ def resolve_os_closure(
     """Attempt zero-eval OS closure resolution via the signed OS cache channel.
 
     Returns:
-      - verified `/nix/store/...` toplevel path on signed cache hit (already
-        substituted with `nix copy --option require-sigs true` if absent locally)
+      - verified `/nix/store/...` toplevel path on signed cache hit (substituted
+        if absent locally, unless `realize=False`)
       - `None` on disabled config, dirty checkout, HTTP 404 miss, or unreachable
         channel (caller falls back cleanly to local `nix build`)
 
@@ -432,22 +477,12 @@ def resolve_os_closure(
       - `SignedCacheVerificationError` on ANY tamper, signature, CA, schema,
         binding, staleness, or substitution failure (caller MUST fail closed).
     """
-    cfg_file = config_path or Path(
-        os.environ.get("KS_OS_SIGNED_CACHE_CONFIG", str(DEFAULT_CONFIG_PATH))
-    )
-    if not cfg_file.is_file():
-        return None
-
-    try:
-        cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SignedCacheVerificationError(f"invalid signed OS cache config {cfg_file}: {exc}") from exc
-
-    if not isinstance(cfg, dict) or not cfg.get("enable"):
+    cfg = _read_config(_config_path(config_path))
+    if cfg is None:
         return None
 
     channel_url = cfg.get("channelUrl")
-    substituter = cfg.get("substituter")
+    substituter = _substituter(cfg)
     system = cfg.get("system")
     trust_dir = Path(cfg.get("trustDir") or "/etc/keystone/os/trust")
     allowed_subjects = cfg.get("allowedLeafSubjects") or []
@@ -456,8 +491,6 @@ def resolve_os_closure(
 
     if not isinstance(channel_url, str) or not channel_url:
         raise SignedCacheVerificationError("signedCache.channelUrl is missing")
-    if not isinstance(substituter, str) or not substituter:
-        raise SignedCacheVerificationError("signedCache.substituter is missing")
     if not isinstance(system, str) or not SYSTEM_RE.match(system):
         raise SignedCacheVerificationError(f"invalid signedCache.system: {system!r}")
     if not HOST_RE.match(host) or ".." in host:
@@ -601,25 +634,8 @@ def resolve_os_closure(
             f"manifest expired: age {int(age)}s exceeds maxAgeSeconds {max_age_seconds}s"
         )
 
-    if realize and not Path(store_path).exists():
-        copy_res = subprocess.run(
-            [
-                "nix",
-                "copy",
-                "--option",
-                "require-sigs",
-                "true",
-                "--from",
-                substituter,
-                "--",
-                store_path,
-            ],
-            check=False,
-        )
-        if copy_res.returncode != 0:
-            raise SignedCacheVerificationError(
-                f"nix copy --option require-sigs true failed for {store_path} from {substituter}"
-            )
+    if realize:
+        _realize(store_path, substituter)
 
     if realize:
         print(

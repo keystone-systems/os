@@ -60,8 +60,111 @@ let
   # Generate device list for systemd dependencies
   deviceUnits = map (p: utils.escapeSystemdPath p + ".device") cfg.devices;
 
+  luksDevices = config.boot.initrd.luks.devices;
+  enableRecovery =
+    osCfg.enable
+    && cfg.enable
+    && config.boot.initrd.enable
+    && !config.boot.isContainer
+    && !config.isSpecialisation
+    && luksDevices != { };
+  # GRUB's install-grub.pl keys initrd secrets archives by specialisation
+  # basename, so GRUB hosts retain a real NixOS specialisation with a unique
+  # store path while systemd-boot and Lanzaboote use the zero-extra-eval
+  # initrd overlay. Keep the GRUB specialisation guard independent of
+  # boot.initrd.* so evaluating `specialisation` (from switchable-system.nix)
+  # cannot recurse through stage-1.nix -> boot.initrd.luks.devices.
+  useInitrdOverlay = enableRecovery && !config.boot.loader.grub.enable;
+  useGrubSpecialisation =
+    osCfg.enable
+    && cfg.enable
+    && !config.boot.isContainer
+    && !config.isSpecialisation
+    && config.boot.loader.grub.enable;
+
+  # The pinned Nixpkgs removed scripted initrd. Its systemd initrd module
+  # rejects boot.initrd.systemd.enable = false, so recovery can use crypttab.
+  # Match nixpkgs's luksroot.nix stage1Crypttab, omitting crypttabExtraOpts.
+  recoveryCrypttab = pkgs.writeText "initrd-passphrase-recovery-crypttab" (
+    concatLines (
+      mapAttrsToList (
+        name: device:
+        let
+          opts =
+            optional device.allowDiscards "discard"
+            ++ optionals device.bypassWorkqueues [
+              "no-read-workqueue"
+              "no-write-workqueue"
+            ]
+            ++ optional (device.header != null) "header=${device.header}"
+            ++ optional (device.keyFileOffset != null) "keyfile-offset=${toString device.keyFileOffset}"
+            ++ optional (device.keyFileSize != null) "keyfile-size=${toString device.keyFileSize}"
+            ++ optional (device.keyFileTimeout != null) "keyfile-timeout=${toString device.keyFileTimeout}s"
+            ++ optional device.tryEmptyPassphrase "try-empty-password=true";
+        in
+        "${name} ${device.device} ${
+          if device.keyFile == null then "-" else device.keyFile
+        } ${concatStringsSep "," opts}"
+      ) luksDevices
+    )
+  );
+
+  normalInitrd = "${config.system.build.initialRamdisk}/${config.system.boot.loader.initrdFile}";
+  passphraseRecoveryInitrd =
+    pkgs.runCommand "initrd-passphrase-recovery" { nativeBuildInputs = [ pkgs.cpio ]; }
+      ''
+        mkdir -p "$out" etc
+        install -m 0644 ${recoveryCrypttab} etc/crypttab
+        touch -d '@1' etc/crypttab
+        cat ${normalInitrd} > "$out/initrd"
+        # Linux accepts an uncompressed newc archive after any compressed
+        # member. Align its header and replace makeInitrdNG's crypttab symlink
+        # with a regular file, leaving the parent directory untouched.
+        size=$(stat -c %s "$out/initrd")
+        head -c "$(( (4 - size % 4) % 4 ))" /dev/zero >> "$out/initrd"
+        printf '%s\0' etc/crypttab |
+          cpio --quiet -o -H newc -R +0:+0 --reproducible --null >> "$out/initrd"
+      '';
+
 in
 {
+  # Both systemd-boot and Lanzaboote discover entries through boot.json.
+  # Extend the configured bootspec writer via `apply` rather than assigning
+  # `boot.bootspec.writer`, preserving any custom writer supplied by another
+  # module or consumer without option-definition conflicts.
+  options.boot.bootspec.writer = mkOption {
+    apply =
+      baseWriter:
+      if useInitrdOverlay then
+        ''
+          ${baseWriter}
+          recovery="$out/specialisation/passphrase-recovery"
+          (
+            shopt -s dotglob
+            for entry in "$out"/*; do
+              name="''${entry##*/}"
+              case "$name" in
+                specialisation|initrd|${escapeShellArg config.boot.bootspec.filename}) continue ;;
+              esac
+              ln -s "../../$name" "$recovery/$name"
+            done
+          )
+          boot_spec="$out/${config.boot.bootspec.filename}"
+          recovery_spec="$recovery/${config.boot.bootspec.filename}"
+          ${getExe pkgs.buildPackages.jq} --sort-keys \
+            --arg recovery "$recovery" --arg initrd ${passphraseRecoveryInitrd}/initrd '
+              ."org.nixos.specialisation.v1" = {} |
+              ."org.nixos.bootspec.v1" |= (.toplevel = $recovery | .init = ($recovery + "/init") | .initrd = $initrd)
+            ' "$boot_spec" > "$recovery_spec"
+          ${getExe pkgs.buildPackages.jq} --sort-keys --slurpfile recovery "$recovery_spec" '
+            ."org.nixos.specialisation.v1"."passphrase-recovery" = $recovery[0]
+          ' "$boot_spec" > "$boot_spec.tmp"
+          mv "$boot_spec.tmp" "$boot_spec"
+        ''
+      else
+        baseWriter;
+  };
+
   config = mkMerge [
     # Leave zfs_arc_max unset by default so OpenZFS uses its native automatic
     # sizing. An explicit limit remains available for exceptional hosts.
@@ -80,13 +183,40 @@ in
     # contributed by more than one module (tpm2 here, fido2 from
     # modules/hardware-keys.nix), so guessing a single name misses targets that
     # would still hang waiting on a key. See the same reasoning in tpm.nix.
-    (mkIf (osCfg.enable && cfg.enable) {
+    (mkIf useInitrdOverlay {
+      assertions = [
+        {
+          assertion = !(config.specialisation ? passphrase-recovery);
+          message = "Keystone reserves the passphrase-recovery specialisation for LUKS recovery.";
+        }
+      ];
+
+      # extraSystemBuilderCmds was renamed in nixpkgs 27.05.
+      system.${
+        if options.system ? systemBuilderCommands then "systemBuilderCommands" else "extraSystemBuilderCmds"
+      } =
+        mkAfter ''
+          mkdir -p "$out/specialisation/passphrase-recovery"
+          ln -s ${passphraseRecoveryInitrd}/initrd "$out/specialisation/passphrase-recovery/initrd"
+        '';
+    })
+
+    (mkIf useGrubSpecialisation {
       specialisation.passphrase-recovery.configuration = {
         boot.initrd.luks.devices = genAttrs (attrNames config.boot.initrd.luks.devices) (_: {
           crypttabExtraOpts = mkForce [ ];
         });
       };
     })
+
+    # Keep the condition on these values lazy: NixOS also reads
+    # system.build.fileSystems while resolving boot.initrd.luks.devices.
+    {
+      system.build = {
+        passphraseRecoveryCrypttab = if useInitrdOverlay then recoveryCrypttab else null;
+        passphraseRecoveryInitrd = if useInitrdOverlay then passphraseRecoveryInitrd else null;
+      };
+    }
 
     # ZFS configuration
     (mkIf (osCfg.enable && cfg.enable && cfg.type == "zfs") {

@@ -173,24 +173,241 @@ class KsUpdateCliTests(unittest.TestCase):
         self.assertEqual(ctx.exception.exit_code, 1)
         self.assertIn("do not run 'ks update' as root", str(ctx.exception))
 
-    def test_failed_relock_restores_checkout_without_committing(self) -> None:
+    def test_failed_relock_restores_checkout_and_relocks_after_approval(self) -> None:
         lock = self.tmp / "flake.lock"
         lock.write_text("original")
-        runner = update.UpdateRunner(self._parse(["--lock"]), local_host="nas")
+        runner = update.UpdateRunner(self._parse(["--lock", "--sudo", "nas"]), local_host="nas")
+        events = []
 
-        def relock(command, *, check):
+        def relock(command, **kwargs):
             self.assertEqual(command[:3], ["nix", "flake", "update"])
+            events.append("relock")
             lock.write_text("updated")
 
         with (
             patch.object(runner, "_sync_repo"),
-            patch.object(runner, "_run_update", side_effect=RuntimeError("activation failed")),
-            patch.object(update.subprocess, "run", side_effect=relock) as command,
+            patch.object(runner, "_read_current_system", return_value="old"),
+            patch.object(runner, "_acquire_sudo", side_effect=lambda: events.append("approval")),
+            patch.object(runner, "_should_capture_heartbeat", return_value=False),
+            patch.object(runner, "_build_host", side_effect=RuntimeError("build failed")),
+            patch.object(update.subprocess, "run", side_effect=relock),
         ):
-            with self.assertRaisesRegex(RuntimeError, "activation failed"):
+            with self.assertRaisesRegex(RuntimeError, "build failed"):
                 runner.run()
-            self.assertEqual(command.call_count, 1)
+        self.assertEqual(events, ["approval", "relock"])
         self.assertEqual(lock.read_text(), "original")
+
+    def test_generation_reads_overlap_and_preserve_target_order(self) -> None:
+        runner = update.UpdateRunner(self._parse(["--sudo", "a,b"]), local_host="nas")
+        runner.hosts = ["a", "b"]
+        runner.modes = {"a": "switch", "b": "boot"}
+        rendezvous = threading.Barrier(2)
+
+        def read(host):
+            rendezvous.wait(timeout=3)
+            return f"{host}-generation"
+
+        with (
+            patch.object(runner, "_read_current_system", side_effect=read),
+            patch.object(runner, "_read_staged_system", side_effect=read),
+            patch.object(runner.integration, "plan_hosts", wraps=runner.integration.plan_hosts) as plan,
+        ):
+            runner._compute_plans()
+        self.assertEqual(plan.call_args.args[1], [
+            ("a", "switch", "a-generation", "unknown"),
+            ("b", "boot", "unknown", "b-generation"),
+        ])
+
+    def test_preapproval_signed_cache_probes_overlap_without_realizing(self) -> None:
+        runner = update.UpdateRunner(self._parse(["--wait-ci", "a,b"]), local_host="nas")
+        runner.hosts = ["a", "b"]
+        runner.plans = {host: update.HostPlan(True, "changed") for host in runner.hosts}
+        rendezvous = threading.Barrier(2)
+
+        def verify(*, repo_root, host, realize):
+            self.assertFalse(realize)
+            rendezvous.wait(timeout=3)
+            return f"/nix/store/{host}"
+
+        with (
+            patch.object(update.signed_cache, "resolve_os_closure", side_effect=verify),
+            patch.object(runner, "_git_head", return_value="revision"),
+            patch.object(runner.integration, "wait_for_ci") as wait,
+        ):
+            runner._wait_for_ci_if_needed()
+        self.assertEqual(runner._signed_os_closures, {"a": "/nix/store/a", "b": "/nix/store/b"})
+        wait.assert_not_called()
+
+    def test_sudo_approval_precedes_build_publish_and_noninteractive_activation(self) -> None:
+        events = []
+        revision = "a" * 40
+        path = "/nix/store/new-system"
+        test = self
+
+        class Integration(update.DefaultIntegration):
+            nix_cache_args = ("--option", "substituters", "https://cache.example.com")
+
+            def publish_closures(self, repo_root, closures, built_revision, *, stderr):
+                test.assertEqual(closures, {"nas": path} if "record nas" not in events else {"edge": path})
+                test.assertEqual(built_revision, revision)
+                test.assertEqual(os.environ.get("KS_UPDATE_WALK_AWAY"), "1")
+                events.append("publish")
+
+            def pre_remote_activate(self, repo_root, host, target, ssh_opts):
+                test.assertEqual(os.environ.get("KS_UPDATE_WALK_AWAY"), "1")
+                test.assertIn("BatchMode=yes", ssh_opts)
+                events.append("pre-activate")
+
+            def post_update(self, *args, **kwargs):
+                test.assertEqual(os.environ.get("KS_UPDATE_WALK_AWAY"), "1")
+                test.assertFalse(sys.stdin.isatty())
+                test.assertEqual(os.read(0, 1), b"")
+                events.append("post-update")
+
+            def record_os(self, repo_root, host, **kwargs):
+                events.append(f"record {host}")
+
+        runner = update.UpdateRunner(
+            self._parse(["--sudo", "nas,edge"]), local_host="nas", integration=Integration()
+        )
+        runner.revision = revision
+        self.addCleanup(runner.cleanup)
+        receipt = self.tmp / "timing.jsonl"
+
+        def build(host):
+            self.assertEqual(events[:2], ["sudo edge", "sudo nas"])
+            self.assertTrue(runner._walk_away)
+            events.append(f"build {host}")
+            return path
+
+        def copy(cmd, **kwargs):
+            self.assertIn("--substitute-on-destination", cmd)
+            self.assertIn("https://cache.example.com", cmd)
+            self.assertEqual(cmd[-2:], ["ssh-ng://edge", path])
+            events.append("copy edge")
+            return ""
+
+        with (
+            patch.dict(os.environ, {"KS_TIMINGS_JSONL": str(receipt), "KS_UPDATE_WALK_AWAY": "original"}),
+            patch.object(runner, "_read_current_system", return_value="old"),
+            patch.object(runner.sudo, "open", side_effect=lambda *a, **kw: events.append("sudo edge") or 0),
+            patch.object(runner.sudo, "hold_local", side_effect=lambda: events.append("sudo nas") or 0),
+            patch.object(runner.sudo, "has", return_value=True),
+            patch.object(runner.sudo, "run", side_effect=lambda *a: (events.append("activate edge") or 0, "")),
+            patch.object(runner, "_activate_local", side_effect=lambda *a: events.append("activate nas")),
+            patch.object(runner, "_build_host_inner", side_effect=build),
+            patch.object(runner, "_pin_remote_gcroot"),
+            patch.object(runner, "_run_nix_checked", side_effect=copy),
+            patch.object(update.signed_cache, "_resolve_clean_git_rev", return_value=revision),
+        ):
+            self.assertEqual(runner._run_update(), 0)
+            self.assertEqual(os.environ["KS_UPDATE_WALK_AWAY"], "original")
+        self.assertEqual(events, [
+            "sudo edge", "sudo nas", "build nas", "publish", "activate nas", "record nas",
+            "build edge", "publish", "copy edge", "pre-activate", "activate edge", "record edge", "post-update",
+        ])
+        phases = json.loads(receipt.read_text())["phasesMs"]
+        self.assertLessEqual(phases["approvalReadyMs"], phases["approvalAcceptedMs"])
+        self.assertLessEqual(phases["approvalAcceptedMs"], phases["totalMs"])
+        self.assertIn("publishCacheMs", phases)
+
+    def test_unavailable_upfront_sudo_fails_before_build(self) -> None:
+        runner = update.UpdateRunner(self._parse(["--sudo", "edge"]), local_host="nas")
+        self.addCleanup(runner.cleanup)
+        with (
+            patch.object(runner, "_read_current_system", return_value="old"),
+            patch.object(runner.sudo, "open", return_value=2),
+            patch.object(runner, "_build_host") as build,
+            self.assertRaisesRegex(RuntimeError, "sudo authentication failed on edge"),
+        ):
+            runner._run_update()
+        build.assert_not_called()
+        self.assertIsNone(runner._phase_s["approvalAcceptedMs"])
+
+    def test_lost_remote_sudo_session_never_falls_back_to_ssh(self) -> None:
+        runner = update.UpdateRunner(self._parse(["--sudo", "edge"]), local_host="nas")
+        with (
+            patch.object(runner.sudo, "has", return_value=False),
+            patch.object(update.subprocess, "run") as run,
+            patch.object(runner, "_copy_remote_closure") as copy,
+            self.assertRaisesRegex(RuntimeError, "lost the held sudo session on edge"),
+        ):
+            runner._activate_remote("edge", "/nix/store/closure", "switch")
+        run.assert_not_called()
+        copy.assert_not_called()
+
+    def test_local_activation_uses_noninteractive_sudo(self) -> None:
+        runner = update.UpdateRunner(self._parse(["--sudo", "nas"]), local_host="nas")
+        with (
+            patch.object(update.shutil, "which", return_value=None),
+            patch.object(update.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run,
+        ):
+            runner._activate_local("/nix/store/closure", "switch")
+        self.assertGreaterEqual(run.call_count, 2)
+        for call in run.call_args_list:
+            self.assertEqual(call.args[0][:2], ["sudo", "-n"])
+
+    def test_signed_failure_after_approval_writes_receipt_without_prompting(self) -> None:
+        (self.tmp / "fleet-trust.json").write_text(
+            '{"operatorApproval":true,"modes":{"nas":"switch"}}'
+        )
+        runner = update.UpdateRunner(self._parse(["--signed-plan", "nas"]), local_host="nas")
+        runner.operator_client = sys.executable
+        receipt = self.tmp / "timings.jsonl"
+        stderr = io.StringIO()
+
+        def reject(ctx):
+            ctx.on_approval_ready()
+            ctx.on_approval_accepted()
+            raise operator_plan.HostApplyError("nas", "verify", "verify failed")
+
+        with (
+            patch.dict(os.environ, {"KS_TIMINGS_JSONL": str(receipt)}),
+            patch.object(sys, "stderr", stderr),
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch("builtins.input", side_effect=AssertionError("post-approval prompt")),
+            patch.object(update.subprocess, "check_output", return_value="revision"),
+            patch.object(runner, "_read_current_system", return_value="old"),
+            patch.object(runner, "_capture_fleet_heartbeats", return_value={}),
+            patch.object(operator_plan, "operator_update", side_effect=reject),
+        ):
+            self.assertEqual(runner._run_update(), 1)
+        self.assertIn(f"ks update --flake {self.tmp} --signed-plan nas", stderr.getvalue())
+        record = json.loads(receipt.read_text())
+        self.assertEqual(record["exitCode"], 1)
+        phases = record["phasesMs"]
+        self.assertLessEqual(phases["approvalReadyMs"], phases["approvalAcceptedMs"])
+
+    def test_auto_publish_skips_disabled_offline_or_changed_revision(self) -> None:
+        for flags, revision in (
+            (["--no-publish-cache"], "built"),
+            (["--offline"], "built"),
+            ([], "changed"),
+            ([], None),
+        ):
+            with self.subTest(flags=flags, revision=revision):
+                runner = update.UpdateRunner(self._parse([*flags, "nas"]), local_host="nas")
+                runner._new_closures["nas"] = "/nix/store/closure"
+                runner.revision = "built"
+                with (
+                    patch.object(runner.integration, "publish_closures") as publish,
+                    patch.object(update.signed_cache, "_resolve_clean_git_rev", return_value=revision),
+                ):
+                    runner._publish_built_closures()
+                publish.assert_not_called()
+
+    def test_auto_publish_failure_does_not_abort_update(self) -> None:
+        runner = update.UpdateRunner(self._parse(["nas"]), local_host="nas")
+        runner._new_closures["nas"] = "/nix/store/closure"
+        runner.revision = "built"
+        with (
+            patch.object(runner.integration, "publish_closures", side_effect=SystemExit(1)) as hook,
+            patch.object(update.signed_cache, "_resolve_clean_git_rev", return_value="built"),
+            patch.object(update, "warn") as warn,
+        ):
+            runner._publish_built_closures()
+        hook.assert_called_once()
+        warn.assert_called_once_with("cache publication failed; continuing update")
 
     def test_enrolled_unsigned_activation_requires_explicit_sudo(self) -> None:
         (self.tmp / "fleet-trust.json").write_text(json.dumps({
@@ -1619,6 +1836,91 @@ class HeartbeatAndQuietTests(unittest.TestCase):
             with self.assertRaises(operator_plan.OperatorPlanError):
                 operator_plan.operator_update(ctx_decline)
             self.assertEqual(sign_calls, 1)
+
+    def test_build_only_mode_skips_local_and_remote_sudo_acquisition(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "flake.nix").write_text("{}\n")
+            cfg = update.parse_args(["--flake", td, "--build", "--dev", "remote-a", "local-a"])
+            runner = update.UpdateRunner(cfg, local_host="local-a")
+            runner.hosts = ["remote-a", "local-a"]
+            runner.modes = {"remote-a": "build", "local-a": "build"}
+            runner.plans = {
+                "remote-a": update.HostPlan(os_needed=True, os_reason="changed"),
+                "local-a": update.HostPlan(os_needed=True, os_reason="changed"),
+            }
+            called: list[str] = []
+            runner.sudo.open = lambda *a, **kw: (called.append("open") or 0)  # type: ignore[method-assign]
+            runner.sudo.hold_local = lambda *a, **kw: (called.append("hold_local") or 0)  # type: ignore[method-assign]
+            runner._acquire_sudo()
+            self.assertEqual(called, [])
+
+            # Per-host build mode is also skipped when global cfg.mode is switch.
+            cfg_mixed = update.parse_args(["--flake", td, "--sudo", "remote-a"])
+            runner_mixed = update.UpdateRunner(cfg_mixed, local_host="local-a")
+            runner_mixed.hosts = ["remote-a"]
+            runner_mixed.modes = {"remote-a": "build"}
+            runner_mixed.plans = {
+                "remote-a": update.HostPlan(os_needed=True, os_reason="changed"),
+            }
+            runner_mixed.sudo.open = lambda *a, **kw: (called.append("open") or 0)  # type: ignore[method-assign]
+            runner_mixed.sudo.hold_local = lambda *a, **kw: (called.append("hold_local") or 0)  # type: ignore[method-assign]
+            runner_mixed._acquire_sudo()
+            self.assertEqual(called, [])
+
+    def test_consumer_hook_serializes_concurrent_walk_away_hooks(self) -> None:
+        import concurrent.futures
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "flake.nix").write_text("{}\n")
+            cfg = update.parse_args(["--flake", td, "--dev", "local-a"])
+            runner = update.UpdateRunner(cfg, local_host="local-a")
+            runner._walk_away = True
+
+            orig_stdin = sys.stdin
+            orig_walk_away = os.environ.get("KS_UPDATE_WALK_AWAY")
+            orig_git_prompt = os.environ.get("GIT_TERMINAL_PROMPT")
+            active = 0
+            max_active = 0
+            observed: list[tuple[str, str | None, str | None, bool]] = []
+
+            def fake_hook(host: str) -> str:
+                nonlocal active, max_active
+                active += 1
+                max_active = max(max_active, active)
+                try:
+                    time.sleep(0.02)
+                    observed.append(
+                        (
+                            host,
+                            os.environ.get("KS_UPDATE_WALK_AWAY"),
+                            os.environ.get("GIT_TERMINAL_PROMPT"),
+                            sys.stdin.closed,
+                        )
+                    )
+                    self.assertEqual(sys.stdin.read(), "")
+                    return host
+                finally:
+                    active -= 1
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(
+                    pool.map(
+                        lambda h: runner._consumer_hook(fake_hook, h),
+                        ["h1", "h2", "h3", "h4"],
+                    )
+                )
+
+            self.assertEqual(results, ["h1", "h2", "h3", "h4"])
+            self.assertEqual(max_active, 1)
+            self.assertEqual(len(observed), 4)
+            for _host, walk_away, git_prompt, closed in observed:
+                self.assertEqual(walk_away, "1")
+                self.assertEqual(git_prompt, "0")
+                self.assertFalse(closed)
+            self.assertIs(sys.stdin, orig_stdin)
+            self.assertEqual(os.environ.get("KS_UPDATE_WALK_AWAY"), orig_walk_away)
+            self.assertEqual(os.environ.get("GIT_TERMINAL_PROMPT"), orig_git_prompt)
 
 
 if __name__ == "__main__":

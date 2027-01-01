@@ -250,9 +250,10 @@ in
       settings.server.allow-interfaces = mkIf (
         cfg.restrictAvahiInterfaces && cfg.allowedInterfaces != [ ]
       ) (mkDefault cfg.allowedInterfaces);
-      publish = {
-        enable = true;
-        userServices = true;
+      settings.publish = {
+        disable-publishing = mkDefault false;
+        disable-user-service-publishing = mkDefault false;
+        publish-addresses = mkDefault true;
       };
     };
   };

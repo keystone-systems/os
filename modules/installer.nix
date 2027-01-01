@@ -14,7 +14,8 @@
 #
 # Usage:
 #   build-iso              # builds the ISO to ./installer-iso/
-#   build-iso --verbose    # passes extra flags to nix build
+#   build-iso --flake /path/to/fleet --verbose
+#   KS_FLAKE=/path/to/fleet build-iso
 #
 {
   lib,
@@ -65,6 +66,17 @@ in
         SSH public keys for root access on the installer ISO.
         Auto-collected from wheel users and hardware root keys when not
         explicitly set.
+      '';
+    };
+
+    configurationName = mkOption {
+      type = types.str;
+      default = config.networking.hostName;
+      defaultText = literalExpression "config.networking.hostName";
+      description = ''
+        Attribute name under `nixosConfigurations` in the system flake used by
+        the installed `build-iso` command. Override when the flake key differs
+        from `networking.hostName`.
       '';
     };
 
@@ -135,17 +147,67 @@ in
       in
       isoSystem.config.system.build.isoImage;
 
-    # System-wide build-iso command.
-    # Uses unsafeDiscardStringContext so the ISO isn't built during nixos-rebuild —
-    # the .drv file exists from evaluation, but outputs are only realized on demand.
+    # Resolve the ISO from the installed system flake only when invoked,
+    # keeping host evaluation lazy while working from any working directory.
     environment.systemPackages =
       let
-        drvPath = builtins.unsafeDiscardStringContext installerCfg.isoImage.drvPath;
+        configuredFlake = config.keystone.systemFlake.path or "";
+        defaultHost = installerCfg.configurationName;
       in
       [
         (pkgs.writeShellScriptBin "build-iso" ''
-          echo "Building installer ISO (${toString (length installerCfg.sshKeys)} SSH keys)..."
-          nix build '${drvPath}^*' -o installer-iso "$@"
+          flake="''${KS_FLAKE:-}"
+          host=${escapeShellArg defaultHost}
+          build_args=()
+          while [ "$#" -gt 0 ]; do
+            case "$1" in
+              --flake)
+                if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                  echo "build-iso: --flake requires a flake reference" >&2
+                  exit 2
+                fi
+                flake="$2"
+                shift 2
+                ;;
+              --host)
+                if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                  echo "build-iso: --host requires a nixosConfigurations attribute name" >&2
+                  exit 2
+                fi
+                host="$2"
+                shift 2
+                ;;
+              --)
+                build_args+=("$@")
+                break
+                ;;
+              *)
+                build_args+=("$1")
+                shift
+                ;;
+            esac
+          done
+
+          if [ -z "$flake" ] && [ -r /run/current-system/keystone-system-flake ]; then
+            flake="$(tr -d '\r\n' < /run/current-system/keystone-system-flake)"
+          fi
+          if [ -z "$flake" ]; then
+            flake=${escapeShellArg configuredFlake}
+          fi
+          if [ -z "$flake" ] && [ -f ./flake.nix ]; then
+            flake="."
+          fi
+          if [ -z "$flake" ]; then
+            echo "build-iso: no system flake found; pass --flake <ref> or set KS_FLAKE" >&2
+            exit 2
+          fi
+          if [ -z "$host" ]; then
+            echo "build-iso: no configuration name set; pass --host <name> or set keystone.os.installer.configurationName" >&2
+            exit 2
+          fi
+
+          iso_attr="nixosConfigurations.$host.config.keystone.os.installer.isoImage"
+          nix build "$flake#$iso_attr" -o installer-iso "''${build_args[@]}" || exit "$?"
           iso=$(find installer-iso/iso -name '*.iso' 2>/dev/null | head -1)
           if [ -n "$iso" ]; then
             echo "ISO: $iso ($(du -h "$iso" | cut -f1))"
