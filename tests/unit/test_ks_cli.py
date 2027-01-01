@@ -438,6 +438,158 @@ class KsUpdateCliTests(unittest.TestCase):
         self.assertTrue(cfg.ordinary_ssh)
         self.assertTrue(cfg.headless_fallback_notice)
 
+    def test_termius_and_tmux_attached_ssh_trigger_remote_fallback(self) -> None:
+        cfg_termius = self._parse(
+            ["ocean"],
+            env={"DISPLAY": ":0", "TERM_PROGRAM": "Termius"},
+            stdin_isatty=True,
+        )
+        self.assertTrue(cfg_termius.ordinary_ssh)
+        self.assertTrue(cfg_termius.headless_fallback_notice)
+
+        tmux_clients = subprocess.CompletedProcess(
+            ["tmux", "list-clients", "-F", "#{client_pid}"],
+            0,
+            stdout="4242\n",
+            stderr="",
+        )
+        with (
+            patch("ks_cli.remote_terminal.subprocess.run", return_value=tmux_clients),
+            patch(
+                "ks_cli.remote_terminal._read_proc_environ",
+                return_value={"SSH_CONNECTION": "100.64.0.1 5555 100.64.0.2 22"},
+            ),
+        ):
+            cfg_tmux_ssh = self._parse(
+                ["ocean"],
+                env={"DISPLAY": ":0", "TMUX": "/tmp/tmux-1000/default,123,0"},
+                stdin_isatty=True,
+            )
+        self.assertTrue(cfg_tmux_ssh.ordinary_ssh)
+        self.assertTrue(cfg_tmux_ssh.headless_fallback_notice)
+
+        with (
+            patch("ks_cli.remote_terminal.subprocess.run", return_value=tmux_clients),
+            patch(
+                "ks_cli.remote_terminal._read_proc_environ",
+                return_value={"DISPLAY": ":0"},
+            ),
+        ):
+            cfg_tmux_local = self._parse(
+                ["ocean"],
+                env={"DISPLAY": ":0", "TMUX": "/tmp/tmux-1000/default,123,0"},
+                stdin_isatty=True,
+            )
+        self.assertFalse(cfg_tmux_local.ordinary_ssh)
+        self.assertFalse(cfg_tmux_local.headless_fallback_notice)
+
+    def test_remote_ssh_enrolled_fleet_falls_back_without_yubikey(self) -> None:
+        (self.tmp / "fleet-trust.json").write_text(
+            json.dumps({"operatorApproval": True, "modes": {"ocean": "switch"}}),
+            encoding="utf-8",
+        )
+
+        class ServiceIntegration(update.DefaultIntegration):
+            service_host = "ocean"
+
+            def plan_hosts(self, repo_root, targets, **kwargs):
+                return {
+                    h: {
+                        "os_needed": False,
+                        "os_reason": "services-only",
+                        "svc_supported": True,
+                        "svc_components": ("core",),
+                        "svc_reasons": {"core": "changed"},
+                    }
+                    for h, *_ in targets
+                }
+
+        for argv in (["--services-only", "--dry-run", "ocean"], ["--dry-run", "ocean"]):
+            with self.subTest(argv=argv):
+                cfg = self._parse(
+                    argv,
+                    env={"SSH_CONNECTION": "100.64.0.1 1234 100.64.0.2 22"},
+                    stdin_isatty=True,
+                )
+                self.assertTrue(cfg.ordinary_ssh)
+                self.assertTrue(cfg.headless_fallback_notice)
+                self.assertFalse(cfg.signed_plan)
+                runner = update.UpdateRunner(
+                    cfg,
+                    local_host="ncrmro-workstation",
+                    integration=ServiceIntegration(),
+                )
+                self.addCleanup(runner.cleanup)
+                stderr_buf = io.StringIO()
+                with (
+                    patch.object(
+                        update.operator_plan,
+                        "select_connected_operator_key",
+                        side_effect=AssertionError("must not select local USB YubiKey on remote SSH"),
+                    ),
+                    patch.object(runner, "_read_current_system", return_value="/nix/store/cur"),
+                    patch.object(sys, "stderr", stderr_buf),
+                ):
+                    rc = runner._run_update_inner()
+                self.assertEqual(rc, 0)
+                self.assertFalse(runner.signed_plan)
+                self.assertIn("remote SSH/headless terminal detected", stderr_buf.getvalue())
+
+        # Live (non-dry-run) activation on an enrolled fleet requires deliberate affirmative
+        # confirmation (`[y/N]`) and fails closed on empty Enter or `n` without calling _acquire_sudo.
+        for reply in ("", "n"):
+            with self.subTest(reply=reply):
+                cfg_live = self._parse(
+                    ["--services-only", "ocean"],
+                    env={"SSH_CONNECTION": "100.64.0.1 1234 100.64.0.2 22"},
+                    stdin_isatty=True,
+                )
+                runner_live = update.UpdateRunner(
+                    cfg_live,
+                    local_host="ncrmro-workstation",
+                    integration=ServiceIntegration(),
+                )
+                self.addCleanup(runner_live.cleanup)
+                stderr_live = io.StringIO()
+                with (
+                    patch.object(sys.stdin, "isatty", return_value=True),
+                    patch("builtins.input", return_value=reply),
+                    patch.object(runner_live, "_acquire_sudo", side_effect=AssertionError("must not acquire sudo on decline")),
+                    patch.object(sys, "stderr", stderr_live),
+                ):
+                    rc_declined = runner_live._run_update_inner()
+                self.assertEqual(rc_declined, 1)
+                self.assertIn("continue with --sudo without hardware-key approval? [y/N]", stderr_live.getvalue())
+
+    def test_remote_ssh_respects_explicit_signed_or_hardware_key_on_enrolled_fleet(self) -> None:
+        (self.tmp / "fleet-trust.json").write_text(
+            json.dumps({"operatorApproval": True, "modes": {"ocean": "switch"}}),
+            encoding="utf-8",
+        )
+        remote_env = {"SSH_CONNECTION": "100.64.0.1 1234 100.64.0.2 22"}
+
+        for flag in ("--signed-plan", "--remote-signature"):
+            with self.subTest(flag=flag):
+                cfg = self._parse([flag, "ocean"], env=remote_env, stdin_isatty=True)
+                self.assertFalse(cfg.ordinary_ssh)
+                self.assertTrue(cfg.signed_plan)
+                self.assertFalse(cfg.headless_fallback_notice)
+                runner = update.UpdateRunner(cfg, local_host="ncrmro-workstation")
+                runner.operator_client = sys.executable
+                self.addCleanup(runner.cleanup)
+                with patch.object(update.subprocess, "check_output", return_value="deadbeef"):
+                    runner._resolve_targets_and_modes()
+                self.assertTrue(runner.signed_plan)
+
+        for flag in ("--hardware-key-ssh", "--dev"):
+            with self.subTest(flag=flag):
+                cfg = self._parse([flag, "ocean"], env=remote_env, stdin_isatty=True)
+                self.assertFalse(cfg.ordinary_ssh)
+                runner = update.UpdateRunner(cfg, local_host="ncrmro-workstation")
+                self.addCleanup(runner.cleanup)
+                with self.assertRaisesRegex(RuntimeError, "requires explicit --sudo"):
+                    runner._resolve_targets_and_modes()
+
     def test_headless_does_not_override_explicit_signed_plan_or_dev(self) -> None:
         cfg_signed = self._parse(
             ["--signed-plan", "ocean"],

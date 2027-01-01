@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any, Literal, TextIO
 
 from ks_cli import approval_handoff, flow_metrics, heartbeat, operator_plan, preflight, publish, signed_cache
+from ks_cli.remote_terminal import is_headless_linux_terminal, is_remote_ssh_session
 from ks_cli.sudo_session import SudoSessionManager
 
 UpdateMode = Literal["switch", "boot", "test", "build"]
@@ -607,12 +608,8 @@ def parse_args(
     # where no local USB security key is attached, unless hardware-key/signed-plan
     # mode or --dev was explicitly requested.
     headless_fallback_notice = False
-    is_remote_ssh = bool(
-        env_map.get("SSH_CONNECTION") or env_map.get("SSH_TTY") or env_map.get("SSH_CLIENT")
-    )
-    is_headless_linux = sys_name == "Linux" and not (
-        env_map.get("DISPLAY") or env_map.get("WAYLAND_DISPLAY")
-    )
+    is_remote_ssh = is_remote_ssh_session(env_map)
+    is_headless_linux = is_headless_linux_terminal(env_map, system_name=sys_name)
     if (
         not ordinary_ssh
         and not explicit_fido
@@ -928,6 +925,7 @@ class UpdateRunner:
         self._dry_run_hosts: dict[str, dict[str, Any]] = {}
         self._active_phase: list[list[Any]] = []
         self._cache_misses: set[str] = set()
+        self._enrolled: bool = False
 
     def _record_milestone(self, name: str) -> None:
         self.flow.mark_milestone(name)
@@ -1198,6 +1196,7 @@ class UpdateRunner:
         trust = self._load_fleet_trust()
         trust_modes = trust.get("modes") if isinstance(trust.get("modes"), dict) else {}
         enrolled = trust.get("operatorApproval") is True
+        self._enrolled = enrolled
         self.fleet_name = str(
             trust.get("fleet") or getattr(self.integration, "fleet", None) or self.repo_root.name
         )
@@ -1205,7 +1204,7 @@ class UpdateRunner:
         if self.signed_plan:
             self.fleet = True
         if (
-            (not cfg.ordinary_ssh or cfg.headless_fallback_notice)
+            not cfg.ordinary_ssh
             and not self.hardware_key_ssh
             and not cfg.dev_mode
             and cfg.mode == "switch"
@@ -1228,7 +1227,7 @@ class UpdateRunner:
             if (
                 cfg.store_path
                 or not self.fleet
-                or (cfg.ordinary_ssh and not cfg.headless_fallback_notice)
+                or cfg.ordinary_ssh
                 or self.hardware_key_ssh
                 or cfg.dev_mode
                 or cfg.mode != "switch"
@@ -1248,7 +1247,7 @@ class UpdateRunner:
                 ["git", "-C", str(self.repo_root), "rev-parse", "HEAD"], text=True
             ).strip()
         elif enrolled and not (cfg.dry_run or cfg.check_auth or cfg.mode == "build"):
-            if not cfg.ordinary_ssh or cfg.headless_fallback_notice:
+            if not cfg.ordinary_ssh:
                 raise RuntimeError("ks: unsigned activation on an enrolled fleet requires explicit --sudo. Remove --hardware-key-ssh if set.")
         elif self.fleet and trust_modes and not cfg.ordinary_ssh:
             self.hardware_key_ssh = True
@@ -2852,10 +2851,34 @@ class UpdateRunner:
             self._resolve_targets_and_modes()
         if cfg.headless_fallback_notice and not self.signed_plan:
             print(
-                "ks: headless/remote terminal detected (no local USB security key); using --sudo.",
+                "ks: remote SSH/headless terminal detected (no local USB security key); using --sudo.",
                 file=sys.stderr,
                 flush=True,
             )
+            if (
+                self._enrolled
+                and not cfg.dry_run
+                and not cfg.preview
+                and not cfg.check_auth
+                and cfg.mode != "build"
+            ):
+                if not hasattr(sys.stdin, "isatty") or not sys.stdin.isatty():
+                    raise RuntimeError(
+                        "ks: unsigned activation on an enrolled fleet requires interactive confirmation or explicit --sudo."
+                    )
+                print(
+                    "ks: enrolled fleet detected; continue with --sudo without hardware-key approval? [y/N] ",
+                    end="",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                try:
+                    answer = input().strip().lower()
+                except EOFError:
+                    answer = ""
+                if answer not in ("y", "yes"):
+                    print("ks: cancelled.", file=sys.stderr, flush=True)
+                    return 1
         with self._time_phase("planMs"), self.flow.span("plan"):
             self._compute_plans()
 

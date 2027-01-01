@@ -158,6 +158,27 @@ class TestSignIntermediate(unittest.TestCase):
             )
             self.assertNotEqual(bad.returncode, 0, "Intermediate with codeSigning EKU must reject sslserver leaf")
 
+    def test_acquire_openbao_token_remote_ssh_uses_token_prompt(self):
+        import io
+        from contextlib import redirect_stderr
+        from unittest.mock import patch
+
+        stderr_buf = io.StringIO()
+        with (
+            patch.object(mod.subprocess, "run", side_effect=AssertionError("must not run bao login on remote SSH")),
+            redirect_stderr(stderr_buf),
+        ):
+            token, revoke = mod.acquire_openbao_token(
+                "https://openbao.example.com",
+                "admin",
+                env={"SSH_CONNECTION": "100.64.0.1 1234 100.64.0.2 22"},
+                stdin_isatty=True,
+                prompt_fn=lambda _prompt: "\x1b[200~hvs.remote-token\x1b[201~\n",
+            )
+        self.assertEqual(token, "hvs.remote-token")
+        self.assertTrue(revoke)
+        self.assertIn("https://openbao.example.com/ui/", stderr_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

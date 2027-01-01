@@ -31,12 +31,18 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence, TextIO
+from typing import Any, TextIO
 
 from ks_cli import signed_cache
+from ks_cli.remote_terminal import (
+    checked_openbao_token,
+    is_remote_or_headless_tty,
+    prompt_openbao_token,
+)
 
 OIDC_CALLBACK_PORT = 8250
 REV_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -306,12 +312,19 @@ def acquire_openbao_token(
     jwt_role: str,
     oidc_role: str = "admin",
     env: Mapping[str, str] | None = None,
+    stdin_isatty: bool | None = None,
+    system_name: str | None = None,
+    prompt_fn: Callable[[str], str] | None = None,
 ) -> tuple[str, bool]:
     """Return `(token, should_revoke_on_exit)`."""
     e = os.environ if env is None else env
-    for key in ("VAULT_TOKEN", "BAO_TOKEN"):
-        if e.get(key):
-            return str(e[key]), False
+    for key in ("OPENBAO_TOKEN", "BAO_TOKEN", "VAULT_TOKEN"):
+        raw = (e.get(key) or "").strip()
+        if raw:
+            try:
+                return checked_openbao_token(raw, key), False
+            except ValueError as exc:
+                die(str(exc))
 
     req_url = e.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
     req_tok = e.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
@@ -337,6 +350,9 @@ def acquire_openbao_token(
         if not token:
             die("OpenBao jwt-forgejo login returned no client_token")
         return token, True
+
+    if is_remote_or_headless_tty(env=e, stdin_isatty=stdin_isatty, system_name=system_name):
+        return prompt_openbao_token(base_url, role=oidc_role, prompt_fn=prompt_fn), True
 
     return _oidc_browser_login(base_url, role=oidc_role), True
 

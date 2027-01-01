@@ -557,6 +557,81 @@ class KsPublishTests(unittest.TestCase):
             "code": ["test-code"], "state": ["test-state"], "client_nonce": [nonce],
         })
 
+    def test_acquire_openbao_token_honors_openbao_token_env(self) -> None:
+        with patch.object(publish, "_oidc_browser_login", side_effect=AssertionError("must not open browser")):
+            token, revoke = publish.acquire_openbao_token(
+                "https://bao.example.com",
+                ci_mode=False,
+                jwt_role="fleet-publish",
+                env={"OPENBAO_TOKEN": "hvs.env-token"},
+                stdin_isatty=True,
+            )
+        self.assertEqual(token, "hvs.env-token")
+        self.assertFalse(revoke)
+
+    def test_acquire_openbao_token_remote_ssh_and_termius_use_token_prompt(self) -> None:
+        for env in (
+            {"SSH_CONNECTION": "100.64.0.1 5555 100.64.0.2 22"},
+            {"DISPLAY": ":0", "TERM_PROGRAM": "Termius"},
+        ):
+            with self.subTest(env=env):
+                stderr_buf = io.StringIO()
+                with (
+                    patch.object(
+                        publish,
+                        "_oidc_browser_login",
+                        side_effect=AssertionError("must not bind localhost:8250 on remote SSH"),
+                    ),
+                    redirect_stderr(stderr_buf),
+                ):
+                    token, revoke = publish.acquire_openbao_token(
+                        "https://bao.example.com",
+                        ci_mode=False,
+                        jwt_role="fleet-publish",
+                        oidc_role="admin",
+                        env=env,
+                        stdin_isatty=True,
+                        prompt_fn=lambda _prompt: "\x1b[I\x1b[200~hvs.mobile-tok\x1b[201~\x1b[O\n",
+                    )
+                self.assertEqual(token, "hvs.mobile-tok")
+                self.assertTrue(revoke)
+                self.assertIn("https://bao.example.com/ui/", stderr_buf.getvalue())
+
+    def test_ssh_cert_remote_prompt_revokes_token_on_failure_and_interrupt(self) -> None:
+        for mode in ("missing_key", "interrupt_sign"):
+            with self.subTest(mode=mode):
+                calls: list[list[str]] = []
+
+                def fake_run(cmd, **kwargs):
+                    calls.append(list(cmd))
+                    if cmd[:2] == ["bao", "write"] and mode == "interrupt_sign":
+                        raise KeyboardInterrupt("aborted")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+                args = ["--addr", "https://bao.example.com", "--user", "alice"]
+                if mode == "missing_key":
+                    args.extend(["--key", "/nonexistent/ks-test-key"])
+                else:
+                    args.append("--ephemeral")
+
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"SSH_AUTH_SOCK": "/tmp/fake.sock", "SSH_CONNECTION": "100.64.0.1 1 100.64.0.2 22"},
+                        clear=True,
+                    ),
+                    patch.object(secrets.shutil, "which", return_value="/usr/bin/fake"),
+                    patch.object(secrets, "is_remote_or_headless_tty", return_value=True),
+                    patch.object(secrets, "prompt_openbao_token", return_value="hvs.ephemeral-ssh"),
+                    patch.object(secrets.subprocess, "run", side_effect=fake_run),
+                    redirect_stderr(io.StringIO()),
+                ):
+                    expected_exc = SystemExit if mode == "missing_key" else KeyboardInterrupt
+                    with self.assertRaises(expected_exc):
+                        secrets.secrets_ssh_cert(args, secrets.DefaultSecretsIntegration())
+
+                self.assertIn(["bao", "token", "revoke", "-self"], calls)
+
     def test_explicit_rev_requires_clean_checkout_and_matching_head(self) -> None:
         with (
             tempfile.TemporaryDirectory() as td,

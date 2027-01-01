@@ -184,17 +184,41 @@ def openbao_request(base_url: str, token: str, path: str, payload: dict | None =
         raise SystemExit(f"Cannot reach OpenBao at {base_url}: {exc.reason}") from None
 
 
-def acquire_openbao_token(base_url: str, oidc_role: str) -> tuple[str, bool]:
+def _load_remote_terminal():
+    ks_dir = str(Path(__file__).resolve().parent)
+    if ks_dir not in sys.path:
+        sys.path.insert(0, ks_dir)
+    from ks_cli import remote_terminal
+
+    return remote_terminal
+
+
+def acquire_openbao_token(
+    base_url: str,
+    oidc_role: str,
+    *,
+    env: dict[str, str] | None = None,
+    stdin_isatty: bool | None = None,
+    system_name: str | None = None,
+    prompt_fn=None,
+) -> tuple[str, bool]:
+    e = os.environ if env is None else env
+    rt = _load_remote_terminal()
     for var in ("BAO_TOKEN", "OPENBAO_TOKEN", "VAULT_TOKEN"):
-        val = (os.environ.get(var) or "").strip()
+        val = (e.get(var) or "").strip()
         if val:
-            return val, False
+            try:
+                return rt.checked_openbao_token(val, var), False
+            except ValueError as exc:
+                raise SystemExit(f"ks: {exc}") from None
+    if rt.is_remote_or_headless_tty(env=e, stdin_isatty=stdin_isatty, system_name=system_name):
+        return rt.prompt_openbao_token(base_url, role=oidc_role, prompt_fn=prompt_fn), True
     bao = shutil.which("bao") or "/run/current-system/sw/bin/bao"
     require(Path(bao).is_file(), "bao CLI not found; install openbao or set BAO_TOKEN.")
     print(f"Signing in to OpenBao ({base_url}) via OIDC role={oidc_role} (check your browser)...", flush=True)
     proc = subprocess.run(
         [bao, "login", "-no-store", "-field=token", "-method=oidc", f"role={oidc_role}"],
-        env={**os.environ, "BAO_ADDR": base_url, "VAULT_ADDR": base_url},
+        env={**e, "BAO_ADDR": base_url, "VAULT_ADDR": base_url},
         stdout=subprocess.PIPE,
         text=True,
         check=False,
