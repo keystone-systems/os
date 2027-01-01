@@ -1296,6 +1296,8 @@ class UpdateRunner:
         self._socket_targets[host] = target
         ssh_opts = [
             "-o",
+            "ConnectTimeout=10",
+            "-o",
             "ControlMaster=auto",
             "-o",
             f"ControlPath={self._socket_dir / f'{host}.sock'}",
@@ -1373,13 +1375,28 @@ class UpdateRunner:
             return res or "unknown"
         target, ssh_opts = self._ssh_setup(host)
         strict = (self.hardware_key_ssh or self.signed_plan) and not self.cfg.dry_run
-        proc = subprocess.run(
-            ["ssh", *ssh_opts, target, "readlink", "-f", "/run/current-system"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        probe_timeout: int | None = None if self.hardware_key_ssh else 15
+        try:
+            proc = subprocess.run(
+                ["ssh", *ssh_opts, target, "readlink", "-f", "/run/current-system"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=probe_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            if strict:
+                print(
+                    f"ks: timed out probing {host} ({target}) via SSH after {probe_timeout}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                sys.exit(1)
+            return "unknown"
         if strict and proc.returncode != 0:
+            stderr_text = (proc.stderr or "").strip()
+            err = stderr_text.splitlines()[0] if stderr_text else f"exit {proc.returncode}"
+            print(f"ks: failed to reach {host} ({target}) via SSH: {err}", file=sys.stderr, flush=True)
             sys.exit(1)
         return proc.stdout.strip() or "unknown"
 
@@ -1392,13 +1409,28 @@ class UpdateRunner:
             return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unknown"
         target, ssh_opts = self._ssh_setup(host)
         strict = (self.hardware_key_ssh or self.signed_plan) and not self.cfg.dry_run
-        proc = subprocess.run(
-            ["ssh", *ssh_opts, target, "readlink", "-e", "/nix/var/nix/profiles/system"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        probe_timeout: int | None = None if self.hardware_key_ssh else 15
+        try:
+            proc = subprocess.run(
+                ["ssh", *ssh_opts, target, "readlink", "-e", "/nix/var/nix/profiles/system"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=probe_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            if strict:
+                print(
+                    f"ks: timed out probing {host} ({target}) via SSH after {probe_timeout}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                sys.exit(1)
+            return "unknown"
         if strict and proc.returncode != 0:
+            stderr_text = (proc.stderr or "").strip()
+            err = stderr_text.splitlines()[0] if stderr_text else f"exit {proc.returncode}"
+            print(f"ks: failed to reach {host} ({target}) via SSH: {err}", file=sys.stderr, flush=True)
             sys.exit(1)
         return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unknown"
 
@@ -1415,10 +1447,17 @@ class UpdateRunner:
         cfg = self.cfg
         # Pre-initialize shared inventory and SSH control socket directory before
         # fanning out parallel workers so threads never race on `_socket_dir`.
-        if any(h != self.local_host for h in self.hosts):
+        remote_hosts = [h for h in self.hosts if h != self.local_host]
+        if remote_hosts:
             self._host_inventory()
             if self._socket_dir is None:
                 self._socket_dir = Path(tempfile.mkdtemp(prefix="ks-ssh."))
+            if not cfg.json_output:
+                print(
+                    f"Probing {len(remote_hosts)} remote host(s): {', '.join(remote_hosts)}...",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
         generations = operator_plan.run_parallel(self.hosts, self._read_generations)
         targets_info: list[tuple[str, str, str, str]] = []

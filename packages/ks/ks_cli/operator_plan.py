@@ -117,8 +117,8 @@ def format_enrollment_migration_guidance(changes: Sequence[EnrollmentChange]) ->
     return "\n".join(lines)
 
 
-def check_clean_head(repo_root: Path, revision: str, *, offline: bool) -> bool:
-    """Verify repo_root is a clean main checkout matching revision and origin/main."""
+def diagnose_clean_head(repo_root: Path, revision: str, *, offline: bool) -> str | None:
+    """Return None if repo_root is a clean main checkout matching revision and origin/main, else a reason."""
 
     def _git(*args: str) -> subprocess.CompletedProcess[str]:
         env = {
@@ -137,20 +137,53 @@ def check_clean_head(repo_root: Path, revision: str, *, offline: bool) -> bool:
 
     branch = _git("branch", "--show-current")
     if branch.returncode != 0 or branch.stdout.strip() != "main":
-        return False
+        actual = branch.stdout.strip() if branch.returncode == 0 else "<unknown>"
+        return f"not on branch main (currently '{actual}')"
     head = _git("rev-parse", "HEAD")
     if head.returncode != 0 or head.stdout.strip() != revision:
-        return False
+        actual = head.stdout.strip()[:12] if head.returncode == 0 else "<unknown>"
+        return f"HEAD ({actual}) does not match expected revision ({revision[:12]})"
     origin_main = _git("rev-parse", "origin/main")
     if origin_main.returncode != 0 or origin_main.stdout.strip() != revision:
-        return False
+        actual = origin_main.stdout.strip()[:12] if origin_main.returncode == 0 else "<unknown>"
+        return f"origin/main ({actual}) does not match expected revision ({revision[:12]})"
     dirty = _git("status", "--porcelain")
     if dirty.returncode != 0 or dirty.stdout.strip() != "":
-        return False
+        return "working tree has uncommitted changes"
     if offline:
-        return True
+        return None
     ls_remote = _git("ls-remote", "--exit-code", "origin", "refs/heads/main")
-    return ls_remote.returncode == 0 and ls_remote.stdout.strip() == f"{revision}\trefs/heads/main"
+    if ls_remote.returncode != 0:
+        return "failed to query origin/main"
+    remote_line = ls_remote.stdout.strip()
+    if remote_line != f"{revision}\trefs/heads/main":
+        remote_rev = remote_line.split()[0] if remote_line else ""
+        if not remote_rev:
+            return "failed to query origin/main"
+        # Verify signed revision is strictly an ancestor of the remote tip (fast-forward advance),
+        # never a rollback or divergent force-push. Use --refmap= so only FETCH_HEAD is updated
+        # and refs/remotes/origin/main is never mutated.
+        fetched = _git("fetch", "--quiet", "--no-tags", "--refmap=", "origin", "refs/heads/main")
+        fetch_head = _git("rev-parse", "FETCH_HEAD") if fetched.returncode == 0 else None
+        if (
+            fetched.returncode == 0
+            and fetch_head is not None
+            and fetch_head.returncode == 0
+            and fetch_head.stdout.strip() == remote_rev
+        ):
+            anc = _git("merge-base", "--is-ancestor", revision, remote_rev)
+            if anc.returncode == 0:
+                return f"origin/main advanced to {remote_rev[:12]} (signed revision {revision[:12]})"
+        return (
+            f"origin/main diverged or rolled back to {remote_rev[:12]} "
+            f"(signed revision {revision[:12]} is not an ancestor)"
+        )
+    return None
+
+
+def check_clean_head(repo_root: Path, revision: str, *, offline: bool) -> bool:
+    """Verify repo_root is a clean main checkout matching revision and origin/main."""
+    return diagnose_clean_head(repo_root, revision, offline=offline) is None
 
 
 def select_connected_operator_key() -> str:
@@ -563,9 +596,12 @@ def operator_update(ctx: OperatorContext) -> int:
     if ctx.dry_run:
         return 0
 
-    clean_head_fn = ctx.clean_head or (
-        lambda repo, rev, off: check_clean_head(repo, rev, offline=off)
-    )
+    def _check_clean_head_reason() -> str | None:
+        if ctx.clean_head is not None:
+            return None if ctx.clean_head(ctx.repo_root, ctx.revision, ctx.offline) else "stale or dirty checkout"
+        if check_clean_head(ctx.repo_root, ctx.revision, offline=ctx.offline):
+            return None
+        return diagnose_clean_head(ctx.repo_root, ctx.revision, offline=ctx.offline) or "stale or dirty checkout"
 
     # One outstanding challenge per host. Keep concurrent clients of this
     # checkout from replacing a plan while its operator reviews it.
@@ -578,8 +614,9 @@ def operator_update(ctx: OperatorContext) -> int:
                 "ks: another signed session is using this checkout. Wait for it to finish."
             ) from exc
 
-        if not clean_head_fn(ctx.repo_root, ctx.revision, ctx.offline):
-            raise OperatorPlanError("ks: stale or dirty checkout")
+        clean_reason = _check_clean_head_reason()
+        if clean_reason is not None:
+            raise OperatorPlanError(f"ks: stale or dirty checkout ({clean_reason})")
 
         states: dict[str, dict[str, Any]] = {}
         closures: dict[str, str | None] = {}
@@ -771,8 +808,9 @@ def operator_update(ctx: OperatorContext) -> int:
         # Cache only Nix store contents. Never issue or save challenges, approvals
         # or success records here. The signing run must recompute its own plan.
         if ctx.prepare_only:
-            if not clean_head_fn(ctx.repo_root, ctx.revision, ctx.offline):
-                raise OperatorPlanError("ks: main changed during preparation")
+            clean_reason = _check_clean_head_reason()
+            if clean_reason is not None:
+                raise OperatorPlanError(f"ks: main changed during preparation ({clean_reason})")
             if ctx.publish_closures is not None:
                 ctx.publish_closures()
             print(
@@ -831,8 +869,9 @@ def operator_update(ctx: OperatorContext) -> int:
                     target_obj["services"] = services_spec
                 targets.append(target_obj)
 
-            if not clean_head_fn(ctx.repo_root, ctx.revision, ctx.offline):
-                raise OperatorPlanError("ks: stale or dirty checkout before signing")
+            clean_reason = _check_clean_head_reason()
+            if clean_reason is not None:
+                raise OperatorPlanError(f"ks: stale or dirty checkout before signing ({clean_reason})")
 
             now = ctx.now_fn()
             ttl = DEFERRED_PLAN_TTL_SECONDS if use_deferred else PLAN_TTL_SECONDS
@@ -861,57 +900,47 @@ def operator_update(ctx: OperatorContext) -> int:
             # 4. Sign the plan via the Approval Handoff FSM (locally with retry, or remotely over fd 3/4).
             t_sign = time.monotonic()
             if ctx.remote_signature:
-                if not ctx.check_auth:
-                    handoff.dispatch(
-                        approval_handoff.PlanReady(
-                            key_label="remote-signer",
-                            plan_summary=f"{ctx.fleet} @ {ctx.revision[:12]}",
-                            hosts=tuple(changed),
-                            max_attempts=1,
-                        )
+                handoff.dispatch(
+                    approval_handoff.PlanReady(
+                        key_label="remote-signer",
+                        plan_summary=f"{ctx.fleet} @ {ctx.revision[:12]}",
+                        hosts=tuple(changed),
+                        max_attempts=1,
                     )
+                )
                 os.write(ctx.remote_plan_fd, (_compact_json(plan) + "\n").encode("utf-8"))
                 sig = _read_remote_signature(ctx.remote_sig_fd)
                 canonical_message = json.dumps(plan, indent=2) + "\n"
                 envelope: dict[str, Any] = {"signature": sig, "message": canonical_message}
-                if not ctx.check_auth:
-                    handoff.dispatch(approval_handoff.SignerSucceeded())
+                handoff.dispatch(approval_handoff.SignerSucceeded())
             else:
                 confirm_fn = ctx.confirm_retry or (
                     lambda msg: _default_confirm_retry(msg, ctx.stderr)
                 )
                 assert fido_identity is not None
                 key_label = Path(fido_identity).name
-                if not ctx.check_auth:
-                    handoff.dispatch(
-                        approval_handoff.PlanReady(
-                            key_label=key_label,
-                            plan_summary=f"{ctx.fleet} @ {ctx.revision[:12]}",
-                            hosts=tuple(changed),
-                            max_attempts=MAX_SIGN_ATTEMPTS,
-                        )
+                handoff.dispatch(
+                    approval_handoff.PlanReady(
+                        key_label=key_label,
+                        plan_summary=f"{ctx.fleet} @ {ctx.revision[:12]}",
+                        hosts=tuple(changed),
+                        max_attempts=MAX_SIGN_ATTEMPTS,
                     )
-                else:
-                    print(
-                        f"ks: using connected key {key_label}. Follow PIN and touch prompts.",
-                        file=ctx.stderr,
-                        flush=True,
-                    )
+                )
                 envelope = None  # type: ignore[assignment]
                 for attempt in range(1, MAX_SIGN_ATTEMPTS + 1):
                     assert fido_identity is not None
                     try:
                         envelope = ctx.sign_plan(fido_identity, plan)
-                        if not ctx.check_auth:
-                            handoff.dispatch(approval_handoff.SignerSucceeded())
+                        handoff.dispatch(approval_handoff.SignerSucceeded())
                         break
                     except KeyboardInterrupt:
-                        if not ctx.check_auth and handoff.state not in approval_handoff.TERMINAL_STATES:
+                        if handoff.state not in approval_handoff.TERMINAL_STATES:
                             handoff.dispatch(approval_handoff.Cancelled("interrupted by operator"))
                         raise
                     except OperatorPlanError as exc:
                         can_retry = attempt < MAX_SIGN_ATTEMPTS
-                        if not ctx.check_auth and handoff.state not in approval_handoff.TERMINAL_STATES:
+                        if handoff.state not in approval_handoff.TERMINAL_STATES:
                             handoff.dispatch(
                                 approval_handoff.SignerFailed(
                                     reason=str(exc),
@@ -921,14 +950,14 @@ def operator_update(ctx: OperatorContext) -> int:
                         if not can_retry or not confirm_fn(
                             f"ks: YubiKey signing failed ({exc}). Retry ({attempt}/{MAX_SIGN_ATTEMPTS - 1})?"
                         ):
-                            if not ctx.check_auth and handoff.state == approval_handoff.HandoffState.RETRY_PROMPT:
+                            if handoff.state == approval_handoff.HandoffState.RETRY_PROMPT:
                                 handoff.dispatch(approval_handoff.RetryDeclined())
                             raise
                         try:
                             fido_identity = ctx.select_operator_key()
                         except Exception:
                             pass
-                        if not ctx.check_auth and handoff.state == approval_handoff.HandoffState.RETRY_PROMPT:
+                        if handoff.state == approval_handoff.HandoffState.RETRY_PROMPT:
                             handoff.dispatch(
                                 approval_handoff.RetryAccepted(
                                     key_label=Path(fido_identity).name,
@@ -970,11 +999,38 @@ def operator_update(ctx: OperatorContext) -> int:
                         _cancel_hosts(ctx, verified_hosts)
                         raise
                     timings["build+copy"] = time.monotonic() - t_build
+                    os_count = sum(1 for h in changed if ctx.targets[h].os_needed)
+                    print(
+                        f"ks: built and attested {os_count} closure(s) in {timings['build+copy']:.1f}s. "
+                        f"Applying approved revision {ctx.revision[:12]}...",
+                        file=ctx.stderr,
+                        flush=True,
+                    )
 
-                if not clean_head_fn(ctx.repo_root, ctx.revision, ctx.offline):
-                    if verified_hosts:
-                        _cancel_hosts(ctx, verified_hosts)
-                    raise OperatorPlanError(f"ks: stale or dirty checkout before {op}")
+                clean_reason = _check_clean_head_reason()
+                if clean_reason is not None:
+                    # In deferred approve-before-build mode, the signed plan, host verification,
+                    # and immutable pinned .drv build+attestation are already cryptographically
+                    # bound to ctx.revision. If the local checkout is still clean at ctx.revision
+                    # and *only* remote origin/main advanced during the build, warn and apply the
+                    # already-approved revision. All other failures (dirty tree, branch/HEAD
+                    # mismatch, failed origin query, or custom clean_head rejection) still fail closed.
+                    remote_only_advance = (
+                        op == "apply"
+                        and use_deferred
+                        and clean_reason.startswith("origin/main advanced to ")
+                    )
+                    if remote_only_advance:
+                        print(
+                            f"ks: note — {clean_reason}; "
+                            f"applying your already-approved revision {ctx.revision[:12]}.",
+                            file=ctx.stderr,
+                            flush=True,
+                        )
+                    else:
+                        if verified_hosts:
+                            _cancel_hosts(ctx, verified_hosts)
+                        raise OperatorPlanError(f"ks: stale or dirty checkout before {op} ({clean_reason})")
 
                 t_op = time.monotonic()
 
@@ -1048,7 +1104,7 @@ def operator_update(ctx: OperatorContext) -> int:
                             if ctx.on_applied is not None:
                                 ctx.on_applied(h, plan_view, closures[h])
 
-                if op == "verify" and not ctx.check_auth and handoff.state == approval_handoff.HandoffState.SIGNED:
+                if op in ("verify", "check") and handoff.state == approval_handoff.HandoffState.SIGNED:
                     handoff.dispatch(approval_handoff.VerifyStarted())
 
                 if op == "apply":
@@ -1060,12 +1116,12 @@ def operator_update(ctx: OperatorContext) -> int:
                     try:
                         _process_op_batch(changed)
                     except Exception as exc:
-                        if op == "verify" and not ctx.check_auth and handoff.state == approval_handoff.HandoffState.VERIFYING:
+                        if op in ("verify", "check") and handoff.state == approval_handoff.HandoffState.VERIFYING:
                             handoff.dispatch(approval_handoff.VerifyFailed(str(exc)))
                         raise
-                    if op == "verify" and not ctx.check_auth and handoff.state == approval_handoff.HandoffState.VERIFYING:
+                    if op in ("verify", "check") and handoff.state == approval_handoff.HandoffState.VERIFYING:
                         handoff.dispatch(approval_handoff.VerifySucceeded(tuple(changed)))
-                        if ctx.on_approval_verified is not None:
+                        if op == "verify" and ctx.on_approval_verified is not None:
                             ctx.on_approval_verified()
                 timings[op] = time.monotonic() - t_op
 

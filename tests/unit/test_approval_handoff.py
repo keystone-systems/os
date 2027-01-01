@@ -16,6 +16,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from ks_cli import approval_handoff, operator_plan
 
@@ -495,7 +496,7 @@ class OperatorPlanDeduplicationTests(unittest.TestCase):
         def op_req(h: str, payload: dict[str, object]) -> dict[str, object]:
             op = str(payload["op"])
             log.append(f"{op} {h}")
-            if op == "prepare":
+            if op in ("prepare", "probe"):
                 return {**status_payload, "nonce": "n" * 64}
             if op == "verify":
                 return {"verified": h, "pendingBuild": True}
@@ -538,6 +539,351 @@ class OperatorPlanDeduplicationTests(unittest.TestCase):
         self.assertIn("authHandoff", milestones)
         self.assertIn("signed", milestones)
         self.assertIn("approvalVerified", milestones)
+
+    def test_check_auth_runs_approval_handoff_fsm_milestones(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ks-check-auth-fsm-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        repo = tmp / "repo"
+        repo.mkdir()
+        rev = "a" * 40
+        status_payload = {
+            "name": "ocean",
+            "mode": "switch",
+            "enrollment": "b" * 64,
+            "datasets": {},
+            "current": "old",
+            "staged": "old",
+            "booted": "old",
+            "fleet": "example/fleet",
+            "protocol": "keystone-operator-os-v1",
+            "deferred": True,
+        }
+
+        def op_req(h: str, payload: dict[str, object]) -> dict[str, object]:
+            op = str(payload["op"])
+            if op == "status":
+                return dict(status_payload)
+            if op in ("prepare", "probe"):
+                return {**status_payload, "nonce": "n" * 64}
+            if op == "check":
+                return {"authenticated": h}
+            raise AssertionError(f"unexpected op {op}")
+
+        milestones: list[str] = []
+        stderr = io.StringIO()
+        ctx = operator_plan.OperatorContext(
+            repo_root=repo,
+            fleet="example/fleet",
+            revision=rev,
+            local_host="workstation",
+            hosts=("ocean",),
+            targets={"ocean": operator_plan.HostTarget(mode="switch", os_needed=True)},
+            operator_request=op_req,
+            select_operator_key=lambda: "/home/test/.ssh/id_ed25519_sk_test",
+            sign_plan=lambda _k, p: {"message": json.dumps(p, indent=2) + "\n", "signature": "sig"},
+            digest_closure=lambda _p: "0" * 64,
+            build_host=lambda _h: str(tmp / "unused"),
+            copy_closure=lambda _h, _p, _off: None,
+            clean_head=lambda _r, _rev, _o: True,
+            check_auth=True,
+            on_milestone=milestones.append,
+            stdout=io.StringIO(),
+            stderr=stderr,
+        )
+        rc = operator_plan.operator_update(ctx)
+        self.assertEqual(rc, 0)
+        self.assertIn("approvalReady", milestones)
+        self.assertIn("signed", milestones)
+        self.assertIn("approvalVerified", milestones)
+        self.assertIn("Enter your YubiKey PIN, then touch the blinking key", stderr.getvalue())
+
+    def test_deferred_apply_succeeds_only_on_remote_origin_advance_and_fails_closed_otherwise(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ks-deferred-advance-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        repo = tmp / "repo"
+        repo.mkdir()
+        cdir = tmp / ("0" * 32 + "-nixos-system-ocean")
+        (cdir / "etc/keystone").mkdir(parents=True)
+        rev = "a" * 40
+        (cdir / "etc/keystone/operator-fleet.json").write_text(
+            json.dumps(
+                {
+                    "revision": rev,
+                    "name": "ocean",
+                    "fleet": "example/fleet",
+                    "mode": "switch",
+                    "enrollment": "b" * 64,
+                    "datasets": {},
+                }
+            ) + "\n",
+            encoding="utf-8",
+        )
+        status_payload = {
+            "name": "ocean",
+            "mode": "switch",
+            "enrollment": "b" * 64,
+            "datasets": {},
+            "current": "old",
+            "staged": "old",
+            "booted": "old",
+            "fleet": "example/fleet",
+            "protocol": "keystone-operator-os-v1",
+            "deferred": True,
+        }
+
+        def _run_with_post_build_reason(reason: str | None) -> tuple[int, list[str], str]:
+            state = {"reason": None}
+            ops_seen: list[str] = []
+
+            def build_and_mutate(_hs: object) -> dict[str, str]:
+                state["reason"] = reason
+                return {"ocean": str(cdir)}
+
+            def op_req(h: str, payload: dict[str, object]) -> dict[str, object]:
+                op = str(payload["op"])
+                ops_seen.append(op)
+                if op in ("prepare", "probe"):
+                    return {**status_payload, "nonce": "n" * 64}
+                if op == "verify":
+                    return {"verified": h, "pendingBuild": True}
+                if op == "apply":
+                    return {"applied": h, "mode": "switch", "staged": str(cdir), "current": str(cdir)}
+                if op == "cancel":
+                    return {"cancelled": h}
+                raise AssertionError(f"unexpected op {op}")
+
+            stderr = io.StringIO()
+            ctx = operator_plan.OperatorContext(
+                repo_root=repo,
+                fleet="example/fleet",
+                revision=rev,
+                local_host="workstation",
+                hosts=("ocean",),
+                targets={"ocean": operator_plan.HostTarget(mode="switch", os_needed=True)},
+                operator_request=op_req,
+                initial_statuses={"ocean": status_payload},
+                select_operator_key=lambda: "/home/test/.ssh/id_ed25519_sk_test",
+                sign_plan=lambda _k, p: {"message": json.dumps(p, indent=2) + "\n", "signature": "sig"},
+                digest_closure=lambda _p: "0" * 64,
+                evaluate_closures=lambda _hs: {"ocean": str(cdir)},
+                build_changed_fleet=build_and_mutate,
+                build_host=lambda _h: str(cdir),
+                copy_closure=lambda _h, _p, _off: None,
+                local_signer_supports_deferred=lambda: True,
+                stdout=io.StringIO(),
+                stderr=stderr,
+            )
+            with (
+                patch.object(
+                    operator_plan,
+                    "check_clean_head",
+                    side_effect=lambda *_a, **_kw: state["reason"] is None,
+                ),
+                patch.object(
+                    operator_plan,
+                    "diagnose_clean_head",
+                    side_effect=lambda *_a, **_kw: state["reason"],
+                ),
+            ):
+                rc = operator_plan.operator_update(ctx)
+            return rc, ops_seen, stderr.getvalue()
+
+        # 1. Remote origin/main advancing during the build proceeds with a note.
+        rc, ops, err = _run_with_post_build_reason(
+            f"origin/main advanced to bbbbbbbbbbbb (signed revision {rev[:12]})"
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn("apply", ops)
+        self.assertNotIn("cancel", ops)
+        self.assertIn("origin/main advanced to bbbbbbbbbbbb", err)
+        self.assertIn("Applying approved revision", err)
+
+        # 2. Dirty working tree or failed origin query still fails closed and cancels verified hosts.
+        for blocking_reason in (
+            "working tree has uncommitted changes",
+            "failed to query origin/main",
+        ):
+            cancelled: list[str] = []
+
+            def _run_blocking(reason: str) -> None:
+                state = {"reason": None}
+
+                def build_and_mutate(_hs: object) -> dict[str, str]:
+                    state["reason"] = reason
+                    return {"ocean": str(cdir)}
+
+                def op_req(h: str, payload: dict[str, object]) -> dict[str, object]:
+                    op = str(payload["op"])
+                    if op in ("prepare", "probe"):
+                        return {**status_payload, "nonce": "n" * 64}
+                    if op == "verify":
+                        return {"verified": h, "pendingBuild": True}
+                    if op == "cancel":
+                        cancelled.append(h)
+                        return {"cancelled": h}
+                    raise AssertionError(f"unexpected op {op}")
+
+                ctx = operator_plan.OperatorContext(
+                    repo_root=repo,
+                    fleet="example/fleet",
+                    revision=rev,
+                    local_host="workstation",
+                    hosts=("ocean",),
+                    targets={"ocean": operator_plan.HostTarget(mode="switch", os_needed=True)},
+                    operator_request=op_req,
+                    initial_statuses={"ocean": status_payload},
+                    select_operator_key=lambda: "/home/test/.ssh/id_ed25519_sk_test",
+                    sign_plan=lambda _k, p: {"message": json.dumps(p, indent=2) + "\n", "signature": "sig"},
+                    digest_closure=lambda _p: "0" * 64,
+                    evaluate_closures=lambda _hs: {"ocean": str(cdir)},
+                    build_changed_fleet=build_and_mutate,
+                    build_host=lambda _h: str(cdir),
+                    copy_closure=lambda _h, _p, _off: None,
+                    local_signer_supports_deferred=lambda: True,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                )
+                with (
+                    patch.object(
+                        operator_plan,
+                        "check_clean_head",
+                        side_effect=lambda *_a, **_kw: state["reason"] is None,
+                    ),
+                    patch.object(
+                        operator_plan,
+                        "diagnose_clean_head",
+                        side_effect=lambda *_a, **_kw: state["reason"],
+                    ),
+                ):
+                    operator_plan.operator_update(ctx)
+
+            with self.assertRaises(operator_plan.OperatorPlanError) as cm:
+                _run_blocking(blocking_reason)
+            self.assertIn(blocking_reason, str(cm.exception))
+            self.assertEqual(cancelled, ["ocean"])
+
+    def test_diagnose_clean_head_distinguishes_fast_forward_from_rollback_and_force_push(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ks-clean-head-ancestry-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        origin = tmp / "origin.git"
+        work = tmp / "work"
+        peer = tmp / "peer"
+        env = {
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+
+        def git(cwd: Path, *args: str) -> str:
+            res = subprocess.run(
+                ["git", "-C", str(cwd), *args],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            return res.stdout.strip()
+
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True, env=env)
+        subprocess.run(["git", "clone", str(origin), str(work)], check=True, capture_output=True, env=env)
+        git(work, "checkout", "-B", "main")
+        (work / "f.txt").write_text("v1\n", encoding="utf-8")
+        git(work, "add", "f.txt")
+        git(work, "commit", "-m", "v1")
+        rev1 = git(work, "rev-parse", "HEAD")
+        (work / "f.txt").write_text("v2\n", encoding="utf-8")
+        git(work, "add", "f.txt")
+        git(work, "commit", "-m", "v2")
+        rev2 = git(work, "rev-parse", "HEAD")
+        git(work, "push", "-u", "origin", "main")
+
+        # Clean match at rev2
+        self.assertIsNone(operator_plan.diagnose_clean_head(work, rev2, offline=False))
+
+        # Clone a peer repo to advance, roll back, and force-push origin/main
+        subprocess.run(["git", "clone", str(origin), str(peer)], check=True, capture_output=True, env=env)
+
+        # 1. Fast-forward advance on origin/main (rev2 IS ancestor of rev3)
+        (peer / "f.txt").write_text("v3\n", encoding="utf-8")
+        git(peer, "add", "f.txt")
+        git(peer, "commit", "-m", "v3")
+        rev3 = git(peer, "rev-parse", "HEAD")
+        git(peer, "push", "origin", "main")
+        reason_ff = operator_plan.diagnose_clean_head(work, rev2, offline=False)
+        self.assertIsNotNone(reason_ff)
+        assert reason_ff is not None
+        self.assertTrue(reason_ff.startswith(f"origin/main advanced to {rev3[:12]}"))
+
+        # 2. Rollback on origin/main to rev1 (rev2 is NOT ancestor of rev1)
+        git(peer, "reset", "--hard", rev1)
+        git(peer, "push", "--force", "origin", "main")
+        reason_rb = operator_plan.diagnose_clean_head(work, rev2, offline=False)
+        self.assertIsNotNone(reason_rb)
+        assert reason_rb is not None
+        self.assertIn("diverged or rolled back", reason_rb)
+        self.assertFalse(reason_rb.startswith("origin/main advanced to "))
+
+        # 3. Divergent force-push on origin/main (rev2 is NOT ancestor of rev_div)
+        (peer / "f.txt").write_text("diverged\n", encoding="utf-8")
+        git(peer, "add", "f.txt")
+        git(peer, "commit", "-m", "diverged")
+        git(peer, "push", "--force", "origin", "main")
+        reason_div = operator_plan.diagnose_clean_head(work, rev2, offline=False)
+        self.assertIsNotNone(reason_div)
+        assert reason_div is not None
+        self.assertIn("diverged or rolled back", reason_div)
+        self.assertFalse(reason_div.startswith("origin/main advanced to "))
+
+    def test_ssh_generation_probe_times_out_cleanly_for_nonresponsive_host(self) -> None:
+        from types import SimpleNamespace
+        from ks_cli import update
+
+        runner = update.UpdateRunner.__new__(update.UpdateRunner)
+        runner.local_host = "workstation"
+        runner.hardware_key_ssh = False
+        runner.signed_plan = True
+        runner.cfg = SimpleNamespace(dry_run=True)  # type: ignore[assignment]
+        runner._ssh_setup = lambda host: ("10.0.0.99", ["-o", "ConnectTimeout=10"])  # type: ignore[method-assign]
+
+        # Dry-run returns "unknown" on timeout instead of hanging or exiting.
+        with patch.object(
+            update.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(cmd=["ssh"], timeout=15),
+        ) as mock_run:
+            self.assertEqual(runner._read_current_system("mercury"), "unknown")
+            self.assertEqual(runner._read_staged_system("mercury"), "unknown")
+            self.assertEqual(mock_run.call_args.kwargs.get("timeout"), 15)
+
+        # Live signed-plan run fails closed with exit(1) on timeout.
+        runner.cfg = SimpleNamespace(dry_run=False)  # type: ignore[assignment]
+        with (
+            patch.object(
+                update.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["ssh"], timeout=15),
+            ),
+            self.assertRaises(SystemExit) as cm,
+        ):
+            runner._read_current_system("mercury")
+        self.assertEqual(cm.exception.code, 1)
+
+        # Interactive hardware-key SSH leaves subprocess timeout unbounded so a slow
+        # PIN/touch prompt is never killed (ConnectTimeout=10 still bounds handshake).
+        runner.hardware_key_ssh = True
+        runner.signed_plan = False
+        with patch.object(
+            update.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["ssh"], 0, stdout="/nix/store/abc\n", stderr=""),
+        ) as mock_hw:
+            self.assertEqual(runner._read_current_system("mercury"), "/nix/store/abc")
+            self.assertIsNone(mock_hw.call_args.kwargs.get("timeout"))
+            self.assertEqual(runner._read_staged_system("mercury"), "/nix/store/abc")
+            self.assertIsNone(mock_hw.call_args.kwargs.get("timeout"))
 
 
 if __name__ == "__main__":
