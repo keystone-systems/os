@@ -21,6 +21,8 @@ shared platform** (NixOS + OpenBao + Flux) — never fork into divergent stacks.
     LUKS2/TPM2/FIDO2, Secure Boot, installer, signed fleet activation).
   - Zero third-party CI signing trust (GitHub/GHCR is an untrusted mirror).
   - Routine Flux-only edits must not require YubiKey touches or `vault-admin`.
+- **Required reading:** [Thinking About Data and Storage](os/data-and-storage.md)
+  and [Keystone Services: Storage Architecture](https://git.ncrmro.com/ks/services/src/branch/main/docs/storage.md).
 
 ## User 2 — NAS Appliance / Services User (`PRD-0010`)
 

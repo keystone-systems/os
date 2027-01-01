@@ -15,7 +15,7 @@ Keystone supports three adoption paths on one shared platform:
 
 ### Pre-imaged Keystone NAS Appliance (Zero-CLI)
 
-If you received a pre-imaged Keystone NAS appliance, **stop here — do not follow the CLI/ISO instructions below.** Connect power and Ethernet, open the setup address supplied with the appliance from your laptop or phone browser, and follow the guided browser pairing and passkey enrollment flow (no terminal or hardware security key required). See the [Keystone Services appliance onboarding contract](https://git.ncrmro.com/ks/services/src/branch/main/docs/onboarding-and-test-contract.md) for pilot requirements.
+If you received a pre-imaged Keystone NAS appliance, **stop here — do not follow the CLI/ISO instructions below.** Connect power and Ethernet, open the setup address supplied with the appliance from your laptop or phone browser, and follow the guided browser pairing and passkey enrollment flow (no terminal or hardware security key required). See the [Keystone Services appliance onboarding contract](https://git.ncrmro.com/ks/services/src/branch/main/docs/onboarding-and-test-contract.md) for pilot requirements, or read [Thinking About Data and Storage](os/data-and-storage.md#part-1-how-to-think-about-your-data) if you want to know how your photos, mirrors, snapshots, and encrypted backups work under the hood.
 
 ### Keystone OS (Fleet / Operator)
 
@@ -47,6 +47,7 @@ Reference and advanced installation guides:
 - [ISO Generation](os/iso-generation.md)
 - [Installer cache warming](os/installer-cache.md)
 - [Keystone OS install](os/installation.md)
+- [Thinking About Data and Storage](os/data-and-storage.md) — pools, datasets, zvols, snapshots, modern filesystems, and zero-key off-site replication (see also [NAS disk layout](os/network_attached_storage.md))
 - [Power management diagnostics](os/power-management.md)
 - Host authentication and trust boundaries: [TPM 2.0 & Secure Boot](os/tpm-enrollment.md), [Hardware keys](os/hardware-keys.md), and [Hardware-backed remote administration](os/remote-administration.md) (for cluster OIDC, passkeys, and secret brokering, see [Keystone Services: Identity, Access, and Secret Architecture](https://git.ncrmro.com/ks/services/src/branch/main/docs/identity-and-access.md))
 

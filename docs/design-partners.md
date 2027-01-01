@@ -19,6 +19,8 @@ repository mirrors publicly).
   - Headless SSH/mobile `ks update` or `ks-secrets` regressions, false
     convergence, or silent privilege escalation.
   - Dependency on GitHub Actions or third-party cloud CI for signing/trust.
+- **Required reading:** [Thinking About Data and Storage](os/data-and-storage.md)
+  and [Keystone Services: Storage Architecture](https://git.ncrmro.com/ks/services/src/branch/main/docs/storage.md).
 
 ## 2. NAS Appliance Pilot Partner (`Pilot Partner A` — User 2)
 

@@ -1,5 +1,7 @@
 # Research: Ceph/Rook + Blob Storage
 
+> **Superseded / Accuracy Notice (2027-01-01):** This early research note reflects legacy Ceph **FileStore** (removed in Ceph Reef 18.x). Modern Ceph **BlueStore** consumes **raw block devices** (dedicated disks or partitions), **cannot** run on ZFS dataset directories, and should not run with ZFS `sync=disabled`. For Keystone's current storage architecture—including how ZFS, RustFS, and Rung 2 Ceph consume raw disks, datasets, and zvols—see [Thinking About Data and Storage](../os/data-and-storage.md) and [Keystone Services: Storage Architecture](https://git.ncrmro.com/ks/services/src/branch/main/docs/storage.md).
+
 **Relates to**: REQ-006 (Clusters, FR-006/FR-007)
 
 ## Decision

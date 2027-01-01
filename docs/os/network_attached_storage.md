@@ -5,6 +5,8 @@ description: NAS hardware with redundant storage pools across multiple physical 
 
 # NAS (Network Attached Storage)
 
+> **Start with the mental model:** For how Keystone thinks about data classes, disk redundancy, snapshots over time, zvols, and zero-key encrypted off-site replication, read [Thinking About Data and Storage](data-and-storage.md). This page shows the declarative Disko pool and dataset syntax.
+
 A NAS usually provides a large shared storage pool distributed across multiple
 physical disks, typically HDDs, with redundancy at the pool level.
 
@@ -72,7 +74,6 @@ Example of provisioning a ZFS dataset on that pool:
         mountpoint = "/lake/backups";
         options = {
           compression = "zstd";
-          "com.sun:auto-snapshot" = "true";
         };
       };
     };
@@ -80,7 +81,16 @@ Example of provisioning a ZFS dataset on that pool:
 }
 ```
 
-That creates a dataset like `lake/backups` and mounts it at `/lake/backups`.
+That creates `lake/backups` and mounts it at `/lake/backups`.
+
+> **Snapshot and replication coverage:** The Disko snippet above creates the dataset only—it establishes **no** snapshot or replication schedule on its own. On Keystone hosts (`REQ-033`), register durable datasets in `keystone.os.storage.zfs.datasets` (and place datasets requiring encrypted `zrepl` replication under `<pool>/crypt`):
+>
+> ```nix
+> keystone.os.storage.zfs.datasets."lake/backups" = {
+>   class = "state"; # durable class (see REQ-033.4)
+>   managed = false; # created by Disko above; observed by the registry
+> };
+> ```
 
 Example `zpool status` output:
 

@@ -5,6 +5,7 @@ workstation, or server. One configuration specifies users, encrypted storage,
 terminal and desktop environments, services, and deployment settings.
 
 **[Get started](docs/quickstart.md)** · [Documentation](docs/index.md) ·
+[Data & storage](docs/os/data-and-storage.md) ·
 [`ks` CLI](docs/ks.md) · [Contributing](CONTRIBUTOR.md)
 
 > **Release candidate:** `v0.13.0-rc.2` is available for spare hardware and
