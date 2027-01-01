@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""Parallel, path-scoped runner for `ks/os` flake validation in CI.
+
+Accelerates `Validate / flake-check` without weakening coverage:
+  1. On full runs (`--all`, pushes to `main`, schedules, manual dispatches, or
+     PRs touching core/shared/unmatched files): runs `nix flake check --no-build`
+     (preserving 100% of Nix's schema validation across all recognized outputs
+     and systems) concurrently alongside LPT-ordered builds of all
+     `checks.<system>.*` across bounded workers (default 3 to avoid runner OOM).
+  2. On scoped PR runs (only well-defined subsystems changed, verified with
+     `git diff --no-renames --name-only -z` so renames report both old and new
+     paths): runs global hygiene (`formatting`, `flake-lock-hygiene`) plus the
+     affected check group(s) in parallel. Fails closed if any required check is
+     missing from `checks.<system>` or if any changed path is unmatched.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+# Tasks ordered slowest-first (measured on CI x86_64-linux) for LPT scheduling.
+LPT_PRIORITY: tuple[str, ...] = (
+    "out-of-band-home",
+    "os-evaluation",
+    "hardware-key-audit",
+    "encrypted-pools-evaluation",
+    "zrepl-backup-evaluation",
+    "ks-cli",
+    "zvol-storage-evaluation",
+    "binary-cache-merge",
+    "device-backups-evaluation",
+    "zfs-dataset-registry",
+    "hardware-keys",
+    "trust-collector-evaluation",
+    "template-evaluation",
+    "keystone-update-approve-flow",
+    "keystone-installer",
+    "operator-fleet",
+    "boot-observer-runtime",
+    "server-evaluation",
+)
+
+ALWAYS_CHECKS: tuple[str, ...] = (
+    "formatting",
+    "flake-lock-hygiene",
+)
+
+# Explicit path-prefix / regex rules for PR scoping. Every changed file MUST
+# match at least one rule below for scoped mode to apply; any unmatched file
+# (including docs consumed by checks such as `docs/os/pcr-posture-matrix.md`)
+# fails closed to the full check + `nix flake check --no-build` suite.
+SCOPED_RULES: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
+    # Authored changelog records are never consumed by Nix builds or checks.
+    (
+        re.compile(r"^docs/changelog/[^/]+\.md$"),
+        (),
+    ),
+    # Python ks CLI source files and their unit/preview tests (any .nix file
+    # such as packages/ks/default.nix fails closed to the full suite).
+    (
+        re.compile(
+            r"^(packages/ks/(?:ks_cli/.*\.py|[^/]+\.py)$|tests/unit/test_(approval_handoff|flow_and_dry_run|ks_cli|ks_publish|os_signed_cache|sign_intermediate|ks_flake_check)\.py$|tests/cli-preview/|bin/ks-(cli-dry-run|approval-handoff-verify)$)"
+        ),
+        (
+            "ks-cli",
+            "os-signed-cache",
+            "keystone-update-approve-flow",
+            "hardware-keys",
+            "ks-age-identity",
+            "ks-hardware-key-register",
+            "ks-dotfiles",
+        ),
+    ),
+    # Operator fleet JS signer / verifier scripts and unit tests (Nix module changes fail closed).
+    (
+        re.compile(
+            r"^(modules/os/scripts/operator-fleet\.mjs$|tests/(operator-fleet|fleet-activation)\.test\.mjs$)"
+        ),
+        ("operator-fleet", "fleet-signers", "os-evaluation"),
+    ),
+    # Installer Python scripts, manifest tooling, and installer unit tests.
+    (
+        re.compile(
+            r"^(modules/os/scripts/(installer|installer-boot|boot-security|ovmf-pcr7|secure-install-boot)\.py$|bin/keystone-installer$|scripts/(test-onboarding-manifest|publish-onboarding-manifest|generate-pcr-matrix|run-essential-twin-smoke)\.|tests/module/test-(installer|installer-boot|boot-security|ovmf-pcr7|secure-install-boot)\.py$|tests/unit/test_keystone_installer\.py$)"
+        ),
+        (
+            "installer-script",
+            "installer-manifest",
+            "keystone-installer",
+            "pcr-posture-matrix",
+            "boot-observer-runtime",
+        ),
+    ),
+    # Remote admin script and its tests.
+    (
+        re.compile(
+            r"^(modules/os/scripts/remote-admin\.py$|tests/module/test-(remote-admin|device-enrollment)\.py$)"
+        ),
+        ("remote-admin-script",),
+    ),
+    # ks-systest script and dashboard.
+    (
+        re.compile(
+            r"^(bin/ks-systest$|dashboards/keystone-dashboard-systest\.yaml$|tests/module/test-ks-systest\.py$)"
+        ),
+        ("ks-systest",),
+    ),
+)
+
+
+@dataclass(frozen=True)
+class ValidationTask:
+    label: str
+    kind: str  # "check" (nix build) or "schema" (nix flake check --no-build)
+    attr: str = ""
+
+
+def discover_checks(repo: Path, system: str) -> list[str]:
+    """Return all check names declared under `checks.<system>`; fail closed on Nix error."""
+    res = subprocess.run(
+        [
+            "nix",
+            "eval",
+            "--json",
+            "--no-update-lock-file",
+            f"{repo}#checks.{system}",
+            "--apply",
+            "builtins.attrNames",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        detail = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
+        raise RuntimeError(f"flake check discovery failed for checks.{system}: {detail}")
+    names = json.loads(res.stdout)
+    if not isinstance(names, list) or not all(isinstance(x, str) for x in names):
+        raise RuntimeError(f"unexpected checks.{system} attrNames: {names!r}")
+    if not names:
+        raise RuntimeError(f"no checks found under checks.{system}")
+    return names
+
+
+def changed_files_since(repo: Path, base_sha: str) -> list[str] | None:
+    """Return files changed between merge-base(base_sha, HEAD) and HEAD, or None on error.
+
+    Uses `--no-renames -z` so a rename reports both the deleted old path and
+    the added new path, preventing renamed core files from bypassing full checks.
+    """
+    mb = subprocess.run(
+        ["git", "-C", str(repo), "merge-base", base_sha, "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if mb.returncode != 0 or not mb.stdout.strip():
+        return None
+    base = mb.stdout.strip()
+    diff = subprocess.run(
+        ["git", "-C", str(repo), "diff", "--no-renames", "--name-only", "-z", f"{base}...HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if diff.returncode != 0:
+        return None
+    return [entry for entry in diff.stdout.split("\0") if entry]
+
+
+def order_lpt(labels: Sequence[str]) -> list[str]:
+    """Order labels slowest-first using LPT_PRIORITY, then alphabetically."""
+    rank = {name: idx for idx, name in enumerate(LPT_PRIORITY)}
+    return sorted(set(labels), key=lambda name: (rank.get(name, len(LPT_PRIORITY)), name))
+
+
+def select_checks(
+    all_checks: Sequence[str],
+    changed_files: Sequence[str] | None,
+    *,
+    force_all: bool = False,
+) -> tuple[str, list[str]]:
+    """Select checks to run and return `(mode, ordered_checks)`.
+
+    Fails closed to `("full", order_lpt(all_checks))` whenever `force_all` is
+    True, `changed_files` is unavailable/empty, or any changed file is not
+    covered by `SCOPED_RULES`. Raises `RuntimeError` if any required check
+    referenced by `ALWAYS_CHECKS` or a matched scoped rule is missing from
+    `all_checks`.
+    """
+    available = set(all_checks)
+    if force_all or not changed_files:
+        return "full", order_lpt(all_checks)
+
+    missing_always = [c for c in ALWAYS_CHECKS if c not in available]
+    if missing_always:
+        raise RuntimeError(
+            f"required global hygiene check(s) missing from flake checks: {', '.join(missing_always)}"
+        )
+
+    selected: set[str] = set(ALWAYS_CHECKS)
+    for path in changed_files:
+        matched = False
+        for pattern, targets in SCOPED_RULES:
+            if pattern.match(path) is None:
+                continue
+            matched = True
+            missing_targets = [t for t in targets if t not in available]
+            if missing_targets:
+                raise RuntimeError(
+                    f"required check(s) for '{path}' missing from flake checks: {', '.join(missing_targets)}"
+                )
+            selected.update(targets)
+            break
+        if not matched:
+            return "full", order_lpt(all_checks)
+
+    return "scoped", order_lpt(selected)
+
+
+def run_task(repo: Path, task: ValidationTask) -> tuple[str, int, float, str]:
+    """Execute a single check build or `nix flake check --no-build` schema validation."""
+    t0 = time.monotonic()
+    if task.kind == "schema":
+        cmd = [
+            "nix",
+            "flake",
+            "check",
+            "--no-build",
+            "--no-update-lock-file",
+            "--keep-going",
+            str(repo),
+        ]
+    else:
+        cmd = [
+            "nix",
+            "build",
+            "--no-link",
+            "--no-update-lock-file",
+            f"{repo}#{task.attr}",
+        ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    dt = time.monotonic() - t0
+    output = ""
+    if res.returncode != 0:
+        combined = "\n".join(part for part in (res.stdout.strip(), res.stderr.strip()) if part)
+        lines = combined.splitlines()
+        output = "\n".join(lines[-40:])
+    return task.label, res.returncode, dt, output
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Parallel, path-scoped ks/os flake check runner")
+    parser.add_argument("--repo", default=".", help="Path to flake repository (default: .)")
+    parser.add_argument("--system", default="x86_64-linux", help="Target Nix system (default: x86_64-linux)")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=min(os.cpu_count() or 3, 3),
+        help="Max concurrent nix workers (default: min(nproc, 3))",
+    )
+    parser.add_argument("--base-sha", default="", help="PR base SHA for path-scoped check selection")
+    parser.add_argument("--all", action="store_true", help="Force running all checks and full flake schema eval")
+    parser.add_argument("--dry-run", action="store_true", help="Print selected tasks as JSON without running")
+    args = parser.parse_args(argv)
+
+    repo = Path(args.repo).resolve()
+    t_start = time.monotonic()
+    try:
+        all_checks = discover_checks(repo, args.system)
+        changed = changed_files_since(repo, args.base_sha) if (args.base_sha and not args.all) else None
+        mode, selected_checks = select_checks(all_checks, changed, force_all=args.all)
+    except RuntimeError as exc:
+        print(f"ks-flake-check: {exc}", file=sys.stderr, flush=True)
+        return 1
+
+    check_tasks: list[ValidationTask] = [
+        ValidationTask(label=name, kind="check", attr=f"checks.{args.system}.{name}")
+        for name in selected_checks
+    ]
+    rank = {name: idx for idx, name in enumerate(LPT_PRIORITY)}
+    check_tasks.sort(key=lambda t: (rank.get(t.label, len(LPT_PRIORITY)), t.label))
+    schema_task = ValidationTask(label="flake-schema-eval", kind="schema") if mode == "full" else None
+    total_tasks = len(check_tasks) + (1 if schema_task else 0)
+
+    if args.dry_run:
+        labels = [t.label for t in check_tasks] + ([schema_task.label] if schema_task else [])
+        print(
+            json.dumps(
+                {
+                    "mode": mode,
+                    "workers": max(1, args.workers),
+                    "totalAvailableChecks": len(all_checks),
+                    "selectedChecksCount": len(selected_checks),
+                    "includesSchemaEval": schema_task is not None,
+                    "changedFiles": changed,
+                    "selected": labels,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    workers = max(1, min(args.workers, len(check_tasks))) if check_tasks else 1
+    schema_note = " + flake-schema-eval" if schema_task else ""
+    print(
+        f"ks-flake-check: running {len(selected_checks)}/{len(all_checks)} check(s){schema_note} "
+        f"(mode={mode}, workers={workers}, system={args.system})",
+        flush=True,
+    )
+
+    failures: list[tuple[str, int, float, str]] = []
+    passed = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(run_task, repo, task) for task in check_tasks]
+        for fut in concurrent.futures.as_completed(futs):
+            label, rc, dt, tail = fut.result()
+            status = "PASS" if rc == 0 else f"FAIL(rc={rc})"
+            print(f"  [{status:10s}] {label:34s} {dt:5.1f}s", flush=True)
+            if rc == 0:
+                passed += 1
+            else:
+                failures.append((label, rc, dt, tail))
+
+    # Run `nix flake check --no-build` solo after parallel check builds so it
+    # never competes with concurrent Nix evaluators for pod cgroup RAM (avoids OOM SIGKILL).
+    if schema_task is not None:
+        label, rc, dt, tail = run_task(repo, schema_task)
+        status = "PASS" if rc == 0 else f"FAIL(rc={rc})"
+        print(f"  [{status:10s}] {label:34s} {dt:5.1f}s", flush=True)
+        if rc == 0:
+            passed += 1
+        else:
+            failures.append((label, rc, dt, tail))
+
+    total_dt = time.monotonic() - t_start
+    if failures:
+        print(
+            f"\nks-flake-check: {len(failures)}/{total_tasks} FAILED "
+            f"({passed} passed) in {total_dt:.1f}s",
+            file=sys.stderr,
+            flush=True,
+        )
+        for label, rc, dt, tail in sorted(failures):
+            print(f"\n--- FAILURE: {label} (rc={rc}, {dt:.1f}s) ---\n{tail}", file=sys.stderr, flush=True)
+        return 1
+
+    print(
+        f"ks-flake-check: {passed}/{total_tasks} passed in {total_dt:.1f}s "
+        f"(mode={mode}, workers={workers})",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

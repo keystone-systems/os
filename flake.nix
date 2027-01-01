@@ -493,7 +493,7 @@
               ''
                 cd ${self}
                 PYTHONPATH=packages/ks:tests/unit python3 -m unittest -v \
-                  test_approval_handoff test_flow_and_dry_run test_ks_cli test_ks_publish test_os_signed_cache test_sign_intermediate
+                  test_approval_handoff test_flow_and_dry_run test_ks_cli test_ks_flake_check test_ks_publish test_os_signed_cache test_sign_intermediate
                 touch "$out"
               '';
           os-signed-cache = import ./tests/module/os-signed-cache.nix {

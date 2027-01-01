@@ -34,11 +34,22 @@ jobs:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           github-server-url: https://git.ncrmro.com
+          fetch-depth: 0
           persist-credentials: false
-      - name: Run flake checks
-        # Use the runner's configured local RustFS pull-through cache + fleet cache
-        # (with automatic fallback to cache.nixos.org).
-        run: nix flake check --no-update-lock-file --keep-going -L
+      - name: Run parallel flake checks
+        # Parallelizes checks.x86_64-linux.* across CPU cores (LPT-ordered) and
+        # scopes PR runs to affected subsystems (failing closed to full suite on
+        # core/shared changes, push to main, schedule, or manual dispatch).
+        env:
+          EVENT_NAME: ${{ forgejo.event_name }}
+          BASE_SHA: ${{ forgejo.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" ]]; then
+            python3 bin/ks-flake-check --base-sha "$BASE_SHA" --workers 3
+          else
+            python3 bin/ks-flake-check --all --workers 3
+          fi
   shellcheck:
     if: ${{ (forgejo.event_name != 'pull_request' || forgejo.event.pull_request.head.repo.full_name == forgejo.repository) && !startsWith(github.ref, 'refs/tags/') && (inputs.suite == '' || inputs.suite == 'standard') }}
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-slim' }}

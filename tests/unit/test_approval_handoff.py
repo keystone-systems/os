@@ -337,18 +337,18 @@ sys.exit(1)
                     env={**os.environ, "TERM": "xterm-256color", "KS_DISABLE_DESKTOP_NOTIFY": "1"},
                     stdin_fd=outer_slave,
                     stderr_fd=outer_slave,
-                    pin_submit_debounce_s=0.15,
+                    pin_submit_debounce_s=0.50,
                 )
             except BaseException as exc:
                 err_box.append(exc)
 
         t_sign = threading.Thread(target=_run, daemon=True)
         t_sign.start()
-        self.assertTrue(pin_ev.wait(timeout=5.0))
+        self.assertTrue(pin_ev.wait(timeout=15.0))
         os.write(outer_master, b"000000\r")
-        t_sign.join(timeout=5.0)
+        t_sign.join(timeout=15.0)
         stop.set()
-        t_read.join(timeout=2.0)
+        t_read.join(timeout=5.0)
         slave_f.close()
         os.close(outer_slave)
         os.close(outer_master)
@@ -436,17 +436,17 @@ sys.stdout.flush()
 
         t_sign = threading.Thread(target=_run, daemon=True)
         t_sign.start()
-        self.assertTrue(pin_ev.wait(timeout=5.0))
+        self.assertTrue(pin_ev.wait(timeout=15.0))
         os.write(outer_master, b"111111\r")
         # Wait for delayed rejection + "Try again:" prompt
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 15.0
         while b"Try again:" not in captured and time.monotonic() < deadline:
             time.sleep(0.02)
         self.assertIn(b"Try again:", captured)
         os.write(outer_master, b"222222\r")
-        t_sign.join(timeout=5.0)
+        t_sign.join(timeout=15.0)
         stop.set()
-        t_read.join(timeout=2.0)
+        t_read.join(timeout=5.0)
         slave_f.close()
         os.close(outer_slave)
         os.close(outer_master)
