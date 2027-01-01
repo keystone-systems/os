@@ -8,9 +8,14 @@ terminal and desktop environments, services, and deployment settings.
 [`ks` CLI](docs/ks.md) · [Contributing](CONTRIBUTOR.md)
 
 > **Release candidate:** `v0.13.0-rc.2` is available for spare hardware and
-> virtual-machine testing. The installer still uses public bootstrap
-> credentials. The full desktop install-and-reboot acceptance test has not
-> passed.
+> virtual-machine testing (using the legacy temporary bootstrap passphrase until
+> post-install hardening). On `main`, hardcoded bootstrap passwords have been
+> removed in favor of key-baked `nix build .#iso` images (`admin.sshKeys`) and a
+> unique per-boot one-time `ks-bootstrap` password ([quickstart](docs/quickstart.md)).
+> The full desktop install-and-reboot acceptance test has not passed. See
+> [ks.systems](https://ks.systems/) for the 2-Bay Home Server Pilot and the
+> [Personal Alpha Invite](https://ncrmro.com/posts/keystone-personal-alpha-invite/)
+> for the upcoming Homebrew `ks` CLI and custom UKI installer track.
 
 ## What it provides
 

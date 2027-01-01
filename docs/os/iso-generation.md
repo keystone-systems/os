@@ -16,8 +16,8 @@ Generate a Keystone installer ISO with SSH keys for remote installation.
 
 ```bash
 # Clone and build
-git clone https://github.com/yourusername/keystone
-cd keystone
+git clone https://github.com/keystone-systems/os.git
+cd os
 
 # Build without SSH keys
 ./bin/build-iso
