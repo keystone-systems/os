@@ -2290,7 +2290,20 @@ class UpdateRunner:
             on_milestone=self._record_milestone,
         )
 
+        reviewed = False
+
         def _sign_plan(identity: str, plan_obj: Any) -> dict[str, Any]:
+            nonlocal reviewed
+            if not reviewed and not self.cfg.verbose and not self.cfg.check_auth:
+                from ks_cli import update_tui
+
+                if update_tui.enabled():
+                    inventory = self._host_inventory()
+                    update_tui.review(plan_obj, {
+                        host: inventory.get(host, {}).get("region") or "unassigned"
+                        for host in self.hosts
+                    })
+                reviewed = True
             sign_env = dict(os.environ)
             if not self.cfg.verbose:
                 sign_env["KS_QUIET"] = "1"
