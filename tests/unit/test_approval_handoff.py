@@ -817,6 +817,16 @@ class OperatorPlanDeduplicationTests(unittest.TestCase):
         assert reason_ff is not None
         self.assertTrue(reason_ff.startswith(f"origin/main advanced to {rev3[:12]}"))
 
+        # An IDE or another shell may already have refreshed the tracking ref.
+        git(work, "fetch", "origin")
+        self.assertEqual(operator_plan.diagnose_clean_head(work, rev2, offline=False), reason_ff)
+        (work / "f.txt").write_text("uncommitted\n", encoding="utf-8")
+        self.assertEqual(
+            operator_plan.diagnose_clean_head(work, rev2, offline=False),
+            "working tree has uncommitted changes",
+        )
+        git(work, "restore", "f.txt")
+
         # 2. Rollback on origin/main to rev1 (rev2 is NOT ancestor of rev1)
         git(peer, "reset", "--hard", rev1)
         git(peer, "push", "--force", "origin", "main")

@@ -2360,8 +2360,8 @@ class UpdateRunner:
                 os.environ.get("KS_REMOTE_SIGNER_DEFERRED") == "1"
             ),
             operator_request=_op_request,
-            clean_head=lambda repo, rev, offline: self._consumer_hook(
-                operator_plan.check_clean_head, repo, rev, offline=offline
+            checkout_diagnostic=lambda repo, rev, offline: self._consumer_hook(
+                operator_plan.diagnose_clean_head, repo, rev, offline=offline
             ),
             select_operator_key=lambda: self.select_operator_key(announce=False),
             sign_plan=_sign_plan,
@@ -2414,6 +2414,8 @@ class UpdateRunner:
             if exc.op in ("verify", "apply") and not self._walk_away:
                 return self._maybe_sudo_os_fallback([exc.host])
             return 1
+        except operator_plan.OriginAdvancedError:
+            raise
         except operator_plan.OperatorPlanError as exc:
             self.flow.add_diagnostic("OPERATOR_PLAN_ERROR", "error", str(exc))
             print(str(exc), file=sys.stderr, flush=True)
@@ -2824,9 +2826,13 @@ class UpdateRunner:
     def _run_update(self) -> int:
         self.flow = flow_metrics.FlowTracker()
         exit_code = 1
+        replanning = False
         try:
             exit_code = self._run_update_inner()
             return exit_code
+        except operator_plan.OriginAdvancedError:
+            replanning = True
+            raise
         except subprocess.CalledProcessError as exc:
             exit_code = exc.returncode or 1
             raise
@@ -2835,7 +2841,7 @@ class UpdateRunner:
             raise
         finally:
             self._record_timing_receipt(started=self._run_started, exit_code=exit_code)
-            if exit_code and self._walk_away and exit_code not in (130, 143):
+            if exit_code and self._walk_away and not replanning and exit_code not in (130, 143):
                 warn(f"inspect completed hosts, then resume with `{self._recovery_command()}`")
 
     def _run_update_inner(self) -> int:
@@ -3094,23 +3100,34 @@ def cmd_update(
             print(str(exc), file=sys.stderr, flush=True)
             return exc.exit_code
 
-        try:
-            runner = UpdateRunner(cfg, local_host=local_host)
-        except CliUsageError as exc:
-            print(str(exc), file=sys.stderr, flush=True)
-            return exc.exit_code
+        for attempt in range(2):
+            try:
+                runner = UpdateRunner(cfg, local_host=local_host)
+            except CliUsageError as exc:
+                print(str(exc), file=sys.stderr, flush=True)
+                return exc.exit_code
 
-        try:
-            return runner.run()
-        except KeyboardInterrupt:
-            return 130
-        except subprocess.CalledProcessError as exc:
-            return exc.returncode or 1
-        except RuntimeError as exc:
-            print(str(exc), file=sys.stderr, flush=True)
-            return 1
-        finally:
-            runner.cleanup()
+            try:
+                return runner.run()
+            except operator_plan.OriginAdvancedError as exc:
+                if attempt or cfg.dev_mode or cfg.offline:
+                    print(str(exc), file=sys.stderr, flush=True)
+                    return 1
+                print(
+                    "ks: main advanced. Pulling and preparing a fresh plan for review.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except KeyboardInterrupt:
+                return 130
+            except subprocess.CalledProcessError as exc:
+                return exc.returncode or 1
+            except RuntimeError as exc:
+                print(str(exc), file=sys.stderr, flush=True)
+                return 1
+            finally:
+                runner.cleanup()
+        return 1
     finally:
         signal.signal(signal.SIGINT, prev_int)
         signal.signal(signal.SIGTERM, prev_term)

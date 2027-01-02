@@ -348,7 +348,7 @@ class OsSignedCacheTests(unittest.TestCase):
 
         def exercise(ctx):
             ctx.operator_request = request
-            ctx.clean_head = lambda *_: True
+            ctx.checkout_diagnostic = lambda *_: None
             ctx.select_operator_key = lambda: "/tmp/key"
             ctx.sign_plan = approve
             ctx.local_signer_supports_deferred = lambda: True

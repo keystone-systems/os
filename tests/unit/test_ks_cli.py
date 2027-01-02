@@ -167,6 +167,29 @@ class KsUpdateCliTests(unittest.TestCase):
             self._parse(["--help"])
         self.assertIn("--remote-signature", update.USAGE)
 
+    def test_update_replans_once_when_origin_advances(self) -> None:
+        events = []
+
+        class Runner:
+            def __init__(self, cfg, *, local_host):
+                events.append("new runner")
+                self.first = events.count("new runner") == 1
+
+            def run(self):
+                events.append("run")
+                if self.first:
+                    raise operator_plan.OriginAdvancedError("origin/main advanced")
+                return 0
+
+            def cleanup(self):
+                events.append("cleanup")
+
+        with patch.object(update, "UpdateRunner", Runner):
+            result = update.cmd_update(["nas"], str(self.tmp), "nas", geteuid=lambda: 1000)
+
+        self.assertEqual(result, 0)
+        self.assertEqual(events, ["new runner", "run", "cleanup", "new runner", "run", "cleanup"])
+
     def test_rejects_root_euid(self) -> None:
         with self.assertRaises(update.CliUsageError) as ctx:
             self._parse([], geteuid=lambda: 0)
@@ -750,7 +773,7 @@ class KsUpdateIntegrationTests(unittest.TestCase):
         with (
             patch.object(runner, "_sync_repo"),
             patch.object(update.subprocess, "check_output", return_value="revision"),
-            patch.object(operator_plan, "check_clean_head", return_value=True) as clean_head,
+            patch.object(operator_plan, "diagnose_clean_head", return_value=None) as clean_head,
             patch.object(runner, "_ssh_setup", side_effect=AssertionError("SSH probe")),
             patch.object(runner, "select_operator_key", side_effect=AssertionError("YubiKey")),
         ):
@@ -1144,6 +1167,32 @@ class KsOperatorPlanTests(unittest.TestCase):
         self.assertIn("cancel client", log)
         self.assertNotIn("apply server", log)
         self.assertNotIn("apply client", log)
+
+    def test_origin_advance_at_direct_apply_boundary_does_not_replan(self) -> None:
+        log: list[str] = []
+        ctx = self._make_ctx(log)
+        ctx.checkout_diagnostic = lambda *_: (
+            "origin/main advanced to bbbbbbbbbbbb" if "verify client" in log else None
+        )
+
+        with self.assertRaisesRegex(operator_plan.OperatorPlanError, "before apply") as error:
+            operator_plan.operator_update(ctx)
+        self.assertNotIsInstance(error.exception, operator_plan.OriginAdvancedError)
+        self.assertIn("cancel server", log)
+        self.assertIn("cancel client", log)
+        self.assertNotIn("apply server", log)
+
+    def test_origin_advance_between_host_applies_keeps_the_signed_batch(self) -> None:
+        log: list[str] = []
+        ctx = self._make_ctx(log)
+        ctx.checkout_diagnostic = lambda *_: (
+            "origin/main advanced to bbbbbbbbbbbb" if "apply server" in log else None
+        )
+
+        self.assertEqual(operator_plan.operator_update(ctx), 0)
+        self.assertEqual(log.count("sign"), 1)
+        self.assertLess(log.index("apply server"), log.index("apply client"))
+        self.assertNotIn("cancel server", log)
 
     def test_mixed_deferred_fleet_falls_back_to_post_build_signing(self) -> None:
         log: list[str] = []

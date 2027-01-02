@@ -49,6 +49,10 @@ class OperatorPlanError(RuntimeError):
     """Fail-closed error raised during signed operator fleet orchestration."""
 
 
+class OriginAdvancedError(OperatorPlanError):
+    """A clean checkout fell behind origin/main before activation."""
+
+
 class HostApplyError(OperatorPlanError):
     """Raised when a specific host rejects or fails a 2PC operation."""
 
@@ -144,7 +148,7 @@ def diagnose_clean_head(repo_root: Path, revision: str, *, offline: bool) -> str
         actual = head.stdout.strip()[:12] if head.returncode == 0 else "<unknown>"
         return f"HEAD ({actual}) does not match expected revision ({revision[:12]})"
     origin_main = _git("rev-parse", "origin/main")
-    if origin_main.returncode != 0 or origin_main.stdout.strip() != revision:
+    if offline and (origin_main.returncode != 0 or origin_main.stdout.strip() != revision):
         actual = origin_main.stdout.strip()[:12] if origin_main.returncode == 0 else "<unknown>"
         return f"origin/main ({actual}) does not match expected revision ({revision[:12]})"
     dirty = _git("status", "--porcelain")
@@ -411,6 +415,7 @@ class OperatorContext:
     build_host: Callable[[str], str] = None  # type: ignore[assignment]
     copy_closure: Callable[[str, str, bool], None] = None  # type: ignore[assignment]
     clean_head: Callable[[Path, str, bool], bool] | None = None
+    checkout_diagnostic: Callable[[Path, str, bool], str | None] | None = None
     read_installed_policy: Callable[[str], Mapping[str, Any] | None] | None = None
     service_host: str | None = None
     package_services: Callable[[Path, str], list[Any]] | None = None
@@ -597,11 +602,21 @@ def operator_update(ctx: OperatorContext) -> int:
         return 0
 
     def _check_clean_head_reason() -> str | None:
+        if ctx.checkout_diagnostic is not None:
+            return ctx.checkout_diagnostic(ctx.repo_root, ctx.revision, ctx.offline)
         if ctx.clean_head is not None:
             return None if ctx.clean_head(ctx.repo_root, ctx.revision, ctx.offline) else "stale or dirty checkout"
         if check_clean_head(ctx.repo_root, ctx.revision, offline=ctx.offline):
             return None
         return diagnose_clean_head(ctx.repo_root, ctx.revision, offline=ctx.offline) or "stale or dirty checkout"
+
+    def _checkout_error(message: str, reason: str, *, may_replan: bool = True) -> OperatorPlanError:
+        error_type = (
+            OriginAdvancedError
+            if may_replan and not ctx.remote_signature and reason.startswith("origin/main advanced to ")
+            else OperatorPlanError
+        )
+        return error_type(f"{message} ({reason})")
 
     # One outstanding challenge per host. Keep concurrent clients of this
     # checkout from replacing a plan while its operator reviews it.
@@ -616,7 +631,7 @@ def operator_update(ctx: OperatorContext) -> int:
 
         clean_reason = _check_clean_head_reason()
         if clean_reason is not None:
-            raise OperatorPlanError(f"ks: stale or dirty checkout ({clean_reason})")
+            raise _checkout_error("ks: stale or dirty checkout", clean_reason)
 
         states: dict[str, dict[str, Any]] = {}
         closures: dict[str, str | None] = {}
@@ -810,7 +825,7 @@ def operator_update(ctx: OperatorContext) -> int:
         if ctx.prepare_only:
             clean_reason = _check_clean_head_reason()
             if clean_reason is not None:
-                raise OperatorPlanError(f"ks: main changed during preparation ({clean_reason})")
+                raise _checkout_error("ks: main changed during preparation", clean_reason)
             if ctx.publish_closures is not None:
                 ctx.publish_closures()
             print(
@@ -871,7 +886,7 @@ def operator_update(ctx: OperatorContext) -> int:
 
             clean_reason = _check_clean_head_reason()
             if clean_reason is not None:
-                raise OperatorPlanError(f"ks: stale or dirty checkout before signing ({clean_reason})")
+                raise _checkout_error("ks: stale or dirty checkout before signing", clean_reason)
 
             now = ctx.now_fn()
             ttl = DEFERRED_PLAN_TTL_SECONDS if use_deferred else PLAN_TTL_SECONDS
@@ -1030,7 +1045,11 @@ def operator_update(ctx: OperatorContext) -> int:
                     else:
                         if verified_hosts:
                             _cancel_hosts(ctx, verified_hosts)
-                        raise OperatorPlanError(f"ks: stale or dirty checkout before {op} ({clean_reason})")
+                        raise _checkout_error(
+                            f"ks: stale or dirty checkout before {op}",
+                            clean_reason,
+                            may_replan=op != "apply",
+                        )
 
                 t_op = time.monotonic()
 
